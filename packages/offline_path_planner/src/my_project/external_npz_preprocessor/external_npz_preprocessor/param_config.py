@@ -89,6 +89,18 @@ def process_params_from_dict(data: dict[str, Any]) -> ProcessParams:
         default_c=float(merged.get("default_c", defaults["default_c"])),
         start_x_mm=float(merged.get("start_x_mm", defaults["start_x_mm"])),
         start_y_mm=float(merged.get("start_y_mm", defaults["start_y_mm"])),
+        build_plate_x_mm=float(
+            merged.get("build_plate_x_mm", defaults["build_plate_x_mm"])
+        ),
+        build_plate_y_mm=float(
+            merged.get("build_plate_y_mm", defaults["build_plate_y_mm"])
+        ),
+        center_part_on_build_plate=bool(
+            merged.get(
+                "center_part_on_build_plate",
+                defaults["center_part_on_build_plate"],
+            )
+        ),
         primeline_enabled=bool(
             merged.get("primeline_enabled", defaults["primeline_enabled"])
         ),

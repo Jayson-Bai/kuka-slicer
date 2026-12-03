@@ -723,6 +723,7 @@ def _preview_payload_from_final_core_npz(
     primeline_enabled: bool = False,
     primeline_origin: tuple[float, float] | None = None,
     primeline_length_mm: float = 0.0,
+    build_plate_size_mm: tuple[float, float] | None = None,
 ) -> dict[str, object]:
     """Build the browser payload from the final Core NPZ, never from its source.
 
@@ -1032,16 +1033,32 @@ def _preview_payload_from_final_core_npz(
     # startup paths, which would shift the marker away from the requested
     # part placement.
     part_origin = [float(config.start_x_mm), float(config.start_y_mm)]
+    build_plate_payload: dict[str, float] | None = None
+    if build_plate_size_mm is not None:
+        plate_x = float(build_plate_size_mm[0])
+        plate_y = float(build_plate_size_mm[1])
+        if math.isfinite(plate_x) and math.isfinite(plate_y) and plate_x > 0.0 and plate_y > 0.0:
+            build_plate_payload = {"width_mm": plate_x, "depth_mm": plate_y}
     if bounds["min_x"] is not None:
-        _expand_bounds(bounds, part_origin[0], part_origin[1], float(bounds["min_z"] or 0.0))
+        min_z = float(bounds["min_z"] or 0.0)
+        _expand_bounds(bounds, part_origin[0], part_origin[1], min_z)
         bounds["min_x"] = min(float(bounds["min_x"]), 0.0)
         bounds["max_x"] = max(float(bounds["max_x"]), 0.0)
         bounds["min_y"] = min(float(bounds["min_y"]), 0.0)
         bounds["max_y"] = max(float(bounds["max_y"]), 0.0)
+        if build_plate_payload is not None:
+            _expand_bounds(bounds, 0.0, 0.0, min_z)
+            _expand_bounds(
+                bounds,
+                build_plate_payload["width_mm"],
+                build_plate_payload["depth_mm"],
+                min_z,
+            )
     return {
         "bounds": bounds,
         "origin": [0.0, 0.0],
         "part_origin": part_origin,
+        "build_plate": build_plate_payload,
         "primeline_origin": (
             [float(primeline_origin[0]), float(primeline_origin[1])]
             if primeline_enabled and primeline_origin is not None
@@ -2146,6 +2163,10 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
                 float(core_params.primeline_y_mm),
             ),
             primeline_length_mm=float(core_params.primeline_length_mm),
+            build_plate_size_mm=(
+                float(core_params.build_plate_x_mm),
+                float(core_params.build_plate_y_mm),
+            ),
         )
         download_path = _core_output_download_path(core_npz_path)
         download_path = _materialize_core_download(
@@ -2407,6 +2428,10 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
                 float(core_params.primeline_y_mm),
             ),
             primeline_length_mm=float(core_params.primeline_length_mm),
+            build_plate_size_mm=(
+                float(core_params.build_plate_x_mm),
+                float(core_params.build_plate_y_mm),
+            ),
         )
         if preview.get("primeline_origin") is not None:
             preview["core_overlay"] = {
@@ -2607,6 +2632,10 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
             primeline_enabled=bool(core_params.primeline_enabled),
             primeline_origin=(float(core_params.primeline_x_mm), float(core_params.primeline_y_mm)),
             primeline_length_mm=float(core_params.primeline_length_mm),
+            build_plate_size_mm=(
+                float(core_params.build_plate_x_mm),
+                float(core_params.build_plate_y_mm),
+            ),
         )
         if preview.get("primeline_origin") is not None:
             preview["core_overlay"] = {"primeline_origin": preview["primeline_origin"]}
@@ -2885,6 +2914,63 @@ def _parse_shared_slice_config(
     }
 
 
+def _resolve_core_build_plate_and_part_center(
+    params: dict[str, list[str]],
+    *,
+    default_start_x: float,
+    default_start_y: float,
+    default_plate_x: float = 250.0,
+    default_plate_y: float = 250.0,
+    default_center_on_plate: bool = True,
+) -> tuple[float, float, bool, float, float]:
+    """Return ``(plate_x, plate_y, center_on_plate, effective_start_x, effective_start_y)``.
+
+    When ``core_center_part_on_build_plate`` is enabled, the part's geometric
+    center is placed at the build-plate center ``(plate_x / 2, plate_y / 2)``.
+    Primeline coordinates remain completely independent.
+    """
+
+    plate_x = _float_param(params, "core_build_plate_x", default_plate_x)
+    plate_y = _float_param(params, "core_build_plate_y", default_plate_y)
+    if not math.isfinite(plate_x) or plate_x <= 0.0:
+        raise ValueError("打印平板 X 尺寸必须大于 0")
+    if not math.isfinite(plate_y) or plate_y <= 0.0:
+        raise ValueError("打印平板 Y 尺寸必须大于 0")
+
+    has_explicit_center = "core_center_part_on_build_plate" in params
+    has_explicit_manual_xy = any(
+        key in params and params[key] and str(params[key][0]).strip() != ""
+        for key in (
+            "core_part_position_x",
+            "core_part_position_y",
+            "prusa_start_x_mm",
+            "prusa_start_y_mm",
+        )
+    )
+    if has_explicit_center:
+        center_on_plate = _bool_param(
+            params, "core_center_part_on_build_plate", default_center_on_plate
+        )
+    elif has_explicit_manual_xy:
+        center_on_plate = False
+    else:
+        center_on_plate = bool(default_center_on_plate)
+
+    manual_start_x = _core_xy_param(
+        params,
+        "core_part_position_x",
+        _float_param(params, "prusa_start_x_mm", default_start_x),
+    )
+    manual_start_y = _core_xy_param(
+        params,
+        "core_part_position_y",
+        _float_param(params, "prusa_start_y_mm", default_start_y),
+    )
+    if center_on_plate:
+        return (plate_x, plate_y, True, plate_x * 0.5, plate_y * 0.5)
+    return (plate_x, plate_y, False, manual_start_x, manual_start_y)
+
+
 def _base_slice_config_fields(
     shared: dict[str, Any],
     build_axis: str,
@@ -2968,6 +3054,20 @@ def _parse_core_process_params(
             params, "core_external_npz_cut_absolute_e", export_defaults.external_npz_cut_absolute_e
         ),
     )
+    (
+        build_plate_x_mm,
+        build_plate_y_mm,
+        center_part_on_build_plate,
+        effective_start_x_mm,
+        effective_start_y_mm,
+    ) = _resolve_core_build_plate_and_part_center(
+        params,
+        default_start_x=defaults.start_x_mm,
+        default_start_y=defaults.start_y_mm,
+        default_plate_x=getattr(defaults, "build_plate_x_mm", 250.0),
+        default_plate_y=getattr(defaults, "build_plate_y_mm", 250.0),
+        default_center_on_plate=getattr(defaults, "center_part_on_build_plate", True),
+    )
     return module.ProcessParams(
         resin=resin,
         fiber=fiber,
@@ -2982,16 +3082,11 @@ def _parse_core_process_params(
         # is written. Pass the same placement into Core so the converter's
         # source-minimum normalization preserves the requested machine frame
         # instead of translating the material paths back to (0, 0).
-        start_x_mm=_core_xy_param(
-            params,
-            "core_part_position_x",
-            _float_param(params, "prusa_start_x_mm", defaults.start_x_mm),
-        ),
-        start_y_mm=_core_xy_param(
-            params,
-            "core_part_position_y",
-            _float_param(params, "prusa_start_y_mm", defaults.start_y_mm),
-        ),
+        start_x_mm=effective_start_x_mm,
+        start_y_mm=effective_start_y_mm,
+        build_plate_x_mm=build_plate_x_mm,
+        build_plate_y_mm=build_plate_y_mm,
+        center_part_on_build_plate=center_part_on_build_plate,
         primeline_enabled=_bool_param(params, "core_primeline_enabled", defaults.primeline_enabled),
         primeline_x_mm=_core_xy_param(params, "core_primeline_position_x", 0.0),
         primeline_y_mm=_core_xy_param(params, "core_primeline_position_y", -10.0),
@@ -3244,16 +3339,18 @@ def _parse_prusa_slice_config(
         brim_type=params.get(f"{brim_prefix}_type", ["outer_only"])[0],  # type: ignore[arg-type]
         brim_separation_mm=_float_param(params, f"{brim_prefix}_separation", 0.0),
         brim_one_stroke=_bool_param(params, f"{brim_prefix}_one_stroke", False),
-        start_x_mm=_core_xy_param(
+        start_x_mm=_resolve_core_build_plate_and_part_center(
             params,
-            "core_part_position_x",
-            _float_param(params, "prusa_start_x_mm", 0.0),
-        ),
-        start_y_mm=_core_xy_param(
+            default_start_x=0.0,
+            default_start_y=0.0,
+            default_center_on_plate=False,
+        )[3],
+        start_y_mm=_resolve_core_build_plate_and_part_center(
             params,
-            "core_part_position_y",
-            _float_param(params, "prusa_start_y_mm", 0.0),
-        ),
+            default_start_x=0.0,
+            default_start_y=0.0,
+            default_center_on_plate=False,
+        )[4],
     )
 
 
@@ -3264,6 +3361,14 @@ def _parse_legacy_slice_config(
 ) -> SliceConfig:
     """Build the existing project-native configuration from Legacy fields."""
 
+    _, _, _, effective_start_x_mm, effective_start_y_mm = (
+        _resolve_core_build_plate_and_part_center(
+            params,
+            default_start_x=0.0,
+            default_start_y=0.0,
+            default_center_on_plate=False,
+        )
+    )
     return SliceConfig(
         **_base_slice_config_fields(shared, build_axis),
         slicing_kernel="legacy",
@@ -3303,6 +3408,8 @@ def _parse_legacy_slice_config(
         ),
         perimeter_count=_int_param(params, "perimeter_count", 2),
         print_perimeters=_bool_param(params, "print_perimeters", True),
+        start_x_mm=effective_start_x_mm,
+        start_y_mm=effective_start_y_mm,
     )
 
 
@@ -5491,6 +5598,15 @@ def _index_html() -> str:
       height: 4px;
       background: repeating-linear-gradient(90deg, #c2410c 0 5px, transparent 5px 9px);
     }}
+    .buildPlateSwatch {{
+      height: 2px;
+      background: #eab308;
+    }}
+    input:disabled {{
+      background: #eef1f4;
+      color: #7a8694;
+      cursor: not-allowed;
+    }}
     .originSwatch {{
       width: 10px;
       height: 10px;
@@ -5806,6 +5922,7 @@ def _index_html() -> str:
         <label class="legendItem"><input id="showCoreTravelPaths" type="checkbox" checked><span class="swatch coreTravelSwatch"></span>Core 转场空走 / 层末回擦 5 mm</label>
         <span class="legendItem"><span class="swatch originSwatch"></span>打印平面原点 (0, 0)</span>
         <span class="legendItem"><span class="swatch partOriginSwatch"></span>零件原点（形状中心）</span>
+        <span class="legendItem"><span class="swatch buildPlateSwatch"></span>打印平面边界</span>
       </div>
       <div class="viewOptions" aria-label="显示选项">
         <label title="开启后同时绘制当前层及此前各层的完整路径；每层保留自身实际 Z 高度。"><input id="showLayerOverlay" type="checkbox">叠加层显示</label>
@@ -6387,12 +6504,15 @@ def _index_html() -> str:
           </section>
 
           <section class="prusaAdvancedGroup">
-            <h4>Primeline</h4>
-            <p class="notice">X/Y 均相对于打印平面原点；零件原点固定为形状正中心，Primeline 位置是 Primeline 起点。预览和导出会按命令顺序显示。</p>
+            <h4>打印平面与 Primeline</h4>
+            <p class="notice">X/Y 均相对于打印平面原点 (0, 0)；勾选置中后将自动把零件几何中心对齐到打印平板中心，Primeline 仍按其独立起点与长度参数控制。</p>
             <div class="prusaSettingsGrid">
+              <div class="fieldGroup"><label for="coreBuildPlateX">打印平板 X mm</label><input id="coreBuildPlateX" type="number" min="1" step="0.1" value="250"></div>
+              <div class="fieldGroup"><label for="coreBuildPlateY">打印平板 Y mm</label><input id="coreBuildPlateY" type="number" min="1" step="0.1" value="250"></div>
+              <div class="fieldGroup compactOptions"><label class="checkboxLabel" for="coreCenterPartOnBuildPlate"><input id="coreCenterPartOnBuildPlate" type="checkbox" checked> 零件相对打印平面置中</label></div>
               <div class="fieldGroup compactOptions"><label class="checkboxLabel" for="corePrimelineEnabled"><input id="corePrimelineEnabled" type="checkbox" checked> 打印 Primeline</label></div>
-              <div class="fieldGroup"><label for="corePartPositionX">零件原点 X（相对打印平面原点）mm</label><input id="corePartPositionX" type="number" step="0.001" value="0"></div>
-              <div class="fieldGroup"><label for="corePartPositionY">零件原点 Y（相对打印平面原点）mm</label><input id="corePartPositionY" type="number" step="0.001" value="0"></div>
+              <div class="fieldGroup"><label for="corePartPositionX">零件原点 X（相对打印平面原点）mm</label><input id="corePartPositionX" type="number" step="0.001" value="125"></div>
+              <div class="fieldGroup"><label for="corePartPositionY">零件原点 Y（相对打印平面原点）mm</label><input id="corePartPositionY" type="number" step="0.001" value="125"></div>
               <div class="fieldGroup"><label for="corePrimelinePositionX">Primeline 起点 X（相对打印平面原点）mm</label><input id="corePrimelinePositionX" type="number" step="0.001" value="0"></div>
               <div class="fieldGroup"><label for="corePrimelinePositionY">Primeline 起点 Y（相对打印平面原点）mm</label><input id="corePrimelinePositionY" type="number" step="0.001" value="-10"></div>
               <div class="fieldGroup"><label>Primeline 后 Travel</label><span class="fieldHint">移动到零件位置</span></div>
@@ -6706,7 +6826,8 @@ def _index_html() -> str:
         'coreFiberPrimeLength', 'coreFiberPrimeSpeed', 'coreFiberRetractLength',
         'coreFiberRetractSpeed', 'coreFiberStartAccel', 'coreTravelFeed',
         'coreFirstLayerTravelFeed', 'corePrimeSettle', 'coreDefaultA',
-        'coreDefaultB', 'coreDefaultC', 'corePartPositionX', 'corePartPositionY',
+        'coreDefaultB', 'coreDefaultC', 'coreBuildPlateX', 'coreBuildPlateY',
+        'corePartPositionX', 'corePartPositionY',
         'corePrimelinePositionX', 'corePrimelinePositionY',
         'coreDt', 'coreMaxTcpOrientationSpeed', 'coreCornerAngle',
         'coreCornerRetreatRatio', 'coreSplineMaxError', 'coreSplineMaxAngle',
@@ -6721,6 +6842,7 @@ def _index_html() -> str:
         formData.append(name, input.value);
       }}
       formData.append('core_primeline_enabled', corePrimelineEnabledInput.checked ? 'true' : 'false');
+      formData.append('core_center_part_on_build_plate', coreCenterPartOnBuildPlateInput.checked ? 'true' : 'false');
       for (const [id, name] of [
         ['coreEnableExtrudeWait', 'core_enable_extrude_wait'],
         ['coreTravelExtrudeOverlap', 'core_enable_travel_extrude_overlap'],
@@ -6973,6 +7095,11 @@ def _index_html() -> str:
     document.getElementById('prusaSkirtSettings')?.remove();
     const prusaQuickFields = document.querySelectorAll('.prusaQuickField');
     const corePrimelineEnabledInput = document.getElementById('corePrimelineEnabled');
+    const coreBuildPlateXInput = document.getElementById('coreBuildPlateX');
+    const coreBuildPlateYInput = document.getElementById('coreBuildPlateY');
+    const coreCenterPartOnBuildPlateInput = document.getElementById('coreCenterPartOnBuildPlate');
+    const corePartPositionXInput = document.getElementById('corePartPositionX');
+    const corePartPositionYInput = document.getElementById('corePartPositionY');
     const prusaRaftEnabledInput = document.getElementById('prusaRaftEnabled');
     const prusaRaftAutoContactInput = document.getElementById('prusaRaftAutoContact');
     const prusaRaftSettings = document.getElementById('prusaRaftSettings');
@@ -7049,6 +7176,8 @@ def _index_html() -> str:
       ['coreDefaultA', 'core_default_a', 'root', 'default_a'],
       ['coreDefaultB', 'core_default_b', 'root', 'default_b'],
       ['coreDefaultC', 'core_default_c', 'root', 'default_c'],
+      ['coreBuildPlateX', 'core_build_plate_x', 'root', 'build_plate_x_mm'],
+      ['coreBuildPlateY', 'core_build_plate_y', 'root', 'build_plate_y_mm'],
       ['corePartPositionX', 'core_part_position_x', 'root', 'start_x_mm'],
       ['corePartPositionY', 'core_part_position_y', 'root', 'start_y_mm'],
       ['corePrimelinePositionX', 'core_primeline_position_x', 'root', 'primeline_x_mm'],
@@ -7073,6 +7202,7 @@ def _index_html() -> str:
       ['coreInitialTool', 'core_initial_tool', 'export', 'initial_tool_id']
     ];
     const coreBooleanSettings = [
+      ['coreCenterPartOnBuildPlate', 'core_center_part_on_build_plate', 'root', 'center_part_on_build_plate'],
       ['corePrimelineEnabled', 'core_primeline_enabled', 'root', 'primeline_enabled'],
       ['coreEnableExtrudeWait', 'core_enable_extrude_wait', 'export', 'enable_extrude_wait'],
       ['coreTravelExtrudeOverlap', 'core_enable_travel_extrude_overlap', 'export', 'enable_travel_extrude_overlap'],
@@ -7697,6 +7827,22 @@ def _index_html() -> str:
         document.getElementById(id).disabled = !islandEnabled || pyslmPatternAutoInput.checked;
       }}
       updatePreviewLineWidthValue();
+      syncBuildPlateCenteringControls();
+    }}
+    function syncBuildPlateCenteringControls() {{
+      const centered = Boolean(coreCenterPartOnBuildPlateInput?.checked);
+      if (corePartPositionXInput) corePartPositionXInput.disabled = centered;
+      if (corePartPositionYInput) corePartPositionYInput.disabled = centered;
+      if (centered) {{
+        const plateX = Number(coreBuildPlateXInput?.value);
+        const plateY = Number(coreBuildPlateYInput?.value);
+        if (Number.isFinite(plateX) && plateX > 0 && corePartPositionXInput) {{
+          corePartPositionXInput.value = String(Number((plateX * 0.5).toFixed(3)));
+        }}
+        if (Number.isFinite(plateY) && plateY > 0 && corePartPositionYInput) {{
+          corePartPositionYInput.value = String(Number((plateY * 0.5).toFixed(3)));
+        }}
+      }}
     }}
     function updatePreviewLineWidthValue() {{
       const previewWidth = Number(previewData?.line_widths?.resin);
@@ -7728,6 +7874,20 @@ def _index_html() -> str:
     prusaStlBrimEnabledInput.addEventListener('change', syncKernelControls);
     prusaMatchFirstLayerFillInput.addEventListener('change', syncKernelControls);
     corePrimelineEnabledInput.addEventListener('change', syncKernelControls);
+    coreCenterPartOnBuildPlateInput.addEventListener('change', () => {{
+      syncBuildPlateCenteringControls();
+      if (previewData) drawPreview();
+    }});
+    for (const plateInput of [coreBuildPlateXInput, coreBuildPlateYInput]) {{
+      plateInput.addEventListener('input', () => {{
+        syncBuildPlateCenteringControls();
+        if (previewData) drawPreview();
+      }});
+      plateInput.addEventListener('change', () => {{
+        syncBuildPlateCenteringControls();
+        if (previewData) drawPreview();
+      }});
+    }}
     applyInitialSavedSettings();
     installAdvancedPopups();
     syncKernelControls();
@@ -7827,7 +7987,8 @@ def _index_html() -> str:
          'coreFiberPrimeLength', 'coreFiberPrimeSpeed', 'coreFiberRetractLength',
          'coreFiberRetractSpeed', 'coreFiberStartAccel', 'coreTravelFeed',
          'coreFirstLayerTravelFeed', 'corePrimeSettle', 'coreDefaultA',
-         'coreDefaultB', 'coreDefaultC', 'corePartPositionX', 'corePartPositionY',
+         'coreDefaultB', 'coreDefaultC', 'coreBuildPlateX', 'coreBuildPlateY',
+         'corePartPositionX', 'corePartPositionY',
          'corePrimelinePositionX', 'corePrimelinePositionY',
          'coreDt', 'coreMaxTcpOrientationSpeed', 'coreCornerAngle',
          'coreCornerRetreatRatio', 'coreSplineMaxError', 'coreSplineMaxAngle',
@@ -7842,6 +8003,7 @@ def _index_html() -> str:
          formData.append(name, input.value);
        }}
        formData.append('core_primeline_enabled', corePrimelineEnabledInput.checked ? 'true' : 'false');
+      formData.append('core_center_part_on_build_plate', coreCenterPartOnBuildPlateInput.checked ? 'true' : 'false');
        for (const [id, name] of [
          ['coreEnableExtrudeWait', 'core_enable_extrude_wait'],
          ['coreTravelExtrudeOverlap', 'core_enable_travel_extrude_overlap'],
@@ -8788,6 +8950,59 @@ def _index_html() -> str:
       ctx.stroke();
     }}
 
+    function resolvePreviewBuildPlate() {{
+      const inputW = Number(coreBuildPlateXInput?.value);
+      const inputD = Number(coreBuildPlateYInput?.value);
+      if (Number.isFinite(inputW) && inputW > 0 && Number.isFinite(inputD) && inputD > 0) {{
+        return {{ width_mm: inputW, depth_mm: inputD }};
+      }}
+      const fromPreview = previewData?.build_plate;
+      const width = Number(fromPreview?.width_mm);
+      const depth = Number(fromPreview?.depth_mm);
+      if (Number.isFinite(width) && width > 0 && Number.isFinite(depth) && depth > 0) {{
+        return {{ width_mm: width, depth_mm: depth }};
+      }}
+      return null;
+    }}
+
+    function drawBuildPlateBoundary(ctx, viewport) {{
+      const plate = resolvePreviewBuildPlate();
+      if (!plate) return;
+      const width = plate.width_mm;
+      const depth = plate.depth_mm;
+      const z0 = viewport.isSurface ? 0.0 : 0.0;
+      const corners = viewport.isSurface
+        ? [
+          [0, 0, z0],
+          [width, 0, z0],
+          [width, depth, z0],
+          [0, depth, z0],
+        ]
+        : [
+          [0, 0],
+          [width, 0],
+          [width, depth],
+          [0, depth],
+        ];
+      const projected = corners.map((corner) => viewport.project(corner));
+      const {{ plot }} = viewport;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(plot.left, plot.top, plot.width, plot.height);
+      ctx.clip();
+      ctx.strokeStyle = '#eab308';
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.moveTo(projected[0][0], projected[0][1]);
+      for (let index = 1; index < projected.length; index += 1) {{
+        ctx.lineTo(projected[index][0], projected[index][1]);
+      }}
+      ctx.closePath();
+      ctx.stroke();
+      ctx.restore();
+    }}
+
     function drawOriginMarker(ctx, viewport) {{
       const origin = previewData?.origin || [0, 0];
       const projectOrigin = viewport.isSurface
@@ -9263,6 +9478,7 @@ def _index_html() -> str:
       }}
       ctx.restore();
       if (surfacePreview) drawSurfaceLayerCurvature(ctx, viewport, layer);
+      drawBuildPlateBoundary(ctx, viewport);
       drawOriginMarker(ctx, viewport);
       drawPartOriginMarker(ctx, viewport);
       updateViewerLabels();

@@ -120,6 +120,9 @@ class ProcessParams:
     max_fit_points_per_segment: int = 20000
     export: CoreExportParams = field(default_factory=CoreExportParams)
     primeline_enabled: bool = field(default=True, kw_only=True)
+    build_plate_x_mm: float = field(default=250.0, kw_only=True)
+    build_plate_y_mm: float = field(default=250.0, kw_only=True)
+    center_part_on_build_plate: bool = field(default=True, kw_only=True)
 
     def __post_init__(self) -> None:
         first_layer_speeds = {
@@ -139,6 +142,20 @@ class ProcessParams:
         max_orientation_speed = float(self.max_tcp_orientation_speed_deg_s)
         if not math.isfinite(max_orientation_speed) or max_orientation_speed <= 0.0:
             raise ValueError("max_tcp_orientation_speed_deg_s must be finite and > 0")
+
+        for name, value in (
+            ("build_plate_x_mm", self.build_plate_x_mm),
+            ("build_plate_y_mm", self.build_plate_y_mm),
+        ):
+            size = float(value)
+            if not math.isfinite(size) or size <= 0.0:
+                raise ValueError(f"{name} must be finite and > 0")
+
+    @property
+    def effective_part_center_xy(self) -> tuple[float, float]:
+        if self.center_part_on_build_plate:
+            return (float(self.build_plate_x_mm) * 0.5, float(self.build_plate_y_mm) * 0.5)
+        return (float(self.start_x_mm), float(self.start_y_mm))
 
     @property
     def default_abc(self) -> tuple[float, float, float]:
