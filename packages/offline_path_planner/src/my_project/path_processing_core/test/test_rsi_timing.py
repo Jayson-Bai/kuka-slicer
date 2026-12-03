@@ -42,3 +42,22 @@ def test_summary_is_json_serializable_and_reports_total_time():
     assert summary["sample_period_s"] == 0.25
     assert summary["total_planned_time_s"] == 0.25
     assert summary["trajectory_rows"] == 2
+
+
+def test_cut_sync_budget_subtracts_each_concurrent_lift_once():
+    timing = RsiTimingAccumulator(dt=1.0)
+    timing.append_trajectory_time("print")
+    timing.append_event_time("cut", "1 sync_v1:2", 10)
+    for _ in range(2):
+        timing.append_trajectory_time("cut")
+    timing.append_event_time("extrude_sync", "1 2 30000", 14)
+    timing.append_event_time("extrude_sync", "1 -2 30000", 15)
+    timing.append_event_time("cut", "1 sync_v1:2", 20)
+    for _ in range(13):
+        timing.append_trajectory_time("cut")
+    timing.append_event_time("extrude_sync", "1 2 30000", 34)
+
+    assert timing.cut_sync_waits(11.3) == [
+        {"trigger_seq": 14, "overlap_s": 2.0, "planned_wait_s": 9.3},
+        {"trigger_seq": 34, "overlap_s": 13.0, "planned_wait_s": 0.0},
+    ]
