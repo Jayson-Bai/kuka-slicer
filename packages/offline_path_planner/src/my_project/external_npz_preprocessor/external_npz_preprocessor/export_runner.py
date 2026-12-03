@@ -27,6 +27,7 @@ _SOURCE_E_PROFILE_MODE = "piecewise_preserve_v1"
 _ZERO_E_CONNECTOR_SEMANTICS = "print_context_constant_e"
 _PRINT_JOB_FORMAT = "kuka_print_job_v1"
 _CONFORMAL_JOB_KIND = "conformal_honeycomb"
+_SOLID_EXPERIMENT_JOB_KIND = "solid_double_sine"
 
 
 def _parallel_worker_budget() -> int:
@@ -72,7 +73,7 @@ def _uses_preserved_source_e_profile(job: SourceJob) -> bool:
 
 
 def _print_job_manifest(job: SourceJob) -> dict[str, object] | None:
-    """Build the small runtime contract embedded only in conformal Core NPZs."""
+    """Build the runtime contract for validated surface-oriented Core NPZs."""
 
     bridge = job.meta.get("conformal_lattice_path_bridge")
     if bridge is None:
@@ -82,9 +83,12 @@ def _print_job_manifest(job: SourceJob) -> dict[str, object] | None:
     source_surface_sha256 = bridge.get("source_surface_sha256")
     if not isinstance(source_surface_sha256, str) or len(source_surface_sha256) != 64:
         raise ValueError("conformal Core export requires source_surface_sha256 provenance")
+    job_kind = bridge.get("job_kind", _CONFORMAL_JOB_KIND)
+    if job_kind not in {_CONFORMAL_JOB_KIND, _SOLID_EXPERIMENT_JOB_KIND}:
+        raise ValueError(f"unsupported conformal Core job_kind {job_kind!r}")
     return {
         "format": _PRINT_JOB_FORMAT,
-        "job_kind": _CONFORMAL_JOB_KIND,
+        "job_kind": job_kind,
         "pose_mode": "surface_normal_xyzabc",
         "abc_convention": "KUKA_AZ_BY_CX",
         "abc_semantics": "relative_to_calibrated_flat_printing_pose",

@@ -563,6 +563,61 @@ def planar_lattice_config_payload(params: dict[str, list[str]]) -> dict[str, obj
     return _rectangular_lattice_config_payload(params, source_provider="planar")
 
 
+def solid_double_sine_config_payload(params: dict[str, list[str]]) -> dict[str, object]:
+    """Export a solid resin experiment without honeycomb or target-height settings."""
+
+    length_mm = _query_float(params, "part_length_mm", 150.0, positive=True)
+    width_mm = _query_float(params, "part_width_mm", 60.0, positive=True)
+    if not _query_bool(params, "curvature_x_enabled", True) or not _query_bool(
+        params, "curvature_y_enabled", True
+    ):
+        raise ValueError("solid double-sine experiment requires both X and Y surface axes enabled")
+    # The physical stack is fixed as 2 flat + graded + 3 full-curvature resin
+    # layers, so fewer than six layers can never pass the importer.
+    resin_layer_count = _query_nonnegative_int(params, "resin_layer_count", 10, minimum=6)
+    samples_x = _query_nonnegative_int(
+        params, "samples_x", DEFAULT_PREVIEW_SAMPLES, minimum=2, maximum=MAX_CONFORMAL_SAMPLES
+    )
+    samples_y = _query_nonnegative_int(
+        params, "samples_y", DEFAULT_PREVIEW_SAMPLES, minimum=2, maximum=MAX_CONFORMAL_SAMPLES
+    )
+    # Reuse the existing conformal export's surface declaration, but do not
+    # validate or sample its unrelated target-height, inspection, or honeycomb
+    # controls. The source is still evaluated in the same lower-left XY frame.
+    surface_params = {
+        **params,
+        "width_mm": [str(length_mm)],
+        "height_mm": [str(width_mm)],
+        "inspection_enabled": ["false"],
+    }
+    for preview_only_key in ("samples", "part_height_mm", "surface_start_layer"):
+        surface_params.pop(preview_only_key, None)
+    surface = surface_payload(
+        surface_params,
+        include_projection_geometry=False,
+        rectangle_origin_lower_left=True,
+    )["surface"]
+    source_surface: dict[str, object] = {
+        "provider": "double_sine",
+        "source_file": "generated://double-sine-rectangular-part",
+        "domain": "outer_boundary_only",
+        "double_sine": {
+            **surface,
+            "xy_bounds_mm": [0.0, 0.0, length_mm, width_mm],
+            "samples": [samples_x, samples_y],
+        },
+    }
+    source_surface["sha256"] = double_sine_source_sha256(source_surface)
+    return {
+        "format": "solid_double_sine_spec_v1",
+        "units": "mm",
+        "source_surface": source_surface,
+        "part": {"boundary": "rectangle", "length_mm": length_mm, "width_mm": width_mm},
+        "manufacturing": {"nominal_bead_width_mm": 2.0},
+        "toolpath": {"mode": "solid_zigzag_experiment_v1", "resin_layer_count": resin_layer_count},
+    }
+
+
 def _rectangular_lattice_config_payload(
     params: dict[str, list[str]],
     *,
@@ -887,6 +942,14 @@ class SurfacePreviewHandler(BaseHTTPRequestHandler):
                 ),
             )
             return
+        if parsed.path == "/api/export-solid-double-sine-config":
+            try:
+                config = solid_double_sine_config_payload(parse_qs(parsed.query, keep_blank_values=True))
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json(config, attachment_name="solid_double_sine_experiment.json")
+            return
         self.send_error(HTTPStatus.NOT_FOUND, "Not found")
 
     def do_POST(self) -> None:  # noqa: N802
@@ -1071,11 +1134,15 @@ def surface_preview_html() -> str:
     .materialValue { margin-top: 9px; font-size: 15px; line-height: 1.5; color: #142238; font-weight: 600; font-variant-numeric: tabular-nums; }
     .materialValue.error { color: #b42318; font-weight: 500; }
     .materialNote { margin: 7px 0 0; color: #66758b; font-size: 11.5px; line-height: 1.45; }
-    .actionBar { display: flex; align-items: center; gap: 10px; padding: 8px 10px; }
+    .actionBar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 8px 10px; }
     .actionHeading { display: flex; align-items: center; gap: 8px; min-width: max-content; }
     .actionHeading h2 { margin: 0; font-size: 14px; }
     .exportActions { display: flex; justify-content: flex-end; gap: 7px; margin-left: auto; }
     .exportActions button { width: auto; min-width: 176px; margin: 0; }
+    .solidExperimentExport { display: flex; flex: 1 0 100%; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 8px; border-top: 1px solid #e6ecf4; }
+    .solidExperimentExport .field { grid-template-columns: auto 76px; margin: 0; }
+    .solidExperimentExport button { width: auto; min-width: 176px; }
+    .solidExperimentExport .designSummary { flex: 1 1 320px; margin: 0; }
     details.advanced { margin-top: 8px; color: #40516a; font-size: 12.5px; }
     .transitionParameterGrid details.advanced { grid-column: span 1; align-self: center; margin-top: 0; padding-top: 1px; }
     .transitionParameterGrid details.advanced[open] { grid-column: 1 / -1; }
@@ -1094,7 +1161,7 @@ def surface_preview_html() -> str:
     .status { display: none; margin: 0; padding: 8px 12px 9px; color: #68778c; font-size: 12px; border-top: 1px solid #edf1f6; }
     .status.error { display: block; color: #b42318; }
     @media (max-width: 1180px) { .controlGrid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .partParameterGrid, .surfaceParameterGrid { grid-template-columns: repeat(3, minmax(0, 1fr)); } .bendingParameterGrid, .transitionParameterGrid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .surfaceParameterGrid .surfaceModeField { grid-column: span 2; } .bendingParameterGrid .inspectionToggle { grid-column: span 2; } .previewChrome { grid-template-columns: 1fr; gap: 8px; } .actionBar { align-items: stretch; flex-direction: column; } .actionHeading { justify-content: space-between; width: 100%; } .exportActions { width: 100%; margin-left: 0; } .exportActions button { flex: 1; min-width: 0; } }
-    @media (max-width: 760px) { main { padding: 12px; } header { margin-bottom: 10px; } .controlGrid, .previewToolbar { grid-template-columns: 1fr; } .exportActions { flex-direction: column; } .exportActions button { width: 100%; } .previewToolbar .field { grid-template-columns: minmax(110px, 1fr) minmax(150px, 1.4fr); } canvas { height: 360px; } }
+    @media (max-width: 760px) { main { padding: 12px; } header { margin-bottom: 10px; } .controlGrid, .previewToolbar { grid-template-columns: 1fr; } .exportActions { flex-direction: column; } .exportActions button, .solidExperimentExport button { width: 100%; } .previewToolbar .field { grid-template-columns: minmax(110px, 1fr) minmax(150px, 1.4fr); } canvas { height: 360px; } }
     @media (max-width: 480px) { .field, .previewToolbar .field, .parameterGrid { grid-template-columns: 1fr; } .partParameterGrid .variantField, .surfaceParameterGrid .surfaceModeField, .bendingParameterGrid .inspectionToggle, .transitionParameterGrid details.advanced { grid-column: 1 / -1 !important; } input[type="checkbox"] { justify-self: start; } canvas { height: 340px; } }
   </style>
 </head>
@@ -1257,6 +1324,11 @@ def surface_preview_html() -> str:
             <button type="button" class="secondary" id="exportPlanarConfig">导出平面蜂窝结构 JSON</button>
             <button type="button" class="secondary" id="reset">恢复示例参数</button>
           </div>
+          <div class="solidExperimentExport">
+            <div class="field"><label for="resin_layer_count">实心实验树脂总层数</label><input id="resin_layer_count" type="number" min="6" step="1" value="10" aria-describedby="solidExperimentHint"></div>
+            <button type="button" class="secondary" id="exportSolidDoubleSine">导出实心双正弦实验 JSON</button>
+            <p class="designSummary" id="solidExperimentHint" role="status" aria-live="polite">仅使用当前 X/Y 矩形尺寸、双向曲面参数和树脂总层数；必须同时启用 X/Y 曲率。无蜂窝、夹持区、目标厚度或设计器参考层高。层序为 N 层树脂 → 纤维 → 一层满曲率覆盖树脂 → 第二条纤维（两次 CUT）。导入主界面后按 Core 工艺层高生成实心往返路径；本页画布仍为蜂窝/曲面参考，实际路径请在主界面查看最终 Core NPZ 预览。</p>
+          </div>
         </section>
         <section class="panel materialBar" id="materialBar">
           <div class="materialHeading">
@@ -1306,6 +1378,7 @@ def surface_preview_html() -> str:
     const statsEl = document.getElementById('stats');
     const exportConformalConfigButton = document.getElementById('exportConformalConfig');
     const exportPlanarConfigButton = document.getElementById('exportPlanarConfig');
+    const exportSolidDoubleSineButton = document.getElementById('exportSolidDoubleSine');
     const previewMode = document.getElementById('previewMode');
     const surfaceZScale = document.getElementById('surfaceZScale');
     const sectionZScale = document.getElementById('sectionZScale');
@@ -1321,6 +1394,7 @@ def surface_preview_html() -> str:
       ...conformalDesignIds,
       'continuous_course_phase',
       'bending_span_preview_mm',
+      'resin_layer_count',
       'surfaceZScale',
       'sectionZScale',
       'previewMode',
@@ -1641,6 +1715,18 @@ def surface_preview_html() -> str:
         query.set('continuous_course_phase', document.getElementById('continuous_course_phase').value);
         query.set('bending_span_mm', document.getElementById('bending_span_preview_mm').value);
       }
+      return query;
+    }
+
+    function solidDoubleSineParameters() {
+      const query = new URLSearchParams();
+      ['part_length_mm', 'part_width_mm', 'curvature_x_enabled', 'curvature_y_enabled',
+        'surface_parameter_mode', 'amplitude_mm', 'z_reference_mm', 'wave_count_x',
+        'wave_count_y', 'wavelength_x_mm', 'wavelength_y_mm', 'phase_x_pi',
+        'phase_y_pi', 'samples_x', 'samples_y', 'resin_layer_count'].forEach((id) => {
+        const element = document.getElementById(id);
+        query.set(id, element.type === 'checkbox' ? String(element.checked) : element.value);
+      });
       return query;
     }
 
@@ -3271,6 +3357,31 @@ def surface_preview_html() -> str:
       statusEl.className = 'status';
       statusEl.textContent = '正在下载平面蜂窝结构 JSON…';
     });
+    document.getElementById('resin_layer_count').addEventListener('input', () => {
+      document.getElementById('resin_layer_count').removeAttribute('aria-invalid');
+      saveDesignerState();
+    });
+    exportSolidDoubleSineButton.addEventListener('click', () => {
+      const hint = document.getElementById('solidExperimentHint');
+      const layerInput = document.getElementById('resin_layer_count');
+      const axesActive = document.getElementById('curvature_x_enabled').checked
+        && document.getElementById('curvature_y_enabled').checked;
+      const layers = Number(layerInput.value);
+      layerInput.setAttribute('aria-invalid', String(!Number.isInteger(layers) || layers < 1));
+      if (!axesActive || !Number.isInteger(layers) || layers < 1) {
+        hint.className = 'designSummary error';
+        hint.textContent = !axesActive
+          ? '实心双正弦实验要求同时启用 X/Y 曲率；请先勾选两个方向。'
+          : '树脂总层数必须是大于等于 1 的整数。';
+        (axesActive ? layerInput : document.getElementById(
+          document.getElementById('curvature_x_enabled').checked ? 'curvature_y_enabled' : 'curvature_x_enabled'
+        )).focus();
+        return;
+      }
+      hint.className = 'designSummary';
+      hint.textContent = '正在下载实心双正弦实验 JSON；导入主界面后，查看最终 Core NPZ 预览验证真实树脂路径与层高。本页预览仅展示曲面/蜂窝参考。';
+      downloadAttachment(`/api/export-solid-double-sine-config?${solidDoubleSineParameters().toString()}`);
+    });
     canvas.addEventListener('contextmenu', (event) => event.preventDefault());
     canvas.addEventListener('pointerdown', (event) => {
       const mode = event.button === 0 ? 'rotate' : event.button === 1 ? 'pan' : 'zoom';
@@ -3318,7 +3429,7 @@ def surface_preview_html() -> str:
       render();
     });
     document.getElementById('reset').addEventListener('click', () => {
-      const defaults = { part_length_mm: 150, part_width_mm: 60, part_height_mm: 8, specimen_variant: 'bending', grip_end_length_mm: 25, curvature_x_enabled: true, curvature_y_enabled: true, surface_parameter_mode: 'tensile_centered_wave_count', amplitude_mm: 1.5, wave_count_x: 2.5, wave_count_y: 0.5, wavelength_x_mm: 60, wavelength_y_mm: 120, phase_x_pi: 0, phase_y_pi: 0, z_reference_mm: 0, inspection_enabled: false, check_x_mm: 75, check_y_mm: 30, wall_width_mm: 2, base_cell_size_mm: 10, orientation_angle_deg: 0, continuous_course_phase: 'bending_zigzag_midline', bending_span_preview_mm: 3 * (30 + 4 / Math.sqrt(3)), honeycomb_align_x: false, honeycomb_align_x_mm: 75, honeycomb_align_y: false, honeycomb_align_y_mm: 30, surface_start_layer: 3, transition_step_count: 6, transition_step_policy: 'auto_to_midplane', samples_x: 49, samples_y: 49, boundary_mode: 'clip', random_seed: 0, samples: 49, surfaceZScale: 5, sectionZScale: 3, previewMode: 'surface' };
+      const defaults = { part_length_mm: 150, part_width_mm: 60, part_height_mm: 8, specimen_variant: 'bending', grip_end_length_mm: 25, curvature_x_enabled: true, curvature_y_enabled: true, surface_parameter_mode: 'tensile_centered_wave_count', amplitude_mm: 1.5, wave_count_x: 2.5, wave_count_y: 0.5, wavelength_x_mm: 60, wavelength_y_mm: 120, phase_x_pi: 0, phase_y_pi: 0, z_reference_mm: 0, inspection_enabled: false, check_x_mm: 75, check_y_mm: 30, wall_width_mm: 2, base_cell_size_mm: 10, orientation_angle_deg: 0, continuous_course_phase: 'bending_zigzag_midline', bending_span_preview_mm: 3 * (30 + 4 / Math.sqrt(3)), honeycomb_align_x: false, honeycomb_align_x_mm: 75, honeycomb_align_y: false, honeycomb_align_y_mm: 30, surface_start_layer: 3, transition_step_count: 6, transition_step_policy: 'auto_to_midplane', samples_x: 49, samples_y: 49, boundary_mode: 'clip', random_seed: 0, samples: 49, resin_layer_count: 10, surfaceZScale: 5, sectionZScale: 3, previewMode: 'surface' };
       Object.entries(defaults).forEach(([id, value]) => {
         const element = document.getElementById(id);
         if (element.type === 'checkbox') element.checked = value;

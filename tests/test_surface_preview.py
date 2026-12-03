@@ -6,19 +6,26 @@ import shutil
 import struct
 import subprocess
 import textwrap
+import threading
+from http.server import ThreadingHTTPServer
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import urlopen
 
 import numpy as np
 import pytest
 
 from kuka_slicer.surface_preview.model import DoubleSineSurface
-from kuka_slicer.conformal_lattice.contracts import load_conformal_lattice_spec
+from kuka_slicer.conformal_lattice.contracts import double_sine_source_sha256, load_conformal_lattice_spec
 from kuka_slicer.surface_preview.server import (
+    SurfacePreviewHandler,
     _designer_state_path,
     _load_designer_state,
     _save_designer_state,
     conformal_lattice_config_payload,
     graded_surface_config_payload,
+    solid_double_sine_config_payload,
     surface_payload,
     surface_preview_html,
 )
@@ -402,6 +409,89 @@ def test_designer_exports_all_curvature_axis_combinations_without_synthetic_plan
         assert config["layer_embedding"]["transition_step_count"] == 6
 
 
+def test_solid_double_sine_export_has_only_the_experiment_contract_and_shared_surface_hash():
+    params = {
+        "part_length_mm": ["150"],
+        "part_width_mm": ["60"],
+        "resin_layer_count": ["12"],
+        "surface_parameter_mode": ["tensile_centered_wave_count"],
+        "amplitude_mm": ["1.5"],
+        "wave_count_x": ["2.5"],
+        "wave_count_y": ["0.5"],
+        "samples_x": ["31"],
+        "samples_y": ["29"],
+        "part_height_mm": ["not used"],
+        "surface_start_layer": ["not used"],
+        "base_cell_size_mm": ["not used"],
+        "check_x_mm": ["not used"],
+    }
+    config = solid_double_sine_config_payload(params)
+
+    assert set(config) == {"format", "units", "source_surface", "part", "manufacturing", "toolpath"}
+    assert config["format"] == "solid_double_sine_spec_v1"
+    assert config["units"] == "mm"
+    assert config["part"] == {"boundary": "rectangle", "length_mm": 150.0, "width_mm": 60.0}
+    assert config["manufacturing"] == {"nominal_bead_width_mm": 2.0}
+    assert config["toolpath"] == {"mode": "solid_zigzag_experiment_v1", "resin_layer_count": 12}
+    source = config["source_surface"]
+    assert set(source) == {"provider", "source_file", "domain", "double_sine", "sha256"}
+    assert source["provider"] == "double_sine"
+    assert source["source_file"] == "generated://double-sine-rectangular-part"
+    assert source["domain"] == "outer_boundary_only"
+    assert source["sha256"] == double_sine_source_sha256(source)
+    assert source == conformal_lattice_config_payload({
+        **{key: value for key, value in params.items() if key not in {"base_cell_size_mm", "check_x_mm"}},
+        "part_height_mm": ["10"], "surface_start_layer": ["3"],
+    })["source_surface"]
+    assert source["double_sine"]["xy_bounds_mm"] == [0.0, 0.0, 150.0, 60.0]
+    assert source["double_sine"]["samples"] == [31, 29]
+    assert source["double_sine"]["wavelength_x_mm"] == pytest.approx(60.0)
+    assert source["double_sine"]["wavelength_y_mm"] == pytest.approx(120.0)
+    assert source["double_sine"]["curvature_x_enabled"] is True
+    assert source["double_sine"]["curvature_y_enabled"] is True
+    assert config == solid_double_sine_config_payload({
+        key: value for key, value in params.items()
+        if key not in {"part_height_mm", "surface_start_layer", "base_cell_size_mm", "check_x_mm"}
+    })
+
+
+def test_solid_double_sine_export_defaults_to_150_by_60_and_ten_resin_layers():
+    config = solid_double_sine_config_payload({})
+    assert config["part"] == {"boundary": "rectangle", "length_mm": 150.0, "width_mm": 60.0}
+    assert config["toolpath"]["resin_layer_count"] == 10
+    assert config["source_surface"]["double_sine"]["samples"] == [49, 49]
+
+
+@pytest.mark.parametrize(
+    ("params", "error"),
+    [
+        ({"curvature_x_enabled": ["false"]}, "both X and Y"),
+        ({"curvature_y_enabled": ["false"]}, "both X and Y"),
+        ({"resin_layer_count": ["0"]}, "resin_layer_count"),
+        ({"resin_layer_count": ["5"]}, "resin_layer_count"),
+        ({"resin_layer_count": ["1.5"]}, "resin_layer_count"),
+        ({"resin_layer_count": ["abc"]}, "resin_layer_count"),
+        ({"part_length_mm": ["-1"]}, "part_length_mm"),
+        ({"samples_x": ["1"]}, "samples_x"),
+        ({"wave_count_y": ["0.25"], "surface_parameter_mode": ["tensile_centered_wave_count"]}, "wave_count_y"),
+    ],
+)
+def test_solid_double_sine_export_rejects_invalid_inputs(params, error):
+    with pytest.raises(ValueError, match=error):
+        solid_double_sine_config_payload(params)
+
+
+def test_solid_double_sine_export_supports_manual_phase_in_radians():
+    config = solid_double_sine_config_payload({
+        "surface_parameter_mode": ["manual_wavelength_phase"],
+        "phase_x_pi": ["1"],
+        "phase_y_pi": ["0.5"],
+    })
+    surface = config["source_surface"]["double_sine"]
+    assert surface["phase_x_rad"] == pytest.approx(math.pi)
+    assert surface["phase_y_rad"] == pytest.approx(math.pi / 2)
+
+
 def test_surface_payload_previews_both_axes_disabled_as_a_flat_plane():
     payload = surface_payload(
         {
@@ -753,6 +843,11 @@ def test_surface_preview_html_has_an_independent_surface_api_and_controls():
     assert 'id="exportConformalConfig">导出连续路径 JSON</button>' in html
     assert 'id="exportConformalConfig" disabled' not in html
     assert 'function downloadAttachment(url, fileName)' in html
+    assert 'id="resin_layer_count" type="number" min="6" step="1" value="10"' in html
+    assert 'id="exportSolidDoubleSine">导出实心双正弦实验 JSON</button>' in html
+    assert 'function solidDoubleSineParameters()' in html
+    assert '`/api/export-solid-double-sine-config?${solidDoubleSineParameters().toString()}`' in html
+    assert '最终 Core NPZ 预览' in html
     assert 'document.body.appendChild(link);' in html
     assert 'setTimeout(() => link.remove(), 0);' in html
     assert 'because that user gesture has' in html
@@ -838,6 +933,40 @@ def test_surface_preview_html_has_an_independent_surface_api_and_controls():
     assert '/api/stl-domain' not in html
     assert '/api/export-conformal-lattice-config' in html
     assert "canvas.addEventListener('lostpointercapture', endDrag)" in html
+
+
+def test_solid_double_sine_export_endpoint_downloads_json_and_rejects_disabled_axes():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), SurfacePreviewHandler)
+    server.preview_domains = {}
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}/api/export-solid-double-sine-config"
+    try:
+        with urlopen(base + "?" + urlencode({
+            "part_length_mm": "150", "part_width_mm": "60", "resin_layer_count": "7",
+        })) as response:
+            config = json.load(response)
+            content_disposition = response.headers["Content-Disposition"]
+        with pytest.raises(HTTPError) as invalid:
+            urlopen(base + "?" + urlencode({"curvature_y_enabled": "false"}))
+        with invalid.value as response:
+            error = json.load(response)
+            assert response.code == 400
+        with pytest.raises(HTTPError) as blank_count:
+            urlopen(base + "?resin_layer_count=")
+        with blank_count.value as response:
+            assert response.code == 400
+            assert "resin_layer_count" in json.load(response)["error"]
+    finally:
+        server.shutdown()
+        thread.join(timeout=2)
+        server.server_close()
+
+    assert config["format"] == "solid_double_sine_spec_v1"
+    assert config["toolpath"]["resin_layer_count"] == 7
+    assert 'filename="solid_double_sine_experiment.json"' in content_disposition
+    assert error["ok"] is False
+    assert "both X and Y" in error["error"]
 
 
 def test_stl_projection_domain_uses_stl_xy_min_as_the_local_origin():

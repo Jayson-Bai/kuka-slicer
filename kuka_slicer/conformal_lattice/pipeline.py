@@ -443,16 +443,31 @@ def _layered_partition_paths(
     return tuple(result)
 
 
-def _horizontal_one_stroke_zigzag(bounds: tuple[float, float, float, float], bead_width_mm: float) -> np.ndarray:
-    """Adapter for the established resin zigzag planner; no duplicate planner."""
+def _horizontal_one_stroke_zigzag(
+    bounds: tuple[float, float, float, float],
+    bead_width_mm: float,
+    *,
+    spacing_mm: float | None = None,
+) -> np.ndarray:
+    """Adapter for the established resin zigzag planner; no duplicate planner.
+
+    ``spacing_mm`` is the hatch centre-line pitch; it defaults to the bead
+    width for dense solid fills.  Sparse preview strokes (the terminal fibers)
+    pass a wider pitch.  The planner only joins adjacent scan-lines whose
+    pitch is within ``min(line_width, spacing+adj)``, so a sparse pitch still
+    needs ``line_width >= spacing`` to stay a single one-stroke path; that
+    planning width only affects centre-line topology, not deposited bead size
+    (Core derives extrusion from its own fiber process parameters).
+    """
 
     from shapely.geometry import box
     from ..slicer import _solid_zigzag_infill_paths
 
+    spacing = spacing_mm if spacing_mm is not None else bead_width_mm
     paths = _solid_zigzag_infill_paths(
         box(*bounds),
-        spacing=bead_width_mm,
-        line_width=bead_width_mm,
+        spacing=spacing,
+        line_width=max(bead_width_mm, spacing),
         angle_degrees=0.0,
         minimum_clearance=0.05,
         tolerance=1e-6,
