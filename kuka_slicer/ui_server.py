@@ -34,6 +34,11 @@ from .external_npz import (
 from .cpu_limiter import limit_slicer_task
 from .download_naming import honeycomb_download_filename
 from .conformal_lattice.contracts import load_conformal_lattice_spec
+from .conformal_lattice.solid_experiment import (
+    SOLID_EXPERIMENT_FORMAT,
+    build_solid_experiment_source_job,
+    load_solid_experiment_spec,
+)
 from .fiber_interlayers import (
     DEFAULT_INITIAL_RESIN_ONLY_LAYERS,
     plan_flat_resin_interlayers,
@@ -84,8 +89,38 @@ PRINTHEAD_ASSET_DIR = Path(__file__).resolve().parent.parent / "assets" / "print
 DEFAULT_UI_RESIN_INFILL_OVERLAP_PERCENT = 0.0
 
 
+def _solid_experiment_payload(payload: bytes) -> bool:
+    """Select the solid experiment by its explicit format tag."""
+
+    raw = json.loads(payload.decode("utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("设计 JSON 必须是对象")
+    return raw.get("format") == SOLID_EXPERIMENT_FORMAT
+
+
 def _conformal_spec_ui_summary(payload: bytes, filename: str) -> dict[str, object]:
     """Validate a design-file selection before any geometry or Core work starts."""
+
+    if _solid_experiment_payload(payload):
+        spec = load_solid_experiment_spec(payload)
+        return {
+            "format": SOLID_EXPERIMENT_FORMAT,
+            "source_provider": "double_sine",
+            "design_kind": "solid_double_sine_experiment",
+            "design_label": "双正弦实体实验",
+            "file_name": _safe_filename(filename or "solid_double_sine_spec_v1.json"),
+            "part": {
+                "length_mm": float(spec.part["length_mm"]),
+                "width_mm": float(spec.part["width_mm"]),
+                "resin_layer_count": spec.resin_layer_count,
+            },
+            "fiber_reinforcement": {
+                "enabled": True,
+                "mode": "double_final_fiber_path_v1",
+                "total_fiber_path_count": 2,
+            },
+            "source_surface_sha256": spec.source_sha256,
+        }
 
     spec = load_conformal_lattice_spec(payload)
     if not spec.part or not spec.manufacturing:
@@ -264,11 +299,14 @@ def _prusa_params_path() -> Path:
 
 
 def _core_output_download_path(core_npz_path: Path) -> Path:
-    """Return one downloadable artifact for a core export.
+    """Return one real Core NPZ that the upper computer can inject.
 
-    The core writer renames a one-part export to the requested NPZ path.  If a
-    large export is split, bundle its parts and sidecars so the browser does
-    not silently download only the first trajectory fragment.
+    The core writer renames a one-part export to the requested NPZ path.  A
+    split export keeps that same layout across ``*_partNNNN.npz`` files.  The
+    upper computer only injects a file whose top level contains
+    ``core_injection_manifest``, and a non-part filename does not pull in
+    sibling parts.  Concatenate the split in part order instead of packaging
+    it as a ZIP with an NPZ name.
     """
 
     if core_npz_path.is_file():
@@ -277,20 +315,67 @@ def _core_output_download_path(core_npz_path: Path) -> Path:
     parts = sorted(core_npz_path.parent.glob(f"{core_npz_path.stem}_part*.npz"))
     if not parts:
         raise FileNotFoundError(f"core NPZ output was not written: {core_npz_path}")
+    _merge_split_core_npz(parts, core_npz_path)
+    return core_npz_path
 
-    package_path = core_npz_path.with_name(f"{core_npz_path.stem}_package.zip")
-    sidecars = [
-        core_npz_path.with_name(f"{core_npz_path.stem}.offset.json"),
-        core_npz_path.with_name(f"{core_npz_path.stem}.timing.json"),
+
+def _load_core_npz_arrays(path: Path) -> dict[str, np.ndarray]:
+    with np.load(path, allow_pickle=False) as data:
+        return {key: np.array(data[key], copy=True) for key in data.files}
+
+
+def _merge_split_core_npz(parts: list[Path], destination: Path) -> None:
+    """Write the split using the upper computer's part-reading rule.
+
+    Row arrays are one-dimensional fields with the same length as ``seq``.
+    Every other field is static metadata and must already be identical in
+    every part; the injector rejects a split that violates either rule.
+    """
+
+    chunks = [_load_core_npz_arrays(path) for path in parts]
+    first = chunks[0]
+    keys = list(first)
+    if "seq" not in first:
+        raise ValueError(f"split Core NPZ is missing seq: {parts[0]}")
+    row_count = len(first["seq"])
+    row_keys = [
+        key
+        for key, value in first.items()
+        if value.ndim == 1 and len(value) == row_count
     ]
-    # Core parts are already ``np.savez_compressed`` archives.  Deflating them
-    # a second time burns CPU for negligible size reduction, so the outer ZIP
-    # only bundles the exact same files for browser download.
-    with zipfile.ZipFile(package_path, "w", compression=zipfile.ZIP_STORED) as archive:
-        for candidate in [*parts, *sidecars]:
-            if candidate.is_file():
-                archive.write(candidate, arcname=candidate.name)
-    return package_path
+    for index, chunk in enumerate(chunks):
+        if set(chunk) != set(keys):
+            raise ValueError(f"split Core NPZ part {index} schema differs")
+        part_count = len(chunk["seq"])
+        for key in row_keys:
+            value = chunk[key]
+            if value.ndim != 1 or len(value) != part_count:
+                raise ValueError(
+                    f"split Core NPZ part {index} field length mismatch: {key}"
+                )
+    static_keys = [key for key in keys if key not in set(row_keys)]
+    for index, chunk in enumerate(chunks[1:], start=1):
+        for key in static_keys:
+            if not np.array_equal(first[key], chunk[key]):
+                raise ValueError(
+                    f"split Core NPZ part {index} static field differs: {key}"
+                )
+    merged = {
+        key: (
+            np.concatenate([chunk[key] for chunk in chunks])
+            if key in set(row_keys)
+            else first[key]
+        )
+        for key in keys
+    }
+    temporary = destination.with_name(f".{destination.name}.partial")
+    try:
+        with temporary.open("wb") as handle:
+            np.savez_compressed(handle, **merged)
+        temporary.replace(destination)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def _core_download_filename(*, is_surface: bool, honeycomb_cell_size_mm: float | None) -> str:
@@ -1267,6 +1352,7 @@ _PRUSA_FLOAT_KEYS = {
     "prusa_raft_contact_layer_height", "prusa_raft_contact_density",
     "prusa_raft_contact_extrusion_width",
     "prusa_brim_width", "prusa_brim_separation",
+    "prusa_stl_brim_width", "prusa_stl_brim_separation",
     "prusa_external_perimeter_width", "prusa_perimeter_width", "prusa_infill_width",
     "prusa_xy_size_compensation", "prusa_elephant_foot_compensation",
     "prusa_infill_anchor", "prusa_infill_anchor_max", "prusa_avoid_crossing_max_detour",
@@ -1276,7 +1362,10 @@ _PRUSA_INT_KEYS = {
 }
 _PRUSA_BOOL_KEYS = {
     "prusa_print_perimeters", "prusa_raft_enabled", "prusa_raft_auto_contact",
+    "prusa_match_first_layer_fill",
     "prusa_gap_fill_enabled", "prusa_brim_enabled", "prusa_brim_one_stroke",
+    "prusa_stl_brim_enabled", "prusa_stl_brim_one_stroke",
+    "prusa_fiber_on_first_resin_layer",
     "honeycomb_centerline_enabled",
 }
 _PRUSA_NULLABLE_FLOAT_KEYS = {
@@ -1491,7 +1580,7 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
                 _, files = self._read_slice_request(parsed.query)
                 uploaded = files.get("conformal_spec")
                 if uploaded is None:
-                    raise ValueError("请选择共形蜂窝设计 JSON")
+                    raise ValueError("请选择蜂窝结构或双正弦实体实验设计 JSON")
                 name, payload = uploaded
                 self._send_json(
                     {
@@ -1508,12 +1597,15 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
         if parsed.path == "/conformal-slice":
             try:
                 request_data = self._read_slice_request(parsed.query)
-                job_id = self._start_conformal_slice_job(parsed.query, request_data)
+                uploaded = request_data[1].get("conformal_spec")
+                is_solid = uploaded is not None and _solid_experiment_payload(uploaded[1])
+                job_id = self._start_conformal_slice_job(parsed.query, request_data, is_solid=is_solid)
             except Exception as exc:  # noqa: BLE001
                 self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
                 return
+            message = "已接收双正弦实体实验任务，等待处理" if is_solid else "已接收共形蜂窝任务，等待处理"
             self._send_json(
-                {"ok": True, "job_id": job_id, "state": "queued", "progress": 0, "message": "已接收共形蜂窝任务，等待处理"}
+                {"ok": True, "job_id": job_id, "state": "queued", "progress": 0, "message": message}
             )
             return
         if parsed.path != "/slice":
@@ -1658,12 +1750,15 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
         self,
         query: str,
         request_data: tuple[dict[str, list[str]], dict[str, tuple[str | None, bytes]]],
+        *,
+        is_solid: bool = False,
     ) -> str:
         job_id = uuid4().hex
-        self._update_slice_job(job_id, state="queued", progress=0, message="已接收共形蜂窝任务，等待处理", elapsed_s=0.0)
+        message = "已接收双正弦实体实验任务，等待处理" if is_solid else "已接收共形蜂窝任务，等待处理"
+        self._update_slice_job(job_id, state="queued", progress=0, message=message, elapsed_s=0.0)
         worker = threading.Thread(
             target=self._run_conformal_slice_job,
-            args=(job_id, query, request_data),
+            args=(job_id, query, request_data, is_solid),
             daemon=True,
             name=f"slicer-conformal-{job_id[:8]}",
         )
@@ -1733,6 +1828,7 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
         job_id: str,
         query: str,
         request_data: tuple[dict[str, list[str]], dict[str, tuple[str | None, bytes]]],
+        is_solid: bool = False,
     ) -> None:
         started_at = time.perf_counter()
         started_cpu_at = time.process_time()
@@ -1773,7 +1869,7 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
                 job_id,
                 state="complete",
                 progress=100,
-                message="共形蜂窝已生成并送入 Core",
+                message="双正弦实体实验已生成并送入 Core" if is_solid else "共形蜂窝已生成并送入 Core",
                 result=result,
                 **runtime_metrics(),
             )
@@ -1782,7 +1878,7 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
                 job_id,
                 state="error",
                 progress=0,
-                message="共形蜂窝导出失败",
+                message="双正弦实体实验导出失败" if is_solid else "共形蜂窝导出失败",
                 error=str(exc),
                 **runtime_metrics(),
             )
@@ -1921,8 +2017,16 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
                 fiber_template_paths,
                 part_center_xy=part_center_xy,
             )
+            skip_initial_fiber_interfaces = DEFAULT_INITIAL_RESIN_ONLY_LAYERS
+            if (
+                slicing_kernel == "prusa"
+                and _bool_param(params, "prusa_fiber_on_first_resin_layer", False)
+            ):
+                skip_initial_fiber_interfaces = 0
             fiber_preview_paths = expand_fiber_template_for_resin_layers(
-                job, fiber_template_paths
+                job,
+                fiber_template_paths,
+                skip_initial_interfaces=skip_initial_fiber_interfaces,
             )
             fiber_travel_paths = plan_fiber_interpath_travels(
                 mesh,
@@ -2063,7 +2167,9 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
             "resolved_config": resolved_config,
             "effective_infill_pattern": slicing_metadata.get(
                 "effective_infill_pattern",
-                config.infill_pattern,
+                "各向同性填充"
+                if config.infill_pattern == "isotropic_from_first"
+                else config.infill_pattern,
             ),
             "infill_pattern_execution": slicing_metadata.get(
                 "infill_pattern_execution"
@@ -2103,6 +2209,13 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
         if uploaded is None:
             raise ValueError("请选择曲面或平面蜂窝结构 JSON")
         source_name, source_bytes = uploaded
+        if _solid_experiment_payload(source_bytes):
+            return self._handle_solid_experiment_slice(
+                params,
+                source_name,
+                source_bytes,
+                progress=progress,
+            )
         source_filename = _safe_filename(source_name or "conformal_lattice_spec_v1.json")
         progress(3, "正在校验蜂窝结构设计 JSON")
         spec = load_conformal_lattice_spec(source_bytes)
@@ -2392,6 +2505,168 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
         phase_timings["total_s"] = time.perf_counter() - workflow_started_at
         result["workflow_timing"] = phase_timings
         return result
+
+    def _handle_solid_experiment_slice(
+        self,
+        params: dict[str, list[str]],
+        source_name: str | None,
+        source_bytes: bytes,
+        *,
+        progress,
+    ) -> dict[str, object]:
+        """Send the fixed ten-layer solid experiment directly to Core."""
+
+        started_at = time.perf_counter()
+        phase_started_at = started_at
+        phase_timings: dict[str, float] = {}
+        progress(3, "正在校验双正弦实体实验设计 JSON")
+        spec = load_solid_experiment_spec(source_bytes)
+        phase_timings["spec_validation_s"] = time.perf_counter() - phase_started_at
+
+        _ensure_offline_planner_import_paths()
+        process_params_module = importlib.import_module("external_npz_preprocessor.process_params")
+        core_params = _parse_core_process_params(params, process_params_module)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        job_dir = self.server_output_dir / stamp
+        job_dir.mkdir(parents=True, exist_ok=True)
+        source_filename = _safe_filename(source_name or "solid_double_sine_spec_v1.json")
+        (job_dir / source_filename).write_bytes(source_bytes)
+
+        progress(12, "正在生成双正弦实体树脂层和末层连续纤维路径")
+        phase_started_at = time.perf_counter()
+        source_job = build_solid_experiment_source_job(spec, core_params=core_params)
+        phase_timings["geometry_and_pathing_s"] = time.perf_counter() - phase_started_at
+
+        from .conformal_lattice.brim import ConformalBrimSettings, apply_conformal_brim
+
+        # Brim is opt-in. When it is off, skip parsing the numeric fields so a
+        # stale/invalid honeycomb Brim value cannot fail an experiment export.
+        brim_enabled = _bool_param(params, "prusa_brim_enabled", False)
+        if brim_enabled:
+            brim_settings = ConformalBrimSettings(
+                enabled=True,
+                width_mm=_float_param(params, "prusa_brim_width", 5.0),
+                brim_type=params.get("prusa_brim_type", ["outer_only"])[0],  # type: ignore[arg-type]
+                separation_mm=_float_param(params, "prusa_brim_separation", 0.0),
+                one_stroke=_bool_param(params, "prusa_brim_one_stroke", False),
+                # Same calibrated two-millimetre bead centreline as the
+                # honeycomb route; the experiment perimeter is the footprint.
+                line_width_mm=2.0,
+            )
+        else:
+            brim_settings = ConformalBrimSettings(
+                enabled=False, width_mm=0.0, brim_type="outer_only",
+                separation_mm=0.0, one_stroke=False, line_width_mm=2.0,
+            )
+        brim_report = apply_conformal_brim(source_job, brim_settings)
+        progress(55, "正在将双正弦实体连续路径适配为 Core SourceJob")
+        phase_started_at = time.perf_counter()
+        normalize_job_xy_origin(
+            source_job,
+            target_xy=(float(core_params.start_x_mm), float(core_params.start_y_mm)),
+            reference_material="R",
+            reference_point="center",
+        )
+        source_job.meta["core_input_frame"] = "print_plane"
+        # XYZABC is authored on the surface. Core's fallback pose is for
+        # generated flat moves such as the primeline, just as in the honeycomb route.
+        experiment_core_params = replace(core_params, default_a=0.0, default_b=0.0, default_c=0.0)
+        core_source_job = external_source_job_to_core_source_job(
+            source_job,
+            default_abc=experiment_core_params.default_abc,
+        )
+        core_source_job.meta["core_input_frame"] = "print_plane"
+        phase_timings["core_source_preparation_s"] = time.perf_counter() - phase_started_at
+
+        export_runner = importlib.import_module("external_npz_preprocessor.export_runner")
+        core_npz_path = job_dir / "solid_double_sine_experiment_core.npz"
+
+        def core_progress(ratio: float) -> None:
+            progress(60 + int(max(0.0, min(1.0, float(ratio))) * 35), "正在执行 path_processing_core 并写出系统 NPZ")
+
+        phase_started_at = time.perf_counter()
+        core_stats = export_runner.convert_source_job(
+            core_source_job,
+            source_path=job_dir / source_filename,
+            output_path=core_npz_path,
+            params=experiment_core_params,
+            progress_callback=core_progress,
+            chunk_size=5_000_000,
+            reuse_parallel_workers=True,
+        )
+        phase_timings["core_export_s"] = time.perf_counter() - phase_started_at
+        progress(97, "正在生成双正弦实体的最终 Core 轨迹预览")
+        phase_started_at = time.perf_counter()
+        preview = _preview_payload_from_final_core_npz(
+            core_npz_path,
+            SliceConfig(
+                line_width=2.0,
+                start_x_mm=float(core_params.start_x_mm),
+                start_y_mm=float(core_params.start_y_mm),
+            ),
+            primeline_enabled=bool(core_params.primeline_enabled),
+            primeline_origin=(float(core_params.primeline_x_mm), float(core_params.primeline_y_mm)),
+            primeline_length_mm=float(core_params.primeline_length_mm),
+        )
+        if preview.get("primeline_origin") is not None:
+            preview["core_overlay"] = {"primeline_origin": preview["primeline_origin"]}
+        phase_timings["preview_s"] = time.perf_counter() - phase_started_at
+        download_path = _core_output_download_path(core_npz_path)
+        download_path = _materialize_core_download(
+            download_path,
+            job_dir,
+            is_surface=True,
+            honeycomb_cell_size_mm=None,
+            filename=f"{datetime.now():%m-%d}-双正弦实体实验-树脂纤维{download_path.suffix}",
+        )
+        phase_timings["total_s"] = time.perf_counter() - started_at
+        return {
+            "download_url": f"/outputs/{quote(stamp)}/{quote(download_path.name)}",
+            "filename": download_path.name,
+            "layers": len(preview["layers"]),
+            "paths": sum(len(group.paths) for group in source_job.material_paths),
+            "preview": preview,
+            "effective_infill_pattern": "双正弦实体实验连续路径",
+            "design_kind": "solid_double_sine_experiment",
+            "design_label": "双正弦实体实验",
+            "infill_pattern_execution": {"applied": True, "mode": "solid_zigzag_experiment_v1"},
+            "solid_experiment": {
+                "format": SOLID_EXPERIMENT_FORMAT,
+                "source_surface_sha256": spec.source_sha256,
+                "resin_layer_count": spec.resin_layer_count,
+            },
+            "fiber_reinforcement": {
+                "enabled": True,
+                "mode": "double_final_fiber_path_v1",
+                "total_fiber_path_count": 2,
+            },
+            "brim": brim_report,
+            "core_export_seconds": float(core_stats.get("total_s", 0.0)),
+            "core_rows": int(core_stats.get("rows", 0)),
+            "core_parts": int(core_stats.get("parts", 0)),
+            "core_parallel_timing": {
+                key: core_stats[key]
+                for key in (
+                    "parallel_workers", "parallel_layers", "parallel_worker_pool_s",
+                    "parallel_worker_sum_s", "parallel_worker_max_s", "parallel_worker_floor_s",
+                    "parallel_schedule_gap_s", "parallel_worker_utilization",
+                    "parallel_full_execution_speed_workers", "parallel_first_wave_start_span_s",
+                    "parallel_max_queue_delay_s", "parallel_layer_timings", "parallel_merge_s",
+                )
+                if key in core_stats
+            },
+            "core_profile_timing": {
+                key: float(core_stats[key])
+                for key in (
+                    "fit_s", "fit_lsq_total_s", "sample_s", "sample_arc_map_s",
+                    "sample_lookup_s", "sample_deboor_s", "sample_pose_s",
+                    "sample_extrude_s", "write_s",
+                )
+                if key in core_stats
+            },
+            "core_runtime": _core_runtime_info(),
+            "workflow_timing": phase_timings,
+        }
 
     def _read_slice_request(
         self, query: str
@@ -2928,9 +3203,16 @@ def _parse_prusa_slice_config(
         avoid_crossing_max_detour=_float_param(
             params, "prusa_avoid_crossing_max_detour", 0.0
         ),
-        seam_position=params.get("prusa_seam_position", ["random"])[0],  # type: ignore[arg-type]
+        seam_position=params.get("prusa_seam_position", ["nearest"])[0],  # type: ignore[arg-type]
+        match_first_layer_fill=_bool_param(params, "prusa_match_first_layer_fill", False),
     )
-    brim_enabled = _bool_param(params, "prusa_brim_enabled", False)
+    # Older STL clients sent the same field names as the honeycomb form.
+    # If STL-specific fields are present, use only that set for this request.
+    brim_prefix = (
+        "prusa_stl_brim"
+        if any(key.startswith("prusa_stl_brim_") for key in params)
+        else "prusa_brim"
+    )
     return SliceConfig(
         **_base_slice_config_fields(shared, build_axis),
         slicing_kernel="prusa",
@@ -2957,11 +3239,11 @@ def _parse_prusa_slice_config(
             # instead of allowing an old setting to make slicing fail.
             topology="macro_partition_zero_e",
         ),
-        brim_enabled=brim_enabled,
-        brim_width_mm=_float_param(params, "prusa_brim_width", 5.0),
-        brim_type=params.get("prusa_brim_type", ["outer_only"])[0],  # type: ignore[arg-type]
-        brim_separation_mm=_float_param(params, "prusa_brim_separation", 0.0),
-        brim_one_stroke=_bool_param(params, "prusa_brim_one_stroke", False),
+        brim_enabled=_bool_param(params, f"{brim_prefix}_enabled", False),
+        brim_width_mm=_float_param(params, f"{brim_prefix}_width", 5.0),
+        brim_type=params.get(f"{brim_prefix}_type", ["outer_only"])[0],  # type: ignore[arg-type]
+        brim_separation_mm=_float_param(params, f"{brim_prefix}_separation", 0.0),
+        brim_one_stroke=_bool_param(params, f"{brim_prefix}_one_stroke", False),
         start_x_mm=_core_xy_param(
             params,
             "core_part_position_x",
@@ -3344,7 +3626,10 @@ def align_fiber_template_paths_to_resin(
 
 
 def expand_fiber_template_for_resin_layers(
-    job, template_paths: list[list[list[float]]]
+    job,
+    template_paths: list[list[list[float]]],
+    *,
+    skip_initial_interfaces: int = DEFAULT_INITIAL_RESIN_ONLY_LAYERS,
 ) -> dict[int, list[list[list[float]]]]:
     resin_groups = [group for group in job.material_paths if group.material == "R"]
     resin_groups.sort(key=lambda group: group.layer_index)
@@ -3364,20 +3649,22 @@ def expand_fiber_template_for_resin_layers(
         for group in part_resin_groups
     }
 
-    # Physical layer 1 is resin-only by default.  The first fiber is inserted
-    # only after physical resin layer 2, whether or not the first layer also
-    # owns a Brim.  Retain the Brim flag as audit metadata, but do not let it
-    # change this shared material schedule.
+    # The shared schedule is resin-only on physical layer 1 by default, so
+    # the first fiber follows physical resin layer 2.  A zero skip includes
+    # that first interface.  The final resin layer remains a cap, and a Brim
+    # never changes the schedule.
     first_part_has_brim = False
     if part_resin_groups:
         roles_by_layer = job.meta.get("path_roles", {}).get("R", {})
         if isinstance(roles_by_layer, dict):
             roles = roles_by_layer.get(str(part_resin_groups[0].layer_index), [])
             first_part_has_brim = isinstance(roles, list) and "brim" in roles
-    skipped_fiber_layers = DEFAULT_INITIAL_RESIN_ONLY_LAYERS
+    if skip_initial_interfaces < 0:
+        raise ValueError("skip_initial_interfaces must be non-negative")
+    skipped_fiber_layers = int(skip_initial_interfaces)
     interlayer_schedule = plan_flat_resin_interlayers(
         (group.layer_index for group in part_resin_groups),
-        skip_initial_interfaces=DEFAULT_INITIAL_RESIN_ONLY_LAYERS,
+        skip_initial_interfaces=skipped_fiber_layers,
     )
 
     # Resin owns the layer grid. Fiber is a local lift above its matching
@@ -4372,6 +4659,7 @@ def _index_html() -> str:
     }}
     .surfaceToolButton.primary:hover {{ background: var(--accent-dark); }}
     .surfaceToolButton.quiet {{ border-color: var(--line); color: var(--muted); }}
+    .surfaceToolButton[hidden], .honeycombStrategyControls[hidden] {{ display: none; }}
     .surfaceContext {{
       width: min(1540px, calc(100% - 40px));
       margin: 0 auto;
@@ -5402,8 +5690,8 @@ def _index_html() -> str:
       </div>
       <div class="surfaceWorkspace">
         <div class="surfaceToolGroups">
-          <div class="surfaceToolGroup" aria-label="蜂窝结构 JSON 流程">
-            <span class="surfaceToolGroupLabel">蜂窝结构</span>
+          <div class="surfaceToolGroup" aria-label="蜂窝结构与实体实验 JSON 流程">
+            <span class="surfaceToolGroupLabel">蜂窝结构 / 实体实验</span>
             <button id="surfacePreviewButton" class="surfaceToolButton" type="button">打开设计器</button>
             <button id="conformalSpecButton" class="surfaceToolButton" type="button">导入设计 JSON</button>
             <button id="coreProcessSettingsTopButton" class="surfaceToolButton" type="button">Core 导出参数</button>
@@ -5435,17 +5723,17 @@ def _index_html() -> str:
     </div>
     <div class="surfaceContext">
       <div class="surfaceContextText">
-        <output id="conformalSpecResult" class="surfaceCollisionResult" aria-live="polite">尚未导入曲面或平面蜂窝结构 JSON。</output>
+        <output id="conformalSpecResult" class="surfaceCollisionResult" aria-live="polite">尚未导入曲面或平面蜂窝结构 JSON / 双正弦实体实验 JSON。</output>
         <output id="surfaceNpzCollisionResult" class="surfaceCollisionResult secondary" aria-live="polite"></output>
       </div>
-      <div class="honeycombStrategyControls">
-        <fieldset class="fiberStrategyToggle" aria-label="蜂窝结构连续纤维策略" title="曲面模式下，首个与末个纤维界面由设计 JSON 自动确定；纤维层范围由设计 JSON 的起始层与终止层规则自动确定。平面模式在除顶盖外的树脂层间生成纤维层；两者复用同一连续路径拓扑。">
+      <div class="honeycombStrategyControls" id="honeycombStrategyControls">
+        <fieldset class="fiberStrategyToggle" id="honeycombFiberStrategy" aria-label="蜂窝结构连续纤维策略" title="曲面模式下，首个与末个纤维界面由设计 JSON 自动确定；纤维层范围由设计 JSON 的起始层与终止层规则自动确定。平面模式在除顶盖外的树脂层间生成纤维层；两者复用同一连续路径拓扑。">
           <legend>连续纤维策略</legend>
           <label><input id="conformalFiberEnabled" type="checkbox" checked> 启用连续纤维路径</label>
         </fieldset>
         <fieldset class="fiberStrategyToggle honeycombBrimControl" aria-label="蜂窝 Brim 设置">
           <legend>蜂窝 Brim</legend>
-          <label for="prusaBrimEnabled" class="tooltipLabel" data-tooltip="在首层生成 Brim，用于增加平面或双正弦蜂窝的底部附着面积；默认关闭。"><input id="prusaBrimEnabled" type="checkbox"{prusa_checked('prusa_brim_enabled', False)}> 启用蜂窝 Brim</label>
+          <label for="prusaBrimEnabled" class="tooltipLabel" data-tooltip="在首层生成 Brim，用于增加平面、双正弦蜂窝或双正弦实体实验的底部附着面积；默认关闭。"><input id="prusaBrimEnabled" type="checkbox"{prusa_checked('prusa_brim_enabled', False)}> 启用蜂窝 Brim</label>
           <div id="prusaBrimSettings" class="prusaSettingsGrid prusaSubSettings honeycombBrimSettings" hidden>
             <div class="fieldGroup">
               <label for="prusaBrimWidth">Brim 宽度 mm</label>
@@ -5587,13 +5875,14 @@ def _index_html() -> str:
               </select>
             </div>
             <div class="fieldGroup span-3 prusaQuickField">
-              <label for="prusaInfillPattern" class="tooltipLabel" data-tooltip="Prusa 内部填充的几何图案和主方向。">Prusa 填充图案</label>
+              <label for="prusaInfillPattern" class="tooltipLabel" data-tooltip="各向同性填充从首层开始循环四个方向。2N+1 校验选项沿用原有的高度和层数要求。">Prusa 填充图案</label>
               <select id="prusaInfillPattern">
                 <option value="zigzag_horizontal" selected>横向 Zigzag</option>
                 <option value="zigzag_vertical">竖向 Zigzag</option>
                 <option value="zigzag_plus45">+45° Zigzag</option>
                 <option value="zigzag_minus45">-45° Zigzag</option>
-                <option value="isotropic">各向同性填充</option>
+                <option value="isotropic_from_first">各向同性填充</option>
+                <option value="isotropic">各向同性填充（2N+1 校验）</option>
                 <option value="triangles">三角填充</option>
                 <option value="concentric">同心轮廓填充</option>
               </select>
@@ -5606,6 +5895,9 @@ def _index_html() -> str:
           <div id="prusaNativeSettings">
             <h3>Prusa 原生路径参数</h3>
             <p class="notice">由 Prusa 完整生成轮廓、填充与空移；不使用项目原生的连续路径、三角形或之字形优化。</p>
+            <div class="prusaFeatureToggle">
+              <label for="prusaFiberOnFirstResinLayer" class="tooltipLabel checkboxLabel" data-tooltip="默认关闭：第一层只打树脂，纤维从第二层树脂之后开始，最顶层仍只打树脂。勾选后第一层树脂也铺同一条纤维路径，8 层树脂对应 7 层纤维；其余层序和路径规则不变。"><input id="prusaFiberOnFirstResinLayer" type="checkbox"{prusa_checked('prusa_fiber_on_first_resin_layer', False)}> 第一层树脂上打印纤维</label>
+            </div>
             <div class="prusaSettingsGrid">
               <div class="fieldGroup">
                 <label for="prusaStartX">零件起始 Travel X mm</label>
@@ -5627,6 +5919,30 @@ def _index_html() -> str:
                 <label for="prusaContourInfillOverlap" class="tooltipLabel" data-tooltip="填充与最内侧轮廓的重叠比例。适当搭边能避免两者之间留缝；过大可能造成局部过挤。">轮廓与填充搭边 %</label>
                 <input id="prusaContourInfillOverlap" type="number" min="0" max="99" step="0.1" value="{prusa_num('prusa_contour_infill_overlap', DEFAULT_RESIN_CONTOUR_INFILL_OVERLAP_PERCENT)}">
               </div>
+            </div>
+            <div class="prusaFeatureToggle">
+              <label for="prusaMatchFirstLayerFill" class="tooltipLabel checkboxLabel" data-tooltip="用首层层高切分零件，并让各层树脂填充采用首层的填充线宽。图案和填充率按所选设置执行。"><input id="prusaMatchFirstLayerFill" type="checkbox"{prusa_checked('prusa_match_first_layer_fill', False)}> 按首层参数打印</label>
+            </div>
+            <div class="prusaFeatureToggle">
+              <label for="prusaStlBrimEnabled" class="tooltipLabel checkboxLabel" data-tooltip="为普通 STL 的 Prusa 切片在首层生成 Brim。"><input id="prusaStlBrimEnabled" type="checkbox"{prusa_checked('prusa_stl_brim_enabled', False)}> 打印 Prusa Brim</label>
+            </div>
+            <div id="prusaStlBrimSettings" class="prusaSettingsGrid prusaSubSettings" hidden>
+              <div class="fieldGroup">
+                <label for="prusaStlBrimWidth">Brim 宽度 mm</label>
+                <input id="prusaStlBrimWidth" type="number" min="0" step="0.1" value="{prusa_num('prusa_stl_brim_width', 5.0)}">
+              </div>
+              <div class="fieldGroup">
+                <label for="prusaStlBrimType">Brim 类型</label>
+                <select id="prusaStlBrimType">
+                  <option value="outer_only"{prusa_selected('prusa_stl_brim_type', 'outer_only', 'outer_only')}>仅外侧</option>
+                  <option value="outer_and_inner"{prusa_selected('prusa_stl_brim_type', 'outer_only', 'outer_and_inner')}>外侧和内侧</option>
+                </select>
+              </div>
+              <div class="fieldGroup">
+                <label for="prusaStlBrimSeparation">Brim 分离间隙 mm</label>
+                <input id="prusaStlBrimSeparation" type="number" min="0" step="0.1" value="{prusa_num('prusa_stl_brim_separation', 0.0)}">
+              </div>
+              <label for="prusaStlBrimOneStroke" class="tooltipLabel checkboxLabel" data-tooltip="尝试将 Brim 连接为一条连续挤出路径。"><input id="prusaStlBrimOneStroke" type="checkbox"{prusa_checked('prusa_stl_brim_one_stroke', False)}> Brim 一笔画</label>
             </div>
             <div class="prusaFeatureToggle">
               <label for="prusaRaftEnabled" class="tooltipLabel checkboxLabel" data-tooltip="在零件底部生成可剥离的 Prusa 筏层，以改善首层附着与底面稳定性；不会额外生成悬垂支撑。"><input id="prusaRaftEnabled" type="checkbox"> 启用可剥离 Prusa 筏层</label>
@@ -5687,15 +6003,6 @@ def _index_html() -> str:
               <div class="fieldGroup">
                 <label for="prusaMinSkirtLength">最小裙边长度 mm</label>
                 <input id="prusaMinSkirtLength" type="number" min="0" step="1" value="10">
-              </div>
-            </div>
-            <div class="prusaFeatureToggle">
-              <label for="honeycombCenterlineEnabled" class="tooltipLabel checkboxLabel" data-tooltip="附加于完整 Prusa 切片之后：每层先打印正式 150×100 外框，再生成原始 STL 孔壁的蜂窝路径。每个宏观分区内以不跨孔的零挤出安全换段连接，分区之间采用最短安全空走；所有沉积蜂窝壁均不重走。区内连接转角不超过 90°，三岔节点在一个线宽内渐降/渐升挤出。启用后 Core 使用该附加路径，不使用原生 Prusa G-code。"><input id="honeycombCenterlineEnabled" type="checkbox"{prusa_checked('honeycomb_centerline_enabled', False)}> 蜂窝连续路径（每层外框）</label>
-              <div class="fieldGroup">
-                <label for="honeycombTopology" class="tooltipLabel" data-tooltip="从原始 STL 的蜂窝孔壁生成不重走轨迹；通过多起点安全连接搜索，优先减少宏观分区数。分区内以不跨孔、转角不超过 90° 的零挤出安全换段连接；分区之间为最短安全空走。三岔节点以 1/3 挤出量平滑过渡。">蜂窝拓扑</label>
-                <select id="honeycombTopology">
-                  <option value="macro_partition_zero_e"{prusa_selected('honeycomb_topology', 'macro_partition_zero_e', 'macro_partition_zero_e')}>原始 STL 孔壁（最少宏观分区，区内零挤出安全换段）</option>
-                </select>
               </div>
             </div>
             <details id="prusaAdvancedSettings" class="advancedSettings">
@@ -6202,6 +6509,7 @@ def _index_html() -> str:
     const conformalSpecButton = document.getElementById('conformalSpecButton');
     const conformalSliceButton = document.getElementById('conformalSliceButton');
     const conformalDebugExportButton = document.getElementById('conformalDebugExportButton');
+    const honeycombStrategyControls = document.getElementById('honeycombStrategyControls');
     const conformalSpecInput = document.getElementById('conformalSpecInput');
     const conformalSpecResult = document.getElementById('conformalSpecResult');
     const conformalDebugDownload = document.getElementById('conformalDebugDownload');
@@ -6212,6 +6520,7 @@ def _index_html() -> str:
     const conformalFiberEnabled = document.getElementById('conformalFiberEnabled');
     let selectedConformalSpec = null;
     let selectedLatticeDesignLabel = '蜂窝结构';
+    let selectedSolidExperiment = false;
     let conformalDebugExportEnabled = false;
     // v2 intentionally starts conformal jobs with continuous fiber enabled.
     // Do not restore the retired v1 default-off mixed-wall state.
@@ -6327,7 +6636,7 @@ def _index_html() -> str:
       const originalLabel = conformalSpecButton.textContent;
       conformalSpecButton.textContent = '正在识别…';
       conformalSpecResult.className = 'surfaceCollisionResult';
-      conformalSpecResult.textContent = '正在检查蜂窝结构设计参数…';
+      conformalSpecResult.textContent = '正在检查设计 JSON 参数…';
       try {{
         const payload = new FormData();
         payload.append('conformal_spec', file, file.name);
@@ -6338,21 +6647,34 @@ def _index_html() -> str:
         const part = summary.part;
         const lattice = summary.lattice;
         selectedLatticeDesignLabel = summary.design_label || '蜂窝结构';
-        let fiberText = summary.design_kind === 'planar_honeycomb'
-          ? '；启用纤维时覆盖除顶盖外的树脂层间界面'
-          : '；启用纤维时按设计曲率区间自动确定层间界面';
-        if (lattice.print_outer_contour_fiber) fiberText += '；每个含纤维层增加一条独立闭合外轮廓纤维';
+        selectedSolidExperiment = summary.format === 'solid_double_sine_spec_v1';
+        // The experiment has its own fixed fiber schedule, so only the
+        // honeycomb fiber-strategy fieldset is hidden; the Brim control stays
+        // available because the experiment route honors it.
+        document.getElementById('honeycombFiberStrategy').hidden = selectedSolidExperiment;
+        conformalDebugExportButton.hidden = selectedSolidExperiment;
         conformalSpecResult.className = 'surfaceCollisionResult ok';
-        conformalSpecResult.textContent = `已识别${{selectedLatticeDesignLabel}}模式：${{part.length_mm}} × ${{part.width_mm}} × ${{part.final_height_mm}} mm；${{lattice.wall_width_mm}} mm 墙体（${{lattice.wall_bead_count}} 条 2 mm 沉积道），单元边长 ${{lattice.base_cell_size_mm}} mm${{fiberText}}。实际树脂/纤维层高由当前 Core 工艺参数决定。`;
+        if (selectedSolidExperiment) {{
+          conformalSpecResult.textContent = `已识别${{selectedLatticeDesignLabel}}：${{part.length_mm}} × ${{part.width_mm}} mm；固定 ${{part.resin_layer_count}} 层实体树脂曲面 ZigZag，末层纤维、之上再覆一层满曲率树脂和第二条纤维路径。层高及工艺参数由当前 Core 设置决定；蜂窝纤维策略不适用，Brim 可用于首层附着。`;
+        }} else {{
+          let fiberText = summary.design_kind === 'planar_honeycomb'
+            ? '；启用纤维时覆盖除顶盖外的树脂层间界面'
+            : '；启用纤维时按设计曲率区间自动确定层间界面';
+          if (lattice.print_outer_contour_fiber) fiberText += '；每个含纤维层增加一条独立闭合外轮廓纤维';
+          conformalSpecResult.textContent = `已识别${{selectedLatticeDesignLabel}}模式：${{part.length_mm}} × ${{part.width_mm}} × ${{part.final_height_mm}} mm；${{lattice.wall_width_mm}} mm 墙体（${{lattice.wall_bead_count}} 条 2 mm 沉积道），单元边长 ${{lattice.base_cell_size_mm}} mm${{fiberText}}。实际树脂/纤维层高由当前 Core 工艺参数决定。`;
+        }}
         selectedConformalSpec = file;
         conformalSliceButton.disabled = false;
         statusEl.className = 'status ok';
-        statusEl.textContent = selectedLatticeDesignLabel + '设计已载入。可直接生成连续路径，并写入 Core NPZ。';
+        statusEl.textContent = selectedLatticeDesignLabel + '设计已载入。可直接生成路径，并写入 Core NPZ。';
       }} catch (error) {{
         selectedConformalSpec = null;
+        selectedSolidExperiment = false;
+        document.getElementById('honeycombFiberStrategy').hidden = false;
+        conformalDebugExportButton.hidden = false;
         conformalSliceButton.disabled = true;
         conformalSpecResult.className = 'surfaceCollisionResult error';
-        conformalSpecResult.textContent = '蜂窝结构 JSON 无法使用：' + error.message;
+        conformalSpecResult.textContent = '设计 JSON 无法使用：' + error.message;
         statusEl.className = 'status error';
         statusEl.textContent = conformalSpecResult.textContent;
       }} finally {{
@@ -6420,8 +6742,13 @@ def _index_html() -> str:
       try {{
         const formData = new FormData();
         formData.append('conformal_spec', selectedConformalSpec, selectedConformalSpec.name);
-        formData.append('conformal_debug_export', conformalDebugExportEnabled ? 'true' : 'false');
-        formData.append('conformal_fiber_enabled', conformalFiberEnabled.checked ? 'true' : 'false');
+        if (!selectedSolidExperiment) {{
+          formData.append('conformal_debug_export', conformalDebugExportEnabled ? 'true' : 'false');
+          formData.append('conformal_fiber_enabled', conformalFiberEnabled.checked ? 'true' : 'false');
+        }}
+        // Brim is shared by the honeycomb and the solid-experiment routes, so
+        // it is sent in both modes.  Only the honeycomb fiber strategy stays
+        // gated above.
         formData.append('prusa_brim_enabled', prusaBrimEnabledInput.checked ? 'true' : 'false');
         formData.append('prusa_brim_width', document.getElementById('prusaBrimWidth').value);
         formData.append('prusa_brim_type', document.getElementById('prusaBrimType').value);
@@ -6455,9 +6782,11 @@ def _index_html() -> str:
         }}
         statusEl.className = 'status ok';
         const fiberReport = result.fiber_reinforcement;
-        const fiberInterfaceText = fiberReport?.enabled
-          ? `；已生成与树脂连续路径同拓扑的 F 路径，共 ${{fiberReport.total_fiber_path_count}} 条，并已纳入最终高度层程`
-          : '；本次未启用连续纤维策略';
+        const fiberInterfaceText = result.design_kind === 'solid_double_sine_experiment'
+          ? '；末层纤维、覆盖树脂层和第二条纤维路径已写入 Core（共 2 次 CUT）'
+          : fiberReport?.enabled
+            ? `；已生成与树脂连续路径同拓扑的 F 路径，共 ${{fiberReport.total_fiber_path_count}} 条，并已纳入最终高度层程`
+            : '；本次未启用连续纤维策略';
         const extrusionHeight = fiberReport?.post_fiber_resin_extrusion_height;
         const effectiveResinHeight = Number(extrusionHeight?.effective_resin_extrusion_height_mm);
         const extrusionHeightText = extrusionHeight?.enabled && Number.isFinite(effectiveResinHeight)
@@ -6469,7 +6798,7 @@ def _index_html() -> str:
         const heightText = Number.isFinite(plannedHeight) && Number.isFinite(targetHeight)
           ? `；目标最终高度 ${{targetHeight.toFixed(3)}} mm，本次层程 ${{plannedHeight.toFixed(3)}} mm`
           : '';
-        statusEl.textContent = '完成：' + (result.design_label || selectedLatticeDesignLabel) + '连续路径已生成，并已写出 Core NPZ。' + fiberInterfaceText + extrusionHeightText + heightText;
+        statusEl.textContent = '完成：' + (result.design_label || selectedLatticeDesignLabel) + '连续路径已生成，并已写出 Core NPZ。' + fiberInterfaceText + extrusionHeightText + (result.design_kind === 'solid_double_sine_experiment' ? '' : heightText);
         const workflowTiming = result.workflow_timing || {{}};
         const totalSeconds = Number(workflowTiming.total_s);
         const coreSeconds = Number(workflowTiming.core_export_s ?? result.core_export_seconds);
@@ -6638,6 +6967,8 @@ def _index_html() -> str:
     const raftBottomOffsetInput = document.getElementById('raftBottomOffset');
     const raftSecondOffsetInput = document.getElementById('raftSecondOffset');
     const prusaNativeSettings = document.getElementById('prusaNativeSettings');
+    const prusaMatchFirstLayerFillInput = document.getElementById('prusaMatchFirstLayerFill');
+    const prusaInfillWidthInput = document.getElementById('prusaInfillWidth');
     document.getElementById('prusaSkirtEnabled')?.closest('.prusaFeatureToggle')?.remove();
     document.getElementById('prusaSkirtSettings')?.remove();
     const prusaQuickFields = document.querySelectorAll('.prusaQuickField');
@@ -6653,6 +6984,8 @@ def _index_html() -> str:
     ];
     const prusaBrimEnabledInput = document.getElementById('prusaBrimEnabled');
     const prusaBrimSettings = document.getElementById('prusaBrimSettings');
+    const prusaStlBrimEnabledInput = document.getElementById('prusaStlBrimEnabled');
+    const prusaStlBrimSettings = document.getElementById('prusaStlBrimSettings');
     const prusaBrimSettingIds = [
       'prusaBrimWidth', 'prusaBrimType', 'prusaBrimSeparation', 'prusaBrimOneStroke'
     ];
@@ -6758,6 +7091,7 @@ def _index_html() -> str:
       ['prusaRaftContactDensity', 'prusa_raft_contact_density'],
       ['prusaRaftContactExtrusionWidth', 'prusa_raft_contact_extrusion_width'],
       ['prusaBrimWidth', 'prusa_brim_width'], ['prusaBrimSeparation', 'prusa_brim_separation'],
+      ['prusaStlBrimWidth', 'prusa_stl_brim_width'], ['prusaStlBrimSeparation', 'prusa_stl_brim_separation'],
       ['prusaExternalPerimeterWidth', 'prusa_external_perimeter_width'],
       ['prusaPerimeterWidth', 'prusa_perimeter_width'], ['prusaInfillWidth', 'prusa_infill_width'],
       ['prusaXySizeCompensation', 'prusa_xy_size_compensation'],
@@ -6767,16 +7101,18 @@ def _index_html() -> str:
     ];
     const prusaBooleanSettings = [
       ['prusaPrintPerimeters', 'prusa_print_perimeters'], ['prusaRaftEnabled', 'prusa_raft_enabled'],
+      ['prusaMatchFirstLayerFill', 'prusa_match_first_layer_fill'],
       ['prusaRaftAutoContact', 'prusa_raft_auto_contact'],
       ['prusaGapFillEnabled', 'prusa_gap_fill_enabled'],
       ['prusaBrimEnabled', 'prusa_brim_enabled'], ['prusaBrimOneStroke', 'prusa_brim_one_stroke'],
-      ['honeycombCenterlineEnabled', 'honeycomb_centerline_enabled']
+      ['prusaStlBrimEnabled', 'prusa_stl_brim_enabled'], ['prusaStlBrimOneStroke', 'prusa_stl_brim_one_stroke'],
+      ['prusaFiberOnFirstResinLayer', 'prusa_fiber_on_first_resin_layer']
     ];
     const prusaSelectSettings = [
       ['slicingKernel', 'slicing_kernel'], ['buildAxis', 'build_axis'],
       ['prusaInfillPattern', 'prusa_infill_pattern'], ['prusaPerimeterGenerator', 'prusa_perimeter_generator'],
       ['prusaSeamPosition', 'prusa_seam_position'], ['prusaBrimType', 'prusa_brim_type'],
-      ['honeycombTopology', 'honeycomb_topology']
+      ['prusaStlBrimType', 'prusa_stl_brim_type']
     ];
     function setInitialValue(id, value) {{
       const input = document.getElementById(id);
@@ -7316,6 +7652,11 @@ def _index_html() -> str:
         }}
       }};
       setPanelState(prusaNativeSettings, !isPyslm && !isLegacy);
+      const isPrusa = !isPyslm && !isLegacy;
+      const matchFirstLayerFill = isPrusa && prusaMatchFirstLayerFillInput.checked;
+      layerHeightInput.disabled = matchFirstLayerFill;
+      prusaInfillWidthInput.disabled = !isPrusa || matchFirstLayerFill;
+      setPanelState(prusaStlBrimSettings, !isPyslm && !isLegacy && prusaStlBrimEnabledInput.checked);
       for (const field of prusaQuickFields) {{
         field.hidden = isPyslm || isLegacy;
         for (const control of field.querySelectorAll('input, select, textarea')) {{
@@ -7384,6 +7725,8 @@ def _index_html() -> str:
     prusaRaftEnabledInput.addEventListener('change', syncKernelControls);
     prusaRaftAutoContactInput.addEventListener('change', syncKernelControls);
     prusaBrimEnabledInput.addEventListener('change', syncKernelControls);
+    prusaStlBrimEnabledInput.addEventListener('change', syncKernelControls);
+    prusaMatchFirstLayerFillInput.addEventListener('change', syncKernelControls);
     corePrimelineEnabledInput.addEventListener('change', syncKernelControls);
     applyInitialSavedSettings();
     installAdvancedPopups();
@@ -7510,8 +7853,10 @@ def _index_html() -> str:
       if (slicingKernelInput.value === 'prusa') {{
         formData.append('prusa_perimeter_count', document.getElementById('prusaPerimeterCount').value);
         formData.append('prusa_print_perimeters', document.getElementById('prusaPrintPerimeters').checked ? 'true' : 'false');
-        formData.append('honeycomb_centerline_enabled', document.getElementById('honeycombCenterlineEnabled').checked ? 'true' : 'false');
-        formData.append('honeycomb_topology', document.getElementById('honeycombTopology').value);
+        formData.append('prusa_fiber_on_first_resin_layer', document.getElementById('prusaFiberOnFirstResinLayer').checked ? 'true' : 'false');
+        formData.append('prusa_match_first_layer_fill', String(
+          prusaMatchFirstLayerFillInput.checked && !prusaMatchFirstLayerFillInput.disabled
+        ));
         formData.append('prusa_infill_pattern', document.getElementById('prusaInfillPattern').value);
         formData.append('prusa_infill_density', document.getElementById('prusaInfillDensity').value);
         formData.append('prusa_contour_infill_overlap', document.getElementById('prusaContourInfillOverlap').value);
@@ -7525,11 +7870,11 @@ def _index_html() -> str:
         formData.append('prusa_raft_contact_layer_height', document.getElementById('prusaRaftContactLayerHeight').value);
         formData.append('prusa_raft_contact_density', document.getElementById('prusaRaftContactDensity').value);
         formData.append('prusa_raft_contact_extrusion_width', document.getElementById('prusaRaftContactExtrusionWidth').value);
-        formData.append('prusa_brim_enabled', prusaBrimEnabledInput.checked ? 'true' : 'false');
-        formData.append('prusa_brim_width', document.getElementById('prusaBrimWidth').value);
-        formData.append('prusa_brim_type', document.getElementById('prusaBrimType').value);
-        formData.append('prusa_brim_separation', document.getElementById('prusaBrimSeparation').value);
-        formData.append('prusa_brim_one_stroke', document.getElementById('prusaBrimOneStroke').checked ? 'true' : 'false');
+        formData.append('prusa_stl_brim_enabled', prusaStlBrimEnabledInput.checked ? 'true' : 'false');
+        formData.append('prusa_stl_brim_width', document.getElementById('prusaStlBrimWidth').value);
+        formData.append('prusa_stl_brim_type', document.getElementById('prusaStlBrimType').value);
+        formData.append('prusa_stl_brim_separation', document.getElementById('prusaStlBrimSeparation').value);
+        formData.append('prusa_stl_brim_one_stroke', document.getElementById('prusaStlBrimOneStroke').checked ? 'true' : 'false');
         formData.append('prusa_perimeter_generator', document.getElementById('prusaPerimeterGenerator').value);
         formData.append('prusa_gap_fill_enabled', document.getElementById('prusaGapFillEnabled').checked ? 'true' : 'false');
         formData.append('prusa_infill_anchor', document.getElementById('prusaInfillAnchor').value);

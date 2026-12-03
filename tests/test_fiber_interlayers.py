@@ -47,3 +47,24 @@ def test_ordinary_flat_slicer_records_the_shared_interlayer_policy():
     assert job.meta["slicing"]["fiber_layer_interface_policy"] == (
         FLAT_RESIN_INTERLAYER_POLICY_SOURCE
     )
+
+
+def test_zero_initial_skip_adds_fiber_after_the_first_resin_layer_only():
+    resin_paths = [
+        MaterialPaths(
+            index,
+            "R",
+            [np.asarray([[0.0, 0.0, z], [1.0, 0.0, z]], dtype=np.float64)],
+        )
+        for index, z in enumerate(0.2 * (np.arange(8) + 1))
+    ]
+    job = ExternalSourceJob(material_paths=resin_paths, meta={"slicing": {}})
+
+    paths = expand_fiber_template_for_resin_layers(
+        job,
+        [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]],
+        skip_initial_interfaces=0,
+    )
+
+    assert sorted(paths) == [0, 1, 2, 3, 4, 5, 6]
+    assert job.meta["slicing"]["fiber_initial_resin_only_layer_count"] == 0

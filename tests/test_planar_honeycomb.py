@@ -303,6 +303,7 @@ def test_main_ui_planar_json_honors_disabled_fiber_toggle(tmp_path: Path):
                 "core_resin_layer_height": ["0.5"],
                 "conformal_fiber_enabled": ["false"],
                 "prusa_brim_enabled": ["true"],
+                "prusa_stl_brim_enabled": ["false"],
                 "prusa_brim_width": ["3"],
                 "prusa_brim_type": ["outer_only"],
                 "prusa_brim_separation": ["0.2"],

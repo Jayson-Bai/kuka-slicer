@@ -902,24 +902,28 @@ def test_fiber_interpath_travels_are_included_in_the_source_preview_timeline():
     ]
 
 
-def test_core_download_bundles_split_parts_and_sidecars(tmp_path: Path):
+def test_core_download_merges_split_parts_into_one_injectable_npz(tmp_path: Path):
     output = tmp_path / "part_core.npz"
-    (tmp_path / "part_core_part0000.npz").write_bytes(b"part0")
-    (tmp_path / "part_core_part0001.npz").write_bytes(b"part1")
-    (tmp_path / "part_core.offset.json").write_text("{}", encoding="utf-8")
-    (tmp_path / "part_core.timing.json").write_text("{}", encoding="utf-8")
+    manifest = np.asarray('{"format":"core_npz_local_injection_v2"}')
+    vocab = np.asarray([b"PRINT"])
+    for index, values in enumerate((np.arange(2), np.arange(2, 4))):
+        np.savez_compressed(
+            tmp_path / f"part_core_part{index:04d}.npz",
+            seq=values.astype(np.uint32),
+            x=values.astype(np.float32),
+            core_injection_manifest=manifest,
+            move_type_vocab_keys=vocab,
+        )
 
-    package = _core_output_download_path(output)
+    merged = _core_output_download_path(output)
 
-    assert package.suffix == ".zip"
-    with zipfile.ZipFile(package) as archive:
-        assert set(archive.namelist()) == {
-            "part_core_part0000.npz",
-            "part_core_part0001.npz",
-            "part_core.offset.json",
-            "part_core.timing.json",
-        }
-        assert all(entry.compress_type == zipfile.ZIP_STORED for entry in archive.infolist())
+    assert merged == output
+    with np.load(merged, allow_pickle=False) as data:
+        assert "core_injection_manifest" in data.files
+        assert data["seq"].tolist() == [0, 1, 2, 3]
+        assert data["x"].tolist() == [0, 1, 2, 3]
+        assert data["core_injection_manifest"].item() == manifest.item()
+        assert data["move_type_vocab_keys"].tobytes() == vocab.tobytes()
 
 
 def test_ui_uses_final_core_preview_and_exposes_core_export_progress():
