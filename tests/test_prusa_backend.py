@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from kuka_slicer.prusa_backend import slice_mesh_to_job_with_prusa
-from kuka_slicer.slicer import PrusaGeometryConfig, PrusaRaftConfig, SliceConfig
+from kuka_slicer.slicer import PrusaGeometryConfig, PrusaRaftConfig, SliceConfig, slice_mesh_to_job
 from kuka_slicer.stl_io import Mesh
+from kuka_slicer.ui_server import _parse_prusa_slice_config, _parse_shared_slice_config
 
 
-def test_isotropic_schedule_is_forwarded_as_explicit_prusa_fill_angles(monkeypatch):
+@pytest.mark.parametrize(
+    ("pattern", "height"),
+    [("isotropic", 5.0), ("isotropic_from_first", 4.0)],
+)
+def test_isotropic_schedule_is_forwarded_as_explicit_prusa_fill_angles(monkeypatch, pattern, height):
     received: dict[str, object] = {}
 
     class Native:
@@ -16,16 +22,16 @@ def test_isotropic_schedule_is_forwarded_as_explicit_prusa_fill_angles(monkeypat
             return {"layers": []}
 
     monkeypatch.setattr("kuka_slicer.prusa_backend.require_native", lambda: Native())
-    mesh = Mesh(_cube_triangles(10.0))
+    mesh = Mesh(_cube_triangles(height))
 
-    job = slice_mesh_to_job_with_prusa(
+    job = slice_mesh_to_job(
         mesh,
         SliceConfig(
             slicing_kernel="prusa",
             layer_height=0.5,
             first_layer_height=0.5,
             line_width=2.0,
-            infill_pattern="isotropic",
+            infill_pattern=pattern,
             infill_density=100.0,
             contour_infill_overlap=2.0,
         ),
@@ -35,6 +41,61 @@ def test_isotropic_schedule_is_forwarded_as_explicit_prusa_fill_angles(monkeypat
     assert received["fill_angle_schedule"] == [45.0, 0.0, -45.0, 90.0]
     assert received["perimeter_infill_overlap"] == 2.0
     assert job.meta["slicing"]["prusa_fill_angle_schedule"] == [45.0, 0.0, -45.0, 90.0]
+
+
+def test_prusa_old_isotropic_still_rejects_a_four_mm_part():
+    mesh = Mesh(_cube_triangles(4.0))
+    config = SliceConfig(
+        slicing_kernel="prusa",
+        layer_height=0.5,
+        first_layer_height=0.5,
+        infill_pattern="isotropic",
+    )
+
+    with pytest.raises(ValueError, match=r"2N\+1 mm"):
+        slice_mesh_to_job(mesh, config)
+
+
+@pytest.mark.parametrize(
+    ("pattern", "native_pattern", "angles"),
+    [
+        ("isotropic_from_first", "rectilinear", [45.0, 0.0, -45.0, 90.0]),
+        ("zigzag_vertical", "rectilinear", [90.0]),
+        ("concentric", "concentric", []),
+    ],
+)
+def test_match_first_layer_fill_keeps_the_selected_prusa_pattern(
+    monkeypatch, pattern, native_pattern, angles
+):
+    received = {}
+
+    class Native:
+        supports_match_first_layer_fill = True
+
+        def slice_print_paths(self, vertices, faces, **kwargs):
+            received.update(kwargs)
+            return {"layers": []}
+
+    monkeypatch.setattr("kuka_slicer.prusa_backend.require_native", lambda: Native())
+    monkeypatch.setattr("kuka_slicer.ui_server._load_prusa_params", lambda: {})
+    params = {
+        "prusa_match_first_layer_fill": ["true"],
+        "prusa_infill_pattern": [pattern],
+        "prusa_infill_density": ["100"],
+        "layer_height": ["0.4"],
+        "first_layer_height": ["0.5"],
+        "line_width": ["2"],
+    }
+    config = _parse_prusa_slice_config(params, _parse_shared_slice_config(params, "prusa"), "z")
+    job = slice_mesh_to_job(Mesh(_cube_triangles(4.0)), config)
+
+    assert received["match_first_layer_fill"] is True
+    assert received["layer_height"] == received["first_layer_height"] == 0.5
+    assert received["line_width"] == 2.0
+    assert received["infill_pattern"] == native_pattern
+    assert received["fill_angle_schedule"] == angles
+    assert received["infill_density"] == 100.0
+    assert job.meta["slicing"]["prusa_geometry"]["match_first_layer_fill"] is True
 
 
 def test_prusa_backend_preserves_native_deposit_and_travel_motion_order(monkeypatch):

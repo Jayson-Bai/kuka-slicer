@@ -10,7 +10,7 @@ from __future__ import annotations
 import numpy as np
 
 from .external_npz import ExternalSourceJob, MaterialPaths, TravelPaths
-from .prusa_bridge import require_native
+from .prusa_bridge import PrusaBridgeUnavailable, require_native
 from .stl_io import Mesh
 from .slicer import (
     DEFAULT_MATERIAL_PROCESS,
@@ -62,11 +62,15 @@ def slice_mesh_to_job_with_prusa(mesh: Mesh, config: SliceConfig) -> ExternalSou
         raise ValueError("Prusa slicing kernel currently supports resin material R only")
     if config.curve_mode != "flat":
         raise ValueError("Prusa slicing kernel currently supports flat Z layers only")
-    pattern = _PRUSA_PATTERN_NAMES.get(config.infill_pattern)
+    # Both isotropic modes use the same native pattern and angle cycle.
+    pattern_key = (
+        "isotropic" if config.infill_pattern == "isotropic_from_first" else config.infill_pattern
+    )
+    pattern = _PRUSA_PATTERN_NAMES.get(pattern_key)
     if pattern is None:
         raise ValueError(f"unsupported Prusa infill pattern: {config.infill_pattern!r}")
     fill_angle_schedule = _PRUSA_FILL_ANGLE_SCHEDULES.get(
-        config.infill_pattern,
+        pattern_key,
         [],
     )
 
@@ -85,6 +89,11 @@ def slice_mesh_to_job_with_prusa(mesh: Mesh, config: SliceConfig) -> ExternalSou
     faces = np.arange(vertices.shape[0], dtype=np.int32).reshape(-1, 3)
 
     native = require_native()
+    native_options: dict[str, bool] = {}
+    if config.prusa_geometry.match_first_layer_fill:
+        if not getattr(native, "supports_match_first_layer_fill", False):
+            raise PrusaBridgeUnavailable("按首层参数打印需要重新构建并加载 Prusa 原生桥接")
+        native_options["match_first_layer_fill"] = True
     result = native.slice_print_paths(
         vertices,
         faces,
@@ -125,6 +134,7 @@ def slice_mesh_to_job_with_prusa(mesh: Mesh, config: SliceConfig) -> ExternalSou
         elephant_foot_compensation=float(config.prusa_geometry.elephant_foot_compensation),
         avoid_crossing_max_detour=float(config.prusa_geometry.avoid_crossing_max_detour),
         seam_position=config.prusa_geometry.seam_position,
+        **native_options,
     )
 
     material_paths: list[MaterialPaths] = []

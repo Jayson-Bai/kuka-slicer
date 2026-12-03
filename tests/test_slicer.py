@@ -4231,6 +4231,7 @@ def test_ui_exposes_slicing_kernel_input():
     assert 'honeycombBrimSettings' in html
     assert html.index('id="conformalFiberEnabled"') < html.index('id="prusaBrimEnabled"')
     assert html.index('id="prusaBrimEnabled"') < html.index('id="prusaNativeSettings"')
+    assert html.index('id="prusaNativeSettings"') < html.index('id="prusaStlBrimEnabled"')
     assert '<div class="sectionTitleRow">' in html
     assert '<div id="fiberNotice" class="notice fiberNotice"></div>' in html
     assert '.inputBand .bandGrid {' in html
@@ -4452,6 +4453,61 @@ def test_prusa_config_reads_detachable_native_raft_settings(monkeypatch):
         "contact_density": 100.0,
         "contact_extrusion_width": 1.5,
     }
+
+
+def test_prusa_stl_brim_uses_its_own_saved_and_submitted_settings(monkeypatch):
+    monkeypatch.setattr(
+        "kuka_slicer.ui_server._load_prusa_params", lambda: {"prusa_brim_enabled": True}
+    )
+    html = _index_html()
+    assert 'id="prusaBrimEnabled" type="checkbox" checked' in html
+    assert 'id="prusaStlBrimEnabled" type="checkbox" checked' not in html
+
+    shared = {
+        "layer_height": 0.5,
+        "first_layer_height": 0.5,
+        "line_width": 2.0,
+        "z_min": None,
+        "z_max": None,
+        "tolerance": 0.001,
+    }
+    legacy_fields = {
+        "prusa_brim_enabled": ["true"],
+        "prusa_brim_width": ["15"],
+        "prusa_brim_type": ["no_brim"],
+        "prusa_brim_separation": ["0.4"],
+        "prusa_brim_one_stroke": ["true"],
+    }
+    legacy = _parse_prusa_slice_config(legacy_fields, shared, "z")
+    assert legacy.brim_enabled is True
+    assert legacy.brim_width_mm == 15.0
+
+    disabled = _parse_prusa_slice_config(
+        {**legacy_fields, "prusa_stl_brim_enabled": ["false"]}, shared, "z"
+    )
+    assert disabled.brim_enabled is False
+    assert disabled.brim_width_mm == 5.0
+    assert disabled.brim_type == "outer_only"
+    assert disabled.brim_separation_mm == 0.0
+    assert disabled.brim_one_stroke is False
+
+    enabled = _parse_prusa_slice_config(
+        {
+            "prusa_brim_enabled": ["false"],
+            "prusa_stl_brim_enabled": ["true"],
+            "prusa_stl_brim_width": ["7.5"],
+            "prusa_stl_brim_type": ["outer_and_inner"],
+            "prusa_stl_brim_separation": ["0.2"],
+            "prusa_stl_brim_one_stroke": ["true"],
+        },
+        shared,
+        "z",
+    )
+    assert enabled.brim_enabled is True
+    assert enabled.brim_width_mm == 7.5
+    assert enabled.brim_type == "outer_and_inner"
+    assert enabled.brim_separation_mm == 0.2
+    assert enabled.brim_one_stroke is True
 
 
 def test_prusa_config_reads_advanced_native_geometry_and_path_settings():

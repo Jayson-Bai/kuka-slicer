@@ -14,6 +14,7 @@ import math
 import numpy as np
 
 from .honeycomb_pathing import HoleSafeTravelRouter, solid_geometry_at_z
+from .prusa_contour_travel import route_prusa_contour_travels
 from .slicer import (
     SliceConfig,
     _connect_brim_paths_one_stroke,
@@ -41,8 +42,9 @@ def apply_legacy_resin_optimization(job, planning_mesh: Mesh, config: SliceConfi
     their immediately following travels are regenerated with
     ``HoleSafeTravelRouter``. Infill paths are deliberately not merged or
     reordered. When the UI enables Brim one-stroke, native ``brim`` blocks use
-    their separate accepted boundary connector. Perimeters and unrelated Prusa
-    travels remain untouched.
+    their separate accepted boundary connector. Every remaining ordinary Prusa
+    travel that enters deposited material is then replaced by the shorter
+    exterior-contour route. Perimeters and deposited geometry stay untouched.
     """
 
     # Keep the SourceJob contract boundary runtime-only.  The slicer package
@@ -57,7 +59,7 @@ def apply_legacy_resin_optimization(job, planning_mesh: Mesh, config: SliceConfi
     roles_by_layer = job.meta.get("path_roles", {}).get("R", {})
     original_order = job.meta.get("motion_order", {})
     if not isinstance(roles_by_layer, dict) or not isinstance(original_order, dict):
-        return job
+        return route_prusa_contour_travels(job, planning_mesh, config)
 
     updated_layers = []
     updated_order = dict(original_order)
@@ -111,7 +113,7 @@ def apply_legacy_resin_optimization(job, planning_mesh: Mesh, config: SliceConfi
         changed_layers.append(layer.index)
 
     if not changed_layers:
-        return job
+        return route_prusa_contour_travels(job, planning_mesh, config)
     meta = dict(job.meta)
     meta["path_roles"] = {**dict(job.meta.get("path_roles", {})), "R": roles_by_layer}
     meta["motion_order"] = updated_order
@@ -119,7 +121,11 @@ def apply_legacy_resin_optimization(job, planning_mesh: Mesh, config: SliceConfi
     meta["legacy_resin_optimized_layers"] = changed_layers
     meta["legacy_brim_optimized_layers"] = brim_changed_layers
     meta["prusa_terminal_infill_loop_trim_layers"] = terminal_loop_trim_layers
-    return SourceJob(meta=meta, layers=updated_layers)
+    return route_prusa_contour_travels(
+        SourceJob(meta=meta, layers=updated_layers),
+        planning_mesh,
+        config,
+    )
 
 
 def _trim_terminal_infill_loops(

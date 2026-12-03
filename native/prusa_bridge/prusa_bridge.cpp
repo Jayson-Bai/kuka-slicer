@@ -429,7 +429,8 @@ py::dict slice_print_paths(
     bool brim_enabled,
     double brim_width,
     const std::string &brim_type,
-    double brim_separation)
+    double brim_separation,
+    bool match_first_layer_fill)
 {
     if (!std::isfinite(layer_height) || !std::isfinite(first_layer_height) || !std::isfinite(line_width) || !std::isfinite(infill_density) || !std::isfinite(perimeter_infill_overlap) ||
         !std::isfinite(raft_expansion) || !std::isfinite(raft_first_layer_density) || !std::isfinite(raft_first_layer_expansion) || !std::isfinite(raft_contact_distance) ||
@@ -473,6 +474,8 @@ py::dict slice_print_paths(
     }
     if (first_layer_height <= 0.0)
         first_layer_height = layer_height;
+    if (match_first_layer_fill)
+        layer_height = first_layer_height;
     for (const double angle : fill_angle_schedule)
         if (!std::isfinite(angle))
             throw py::value_error("fill_angle_schedule must contain only finite angles");
@@ -526,8 +529,17 @@ py::dict slice_print_paths(
         config.set_deserialize_strict("external_perimeter_extrusion_width", std::to_string(*external_perimeter_width));
     if (perimeter_width.has_value())
         config.set_deserialize_strict("perimeter_extrusion_width", std::to_string(*perimeter_width));
-    if (infill_width.has_value())
+    if (match_first_layer_fill) {
+        // The first solid layer uses Prusa's first-layer width override.
+        // Apply its resolved width to the three fill roles on subsequent
+        // layers while retaining the native pattern and perimeter settings.
+        const double first_width = config.get_abs_value("first_layer_extrusion_width", first_layer_height);
+        const double fill_width = first_width > 0.0 ? first_width : line_width;
+        for (const char *key : {"infill_extrusion_width", "solid_infill_extrusion_width", "top_infill_extrusion_width"})
+            config.set_deserialize_strict(key, std::to_string(fill_width));
+    } else if (infill_width.has_value()) {
         config.set_deserialize_strict("infill_extrusion_width", std::to_string(*infill_width));
+    }
     config.set("xy_size_compensation", xy_size_compensation);
     config.set("elefant_foot_compensation", elephant_foot_compensation);
     config.set_deserialize_strict(
@@ -603,6 +615,7 @@ PYBIND11_MODULE(prusa_bridge, module)
 {
     module.doc() = "PrusaSlicer geometry and full FFF path bridge for KUKA Surface Slicer.";
     module.attr("__version__") = "PrusaSlicer-2.9.6";
+    module.attr("supports_match_first_layer_fill") = true;
     module.def(
         "slice_expolygons",
         &slice_expolygons,
@@ -651,5 +664,6 @@ PYBIND11_MODULE(prusa_bridge, module)
         py::arg("brim_width") = 5.0,
         py::arg("brim_type") = "outer_only",
         py::arg("brim_separation") = 0.0,
+        py::arg("match_first_layer_fill") = false,
         "Run the Prusa FFF path planner and return deposited XYZ/E paths plus travel XYZ paths.");
 }

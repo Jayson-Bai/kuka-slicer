@@ -39,6 +39,7 @@ InfillPattern = Literal[
     "concentric",
     "zigzag",
     "isotropic",
+    "isotropic_from_first",
 ]
 BuildAxis = Literal["x", "y", "z"]
 SlicingKernel = Literal["legacy", "pyslm", "prusa"]
@@ -292,9 +293,11 @@ class PrusaGeometryConfig:
     xy_size_compensation: float = 0.0
     elephant_foot_compensation: float = 0.0
     avoid_crossing_max_detour: float = 0.0
-    # Randomize the contour start between layers so consecutive layers do not
-    # all begin at the same seam location.
-    seam_position: Literal["aligned", "nearest", "rear", "random"] = "random"
+    # Keep every layer's contour start nearest the previous endpoint.  The
+    # Prusa postprocess places the first endpoint at the part's lower left,
+    # so later layers continue from that corner instead of a random seam.
+    seam_position: Literal["aligned", "nearest", "rear", "random"] = "nearest"
+    match_first_layer_fill: bool = False
 
     def __post_init__(self) -> None:
         if self.perimeter_generator not in ("arachne", "classic"):
@@ -332,6 +335,7 @@ class PrusaGeometryConfig:
             "external_perimeter_width": self.external_perimeter_width,
             "perimeter_width": self.perimeter_width,
             "infill_width": self.infill_width,
+            "match_first_layer_fill": self.match_first_layer_fill,
             "xy_size_compensation": self.xy_size_compensation,
             "elephant_foot_compensation": self.elephant_foot_compensation,
             "avoid_crossing_max_detour": self.avoid_crossing_max_detour,
@@ -413,6 +417,10 @@ class SliceConfig:
             object.__setattr__(self, "first_layer_height", self.layer_height)
         if not math.isfinite(self.first_layer_height) or self.first_layer_height <= 0:
             raise ValueError("first_layer_height must be positive")
+        if self.prusa_geometry.match_first_layer_fill:
+            if self.slicing_kernel != "prusa" or self.material != "R" or self.honeycomb_pathing.enabled:
+                raise ValueError("按首层参数打印仅适用于普通 Prusa 树脂切片")
+            object.__setattr__(self, "layer_height", self.first_layer_height)
         if not math.isfinite(self.line_width) or self.line_width <= 0:
             raise ValueError("line_width must be positive")
         if not math.isfinite(self.start_x_mm) or not math.isfinite(self.start_y_mm):
@@ -439,8 +447,11 @@ class SliceConfig:
             "concentric",
             "zigzag",
             "isotropic",
+            "isotropic_from_first",
         ):
             raise ValueError("unsupported infill_pattern")
+        if self.infill_pattern == "isotropic_from_first" and self.slicing_kernel != "prusa":
+            raise ValueError("isotropic_from_first is only supported by the Prusa slicing kernel")
         if self.infill_density < 0 or self.infill_density > 100:
             raise ValueError("infill_density must be in the range [0, 100]")
         if self.infill_overlap < 0 or self.infill_overlap >= 100:
