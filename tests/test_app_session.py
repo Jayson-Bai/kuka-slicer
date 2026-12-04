@@ -174,3 +174,57 @@ def test_main_ui_exposes_surface_tool_launchers() -> None:
     assert "surfaceToolButtons['surface-preview'].addEventListener" in html
     assert "surfaceToolButtons['surface-map'].addEventListener" not in html
     assert "/launch-tool?tool=" in html
+
+
+@pytest.mark.skipif(app_session.sys.platform != "win32", reason="Windows process tree cleanup test")
+def test_stop_process_terminates_child_worker_tree_on_windows() -> None:
+    import ctypes
+    import subprocess
+    import sys
+
+    parent = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import subprocess, sys, time; "
+                "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+                "print(child.pid, flush=True); "
+                "time.sleep(60)"
+            ),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    child_pid = 0
+    try:
+        assert parent.stdout is not None
+        line = parent.stdout.readline().strip()
+        child_pid = int(line)
+        assert child_pid > 0
+
+        app_session._stop_process(parent)
+        assert parent.poll() is not None
+
+        # Verify the spawned child process also exited cleanly (no orphan).
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        SYNCHRONIZE = 0x00100000
+        handle = kernel32.OpenProcess(SYNCHRONIZE, False, child_pid)
+        if handle:
+            try:
+                wait_rc = int(kernel32.WaitForSingleObject(handle, 5000))
+                assert wait_rc == 0  # WAIT_OBJECT_0
+            finally:
+                kernel32.CloseHandle(handle)
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait(timeout=5)
+        if child_pid > 0:
+            subprocess.run(
+                ["taskkill", "/PID", str(child_pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )

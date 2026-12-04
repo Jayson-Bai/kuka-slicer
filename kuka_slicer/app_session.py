@@ -20,6 +20,7 @@ _TOOLS: dict[str, tuple[str, tuple[str, ...]]] = {
 }
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _BREAKAWAY_FALLBACK_WINERRORS = {5, 87}
+_REAL_POPEN = subprocess.Popen
 
 
 class _ManagedProcess(Protocol):
@@ -394,7 +395,40 @@ def _find_browser() -> Path:
     raise RuntimeError("未找到 Microsoft Edge 或 Google Chrome，无法创建受控界面窗口")
 
 
+def _terminate_windows_process_tree(pid: int) -> bool:
+    """Terminate a Windows server and its descendant Core worker processes."""
+
+    if sys.platform != "win32" or pid <= 0:
+        return False
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        subprocess.run(
+            ["taskkill", "/PID", str(int(pid)), "/T", "/F"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+            timeout=10.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
 def _stop_process(process: _ManagedProcess) -> None:
+    if process.poll() is not None:
+        return
+    if (
+        sys.platform == "win32"
+        and isinstance(process, (_REAL_POPEN, _WindowsDetachedProcess))
+        and getattr(process, "pid", None)
+    ):
+        if _terminate_windows_process_tree(int(process.pid)):
+            try:
+                process.wait(timeout=5)
+                return
+            except subprocess.TimeoutExpired:
+                pass
     if process.poll() is not None:
         return
     process.terminate()
