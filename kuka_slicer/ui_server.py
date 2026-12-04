@@ -6017,14 +6017,6 @@ def _index_html() -> str:
             </div>
             <div class="prusaSettingsGrid">
               <div class="fieldGroup">
-                <label for="prusaStartX">零件起始 Travel X mm</label>
-                <input id="prusaStartX" name="prusaStartX" type="number" step="0.001" value="{prusa_num('prusa_start_x_mm', core_defaults.start_x_mm)}">
-              </div>
-              <div class="fieldGroup">
-                <label for="prusaStartY">零件起始 Travel Y mm</label>
-                <input id="prusaStartY" name="prusaStartY" type="number" step="0.001" value="{prusa_num('prusa_start_y_mm', core_defaults.start_y_mm)}">
-              </div>
-              <div class="fieldGroup">
                 <label for="prusaPerimeterCount" class="tooltipLabel" data-tooltip="零件外轮廓和内轮廓的总圈数。更多圈数会提升边缘强度与尺寸稳定性，但会增加打印时间。">边界圈数</label>
                 <input id="prusaPerimeterCount" type="number" min="1" step="1" value="{prusa_num('prusa_perimeter_count', 2)}">
               </div>
@@ -6880,8 +6872,8 @@ def _index_html() -> str:
         // a Prusa job.  Without these values it falls back to the local Core
         // print_params.json, which moves the primeline away from the visible
         // design placement (and differs between development machines).
-        formData.append('prusa_start_x_mm', document.getElementById('prusaStartX').value);
-        formData.append('prusa_start_y_mm', document.getElementById('prusaStartY').value);
+        formData.append('prusa_start_x_mm', document.getElementById('corePartPositionX').value);
+        formData.append('prusa_start_y_mm', document.getElementById('corePartPositionY').value);
         appendCurrentCoreSettings(formData);
         const response = await fetch('/conformal-slice', {{ method: 'POST', body: formData }});
         const queued = await response.json();
@@ -7210,8 +7202,7 @@ def _index_html() -> str:
     ];
     const prusaNumberSettings = [
       ['layerHeight', 'layer_height'], ['firstLayerHeight', 'first_layer_height'],
-      ['lineWidth', 'line_width'], ['prusaStartX', 'prusa_start_x_mm'],
-      ['prusaStartY', 'prusa_start_y_mm'], ['prusaPerimeterCount', 'prusa_perimeter_count'],
+      ['lineWidth', 'line_width'], ['prusaPerimeterCount', 'prusa_perimeter_count'],
       ['prusaInfillDensity', 'prusa_infill_density'], ['prusaContourInfillOverlap', 'prusa_contour_infill_overlap'],
       ['prusaRaftLayers', 'prusa_raft_layers'], ['prusaRaftExpansion', 'prusa_raft_expansion'],
       ['prusaRaftFirstLayerDensity', 'prusa_raft_first_layer_density'],
@@ -7262,8 +7253,6 @@ def _index_html() -> str:
         const source = group === 'root' ? core : core[group];
         if (input && source && source[key] !== undefined) input.checked = Boolean(source[key]);
       }}
-      setInitialValue('prusaStartX', initialPrusaParams.prusa_start_x_mm ?? core.start_x_mm);
-      setInitialValue('prusaStartY', initialPrusaParams.prusa_start_y_mm ?? core.start_y_mm);
       // Core owns the part origin now.  Prefer its persisted value over the
       // retired Prusa aliases, which may remain at their old 10/10 defaults.
       setInitialValue('corePartPositionX', core.start_x_mm ?? initialPrusaParams.prusa_start_x_mm);
