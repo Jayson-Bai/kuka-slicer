@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from dataclasses import asdict, replace
 from email import policy
@@ -8,6 +9,7 @@ import html
 import importlib
 import json
 import math
+import os
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -370,8 +372,10 @@ def _merge_split_core_npz(parts: list[Path], destination: Path) -> None:
     }
     temporary = destination.with_name(f".{destination.name}.partial")
     try:
+        _ensure_offline_planner_import_paths()
+        npz_exporter_module = importlib.import_module("path_processing_core.npz_exporter")
         with temporary.open("wb") as handle:
-            np.savez_compressed(handle, **merged)
+            npz_exporter_module._save_npz_compressed_fast(handle, merged)
         temporary.replace(destination)
     except Exception:
         temporary.unlink(missing_ok=True)
@@ -530,6 +534,50 @@ def _preview_slerp_rows(
     )
 
 
+def _collapse_preview_blocks(
+    px: np.ndarray,
+    py: np.ndarray,
+    pz: np.ndarray,
+    anchor_mask: np.ndarray,
+    block_size: int,
+    pre_tol_sq: float,
+) -> np.ndarray:
+    """Vectorized block pre-filter whose max chord error is bounded by ``sqrt(pre_tol_sq)``."""
+
+    count = len(px)
+    n_blocks = (count - 1) // block_size
+    if n_blocks < 2:
+        return np.arange(count, dtype=np.int64)
+    starts_b = np.arange(n_blocks, dtype=np.int64) * block_size
+    ends_b = starts_b + block_size
+    offsets = np.arange(1, block_size, dtype=np.int64)[None, :]
+    idx_2d = starts_b[:, None] + offsets
+    bx0 = px[starts_b][:, None]
+    by0 = py[starts_b][:, None]
+    bz0 = pz[starts_b][:, None]
+    bcx = (px[ends_b] - px[starts_b])[:, None]
+    bcy = (py[ends_b] - py[starts_b])[:, None]
+    bcz = (pz[ends_b] - pz[starts_b])[:, None]
+    csq = bcx * bcx + bcy * bcy + bcz * bcz
+    bdx = px[idx_2d] - bx0
+    bdy = py[idx_2d] - by0
+    bdz = pz[idx_2d] - bz0
+    safe_csq = np.where(csq > 1e-24, csq, 1.0)
+    bt = np.clip((bdx * bcx + bdy * bcy + bdz * bcz) / safe_csq, 0.0, 1.0)
+    bt = np.where(csq > 1e-24, bt, 0.0)
+    bex = bdx - bt * bcx
+    bey = bdy - bt * bcy
+    bez = bdz - bt * bcz
+    max_err_sq = np.max(bex * bex + bey * bey + bez * bez, axis=1)
+    has_anchor = np.any(anchor_mask[idx_2d], axis=1)
+    collapsible = (max_err_sq <= pre_tol_sq) & (~has_anchor)
+    if not np.any(collapsible):
+        return np.arange(count, dtype=np.int64)
+    keep_mask = np.ones(count, dtype=bool)
+    keep_mask[idx_2d[collapsible]] = False
+    return np.flatnonzero(keep_mask)
+
+
 def _error_bounded_preview_indices(
     points: np.ndarray,
     *,
@@ -543,70 +591,146 @@ def _error_bounded_preview_indices(
     count = len(values)
     if count <= 2:
         return np.arange(count, dtype=np.int64)
+    px = np.ascontiguousarray(values[:, 0])
+    py = np.ascontiguousarray(values[:, 1])
+    pz = np.ascontiguousarray(values[:, 2])
+
     mandatory = np.asarray(mandatory_indices, dtype=np.int64)
     mandatory = mandatory[(mandatory >= 0) & (mandatory < count)]
-    selected = set(np.unique(np.r_[0, mandatory, count - 1]).tolist())
+    anchor_mask = np.zeros(count, dtype=bool)
+    anchor_mask[0] = True
+    anchor_mask[count - 1] = True
+    if mandatory.size:
+        anchor_mask[mandatory] = True
+
     # A distance-only simplifier can erase collinear backtracking entirely.
     # Preserve reversals from the final NPZ even when they fit inside the
     # display tolerance, including turns separated by stationary rows.
-    edges = np.diff(values[:, :3], axis=0)
-    moving = np.flatnonzero(np.linalg.norm(edges, axis=1) > 1e-9)
+    edx = np.diff(px)
+    edy = np.diff(py)
+    edz = np.diff(pz)
+    moving = np.flatnonzero((edx * edx + edy * edy + edz * edz) > 1e-18)
     if len(moving) > 1:
+        m0 = moving[:-1]
+        m1 = moving[1:]
         reversals = np.flatnonzero(
-            np.sum(edges[moving[:-1]] * edges[moving[1:]], axis=1) < 0.0
+            (edx[m0] * edx[m1] + edy[m0] * edy[m1] + edz[m0] * edz[m1]) < 0.0
         )
-        selected.update((moving[reversals] + 1).tolist())
-        selected.update(moving[reversals + 1].tolist())
-    anchors = sorted(selected)
-    stack = [(left, right) for left, right in zip(anchors, anchors[1:])]
+        if reversals.size:
+            anchor_mask[moving[reversals] + 1] = True
+            anchor_mask[moving[reversals + 1]] = True
+
+    tol = max(float(xyz_tolerance_mm), 1e-12)
     quaternions = (
         _kuka_abc_quaternion_rows(values[:, 3:6])
         if values.shape[1] >= 6
         else None
     )
 
+    if quaternions is None:
+        idx_map = np.arange(count, dtype=np.int64)
+        cur_px, cur_py, cur_pz, cur_mask = px, py, pz, anchor_mask
+        used_tol = 0.0
+        # Multi-scale triangle-inequality-safe pre-filter: each collapsed block
+        # stays within ``tol * frac``, leaving ``tol - used_tol`` for exact DP
+        # so every original NPZ row remains strictly within ``xyz_tolerance_mm``.
+        for block_size, frac in ((256, 0.05), (32, 0.05), (8, 0.05)):
+            if len(cur_px) <= block_size * 2:
+                continue
+            sub = _collapse_preview_blocks(
+                cur_px, cur_py, cur_pz, cur_mask, block_size, (tol * frac) ** 2
+            )
+            if len(sub) < len(cur_px):
+                idx_map = idx_map[sub]
+                cur_px = cur_px[sub]
+                cur_py = cur_py[sub]
+                cur_pz = cur_pz[sub]
+                cur_mask = cur_mask[sub]
+                used_tol += tol * frac
+        dp_tol_sq = max(tol - used_tol, tol * 0.5) ** 2
+        sub_anchors = np.flatnonzero(cur_mask).tolist()
+        sub_selected = set(sub_anchors)
+        stack = [(left, right) for left, right in zip(sub_anchors, sub_anchors[1:])]
+        while stack:
+            start, end = stack.pop()
+            if end - start <= 1:
+                continue
+            x0 = float(cur_px[start])
+            y0 = float(cur_py[start])
+            z0 = float(cur_pz[start])
+            cx = float(cur_px[end]) - x0
+            cy = float(cur_py[end]) - y0
+            cz = float(cur_pz[end]) - z0
+            chord_sq = cx * cx + cy * cy + cz * cz
+            s1 = start + 1
+            dx = cur_px[s1:end] - x0
+            dy = cur_py[s1:end] - y0
+            dz = cur_pz[s1:end] - z0
+            if chord_sq > 1e-24:
+                t = (dx * cx + dy * cy + dz * cz) * (1.0 / chord_sq)
+                np.clip(t, 0.0, 1.0, out=t)
+                ex = dx - t * cx
+                ey = dy - t * cy
+                ez = dz - t * cz
+                err_sq = ex * ex + ey * ey + ez * ez
+            else:
+                err_sq = dx * dx + dy * dy + dz * dz
+            worst_offset = int(np.argmax(err_sq))
+            if float(err_sq[worst_offset]) <= dp_tol_sq:
+                continue
+            split = s1 + worst_offset
+            sub_selected.add(split)
+            stack.append((start, split))
+            stack.append((split, end))
+        return idx_map[np.asarray(sorted(sub_selected), dtype=np.int64)]
+
+    anchors = np.flatnonzero(anchor_mask).tolist()
+    selected = set(anchors)
+    stack = [(left, right) for left, right in zip(anchors, anchors[1:])]
+    inv_tol = 1.0 / tol
+    inv_orient_tol = 1.0 / max(float(orientation_tolerance_deg), 1e-12)
     while stack:
         start, end = stack.pop()
         if end - start <= 1:
             continue
-        interior_indices = np.arange(start + 1, end, dtype=np.int64)
-        interior_xyz = values[interior_indices, :3]
-        chord = values[end, :3] - values[start, :3]
-        chord_squared = float(np.dot(chord, chord))
-        if chord_squared > 1e-24:
-            fractions = np.clip(
-                ((interior_xyz - values[start, :3]) @ chord) / chord_squared,
-                0.0,
-                1.0,
-            )
-            projected = values[start, :3] + fractions[:, None] * chord
-            xyz_errors = np.linalg.norm(interior_xyz - projected, axis=1)
+        s1 = start + 1
+        x0 = float(px[start])
+        y0 = float(py[start])
+        z0 = float(pz[start])
+        cx = float(px[end]) - x0
+        cy = float(py[end]) - y0
+        cz = float(pz[end]) - z0
+        chord_sq = cx * cx + cy * cy + cz * cz
+        dx = px[s1:end] - x0
+        dy = py[s1:end] - y0
+        dz = pz[s1:end] - z0
+        if chord_sq > 1e-24:
+            fractions = (dx * cx + dy * cy + dz * cz) * (1.0 / chord_sq)
+            np.clip(fractions, 0.0, 1.0, out=fractions)
+            ex = dx - fractions * cx
+            ey = dy - fractions * cy
+            ez = dz - fractions * cz
+            xyz_errors = np.sqrt(ex * ex + ey * ey + ez * ez)
         else:
-            fractions = (interior_indices - start) / float(end - start)
-            xyz_errors = np.linalg.norm(
-                interior_xyz - values[start, :3], axis=1
-            )
-        score = xyz_errors / max(float(xyz_tolerance_mm), 1e-12)
+            fractions = np.arange(1, end - start, dtype=np.float64) / float(end - start)
+            xyz_errors = np.sqrt(dx * dx + dy * dy + dz * dz)
+        score = xyz_errors * inv_tol
 
-        if quaternions is not None:
-            interpolated = _preview_slerp_rows(
-                quaternions[start], quaternions[end], fractions
-            )
-            orientation_dots = np.clip(
-                np.abs(np.sum(interpolated * quaternions[interior_indices], axis=1)),
-                0.0,
-                1.0,
-            )
-            orientation_errors = np.degrees(2.0 * np.arccos(orientation_dots))
-            score = np.maximum(
-                score,
-                orientation_errors / max(float(orientation_tolerance_deg), 1e-12),
-            )
+        interpolated = _preview_slerp_rows(
+            quaternions[start], quaternions[end], fractions
+        )
+        orientation_dots = np.clip(
+            np.abs(np.sum(interpolated * quaternions[s1:end], axis=1)),
+            0.0,
+            1.0,
+        )
+        orientation_errors = np.degrees(2.0 * np.arccos(orientation_dots))
+        score = np.maximum(score, orientation_errors * inv_orient_tol)
 
         worst_offset = int(np.argmax(score))
         if float(score[worst_offset]) <= 1.0:
             continue
-        split = int(interior_indices[worst_offset])
+        split = s1 + worst_offset
         selected.add(split)
         stack.append((start, split))
         stack.append((split, end))
@@ -874,121 +998,178 @@ def _preview_payload_from_final_core_npz(
             is_wipe = (np.isin(data["core_injection_role"], list(wipe_codes)) & ~is_print
                        if wipe_codes and "core_injection_role" in data.files else np.zeros(count, dtype=bool))
             indices = np.flatnonzero(valid)
-            start = 0
-            while start < len(indices):
-                first = int(indices[start])
-                is_fiber = bool(is_print[first] and tool_id[first] == 1)
-                is_resin = bool(is_print[first] and not is_fiber)
-                role = "fiber" if is_fiber else "final_resin" if is_resin else "resin_wipe" if is_wipe[first] else "travel"
-                is_travel = not (is_fiber or is_resin)
-                end = start + 1
-                while end < len(indices):
-                    previous = int(indices[end - 1])
-                    current = int(indices[end])
-                    current_is_fiber = bool(is_print[current] and tool_id[current] == 1)
-                    current_is_resin = bool(is_print[current] and not current_is_fiber)
-                    current_role = (
-                        "fiber" if current_is_fiber
-                        else "final_resin" if current_is_resin
-                        else "resin_wipe" if is_wipe[current]
-                        else "travel"
-                    )
-                    same_path = path_id[current] == path_id[first]
-                    # Final NPZ path IDs describe Core command boundaries,
-                    # not a discontinuity in the RSI point sequence.  For
-                    # adjacent non-event Travel rows, join the browser path
-                    # across those metadata boundaries while retaining every
-                    # final XYZABC point.  This is intentionally display-only:
-                    # no avoidance waypoint, sequence value, or exported NPZ
-                    # row is changed.
-                    adjacent_travel = role == "travel" and current_role == "travel"
-                    if (
-                        current != previous + 1
-                        or layer[current] != layer[first]
-                        or current_role != role
-                        or tool_id[current] != tool_id[first]
-                        or (
-                            not adjacent_travel
-                            and (not same_path or path_end[previous] == 1)
-                        )
-                    ):
-                        break
-                    end += 1
+            role_names = ("travel", "resin_wipe", "final_resin", "fiber")
+            role_code = np.where(
+                is_print & (tool_id == 1),
+                3,
+                np.where(is_print, 2, np.where(is_wipe, 1, 0)),
+            )
+            v_layer = layer[indices]
+            v_role = role_code[indices]
+            v_tool = tool_id[indices]
+            v_pid = path_id[indices]
+            v_pend = path_end[indices]
+            if len(indices) > 1:
+                # Final NPZ path IDs describe Core command boundaries,
+                # not a discontinuity in the RSI point sequence.  For
+                # adjacent non-event Travel rows, join the browser path
+                # across those metadata boundaries while retaining every
+                # final XYZABC point.  This is intentionally display-only:
+                # no avoidance waypoint, sequence value, or exported NPZ
+                # row is changed.
+                adj_travel = (v_role[:-1] == 0) & (v_role[1:] == 0)
+                breaks = np.flatnonzero(
+                    (indices[1:] != indices[:-1] + 1)
+                    | (v_layer[1:] != v_layer[:-1])
+                    | (v_role[1:] != v_role[:-1])
+                    | (v_tool[1:] != v_tool[:-1])
+                    | ((~adj_travel) & ((v_pid[1:] != v_pid[:-1]) | (v_pend[:-1] == 1)))
+                ) + 1
+                seg_starts = np.r_[0, breaks]
+                seg_ends = np.r_[breaks, len(indices)]
+            else:
+                seg_starts = np.array([0], dtype=np.int64)
+                seg_ends = np.array([len(indices)], dtype=np.int64)
 
-                segment_indices = indices[start:end]
-                is_stationary_process = not is_travel and bool(
-                    np.ptp(x[segment_indices]) <= 1e-9
-                    and np.ptp(y[segment_indices]) <= 1e-9
-                    and np.ptp(z[segment_indices]) <= 1e-9
+            # Because ``indices[k] != indices[k-1] + 1`` always starts a new
+            # segment, every segment is a contiguous slice ``[first:last)``.
+            seg_specs: list[tuple[int, int, int, int]] = []
+            for s_i, e_i in zip(seg_starts.tolist(), seg_ends.tolist()):
+                first = int(indices[s_i])
+                last = int(indices[e_i - 1]) + 1
+                seg_specs.append((first, last, int(v_role[s_i]), int(v_layer[s_i])))
+
+            def _decimate_segment(spec: tuple[int, int, int, int]):
+                first, last, r_code, lay_idx = spec
+                role = role_names[r_code]
+                is_fiber = r_code == 3
+                is_travel = r_code < 2
+                sx = x[first:last]
+                sy = y[first:last]
+                sz = z[first:last]
+                if not is_travel and (
+                    float(sx.max() - sx.min()) <= 1e-9
+                    and float(sy.max() - sy.min()) <= 1e-9
+                    and float(sz.max() - sz.min()) <= 1e-9
+                ):
+                    return None
+                seg_curved = bool(not is_travel and float(sz.max() - sz.min()) > 1e-7)
+                segment_extrusion = (
+                    extrusion[first:last]
+                    if not is_travel and extrusion is not None
+                    else None
                 )
-                point_columns = [x[segment_indices], y[segment_indices], z[segment_indices]]
-                if include_abc:
-                    point_columns.extend((a[segment_indices], b[segment_indices], c[segment_indices]))
-                point_array = np.column_stack(point_columns)
-                if len(point_array) and not is_stationary_process:
-                    if not is_travel and float(np.ptp(z[segment_indices])) > 1e-7:
-                        has_curved_deposition = True
-                    segment_extrusion = (
-                        extrusion[segment_indices]
-                        if not is_travel and extrusion is not None
-                        else None
-                    )
-                    # Measure the exported deposition samples before preview
-                    # simplification. Travel/process lifts must not become a
-                    # material's layer height, and curved layers need a range.
-                    if not is_travel:
-                        height_indices = np.arange(len(segment_indices))
-                        if segment_extrusion is not None:
-                            depositing_edges = np.flatnonzero(np.diff(segment_extrusion) > 1e-12)
-                            height_indices = np.unique(np.r_[depositing_edges, depositing_edges + 1])
-                        if height_indices.size:
-                            heights = z[segment_indices[height_indices]]
-                            material = "fiber" if is_fiber else "resin"
-                            layer_bounds = material_z_bounds_by_layer.setdefault(int(layer[first]), {})
-                            previous_bounds = layer_bounds.get(material, [float("inf"), float("-inf")])
-                            layer_bounds[material] = [
-                                min(previous_bounds[0], float(heights.min())),
-                                max(previous_bounds[1], float(heights.max())),
-                            ]
-                    mandatory = _preview_mandatory_indices(
-                        path_id[segment_indices],
-                        path_end[segment_indices],
-                        segment_extrusion,
-                    )
-                    display_indices = _error_bounded_preview_indices(
-                        point_array,
-                        mandatory_indices=mandatory,
-                    )
-                    points = point_array[display_indices].tolist()
-                    source_extrusion = (
-                        segment_extrusion[display_indices].tolist()
-                        if segment_extrusion is not None
-                        else None
-                    )
-                    source_preview_points += len(point_array)
-                    display_preview_points += len(points)
-                    chunks = (
-                        _preview_path_chunks(
-                            points,
-                            source_extrusion,
-                            max_points=_FINAL_CORE_PREVIEW_MAX_POINTS,
+                seg_z_bounds = None
+                if not is_travel:
+                    if segment_extrusion is not None:
+                        depositing_edges = np.flatnonzero(
+                            np.diff(segment_extrusion) > 1e-12
                         )
-                        if not is_travel
-                        else [(points, None)]
+                        if depositing_edges.size:
+                            dep_mask = np.zeros(last - first, dtype=bool)
+                            dep_mask[depositing_edges] = True
+                            dep_mask[depositing_edges + 1] = True
+                            heights = sz[dep_mask]
+                            seg_z_bounds = (
+                                "fiber" if is_fiber else "resin",
+                                float(heights.min()),
+                                float(heights.max()),
+                            )
+                    elif last > first:
+                        seg_z_bounds = (
+                            "fiber" if is_fiber else "resin",
+                            float(sz.min()),
+                            float(sz.max()),
+                        )
+
+                point_columns = [sx, sy, sz]
+                if include_abc:
+                    point_columns.extend((a[first:last], b[first:last], c[first:last]))
+                point_array = np.column_stack(point_columns)
+                mandatory = _preview_mandatory_indices(
+                    path_id[first:last],
+                    path_end[first:last],
+                    segment_extrusion,
+                )
+                display_indices = _error_bounded_preview_indices(
+                    point_array,
+                    mandatory_indices=mandatory,
+                )
+                points = point_array[display_indices].tolist()
+                source_extrusion = (
+                    segment_extrusion[display_indices].tolist()
+                    if segment_extrusion is not None
+                    else None
+                )
+                return (
+                    lay_idx,
+                    role,
+                    is_travel,
+                    int(path_id[first]),
+                    len(point_array),
+                    seg_curved,
+                    seg_z_bounds,
+                    points,
+                    source_extrusion,
+                )
+
+            if count >= 50_000 and len(seg_specs) >= 4:
+                with ThreadPoolExecutor(
+                    max_workers=min(8, len(seg_specs), max(1, os.cpu_count() or 1))
+                ) as pool:
+                    decimated_segments = list(pool.map(_decimate_segment, seg_specs))
+            else:
+                decimated_segments = [_decimate_segment(spec) for spec in seg_specs]
+
+            for seg_result in decimated_segments:
+                if seg_result is None:
+                    continue
+                (
+                    lay_idx,
+                    role,
+                    is_travel,
+                    seg_path_id,
+                    src_len,
+                    seg_curved,
+                    seg_z_bounds,
+                    points,
+                    source_extrusion,
+                ) = seg_result
+                if seg_curved:
+                    has_curved_deposition = True
+                if seg_z_bounds is not None:
+                    material, z_lo, z_hi = seg_z_bounds
+                    layer_bounds = material_z_bounds_by_layer.setdefault(lay_idx, {})
+                    previous_bounds = layer_bounds.get(
+                        material, [float("inf"), float("-inf")]
                     )
-                    for chunk_points, chunk_extrusion in chunks:
-                        entry: dict[str, object] = {
-                            "kind": "travel" if is_travel else "deposit",
-                            "role": role,
-                            "points": chunk_points,
-                            "path_id": int(path_id[first]),
-                            "order": order,
-                        }
-                        if chunk_extrusion is not None:
-                            entry["extrusion"] = chunk_extrusion
-                        entries_by_layer.setdefault(int(layer[first]), []).append(entry)
-                        order += 1
-                start = end
+                    layer_bounds[material] = [
+                        min(previous_bounds[0], z_lo),
+                        max(previous_bounds[1], z_hi),
+                    ]
+                source_preview_points += src_len
+                display_preview_points += len(points)
+                chunks = (
+                    _preview_path_chunks(
+                        points,
+                        source_extrusion,
+                        max_points=_FINAL_CORE_PREVIEW_MAX_POINTS,
+                    )
+                    if not is_travel
+                    else [(points, None)]
+                )
+                for chunk_points, chunk_extrusion in chunks:
+                    entry: dict[str, object] = {
+                        "kind": "travel" if is_travel else "deposit",
+                        "role": role,
+                        "points": chunk_points,
+                        "path_id": seg_path_id,
+                        "order": order,
+                    }
+                    if chunk_extrusion is not None:
+                        entry["extrusion"] = chunk_extrusion
+                    entries_by_layer.setdefault(lay_idx, []).append(entry)
+                    order += 1
 
     all_entries = [entry for entries in entries_by_layer.values() for entry in entries]
     if not all_entries:
@@ -1812,10 +1993,11 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
             )
 
         try:
-            # Limit the whole UI task, including native slicing and the Core
-            # trajectory export.  Nested slice_mesh_to_job calls reuse this
-            # re-entrant guard.
-            with limit_slicer_task() as cpu_limit:
+            # Core itself owns this workflow's CPU budget through a bounded
+            # per-layer process pool. Avoid constraining the parent process
+            # affinity too: Windows children otherwise inherit a scheduling
+            # restriction that can serialize the intended parallel export.
+            with limit_slicer_task(apply_affinity=False) as cpu_limit:
                 result = self._handle_slice(
                     query,
                     request_data=request_data,
@@ -2141,6 +2323,7 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
                 core_params,
                 progress_callback=core_progress,
                 chunk_size=5_000_000,
+                reuse_parallel_workers=True,
             )
         else:
             core_stats = export_runner.convert_source_job(
@@ -2150,6 +2333,7 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
                 params=core_params,
                 progress_callback=core_progress,
                 chunk_size=5_000_000,
+                reuse_parallel_workers=True,
             )
         progress(98, "正在完成系统 NPZ 和时间元数据写入")
         # Display the exported execution geometry for every slicing branch.

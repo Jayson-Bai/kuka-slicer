@@ -37,6 +37,31 @@ class RsiTimingAccumulator:
         self.trajectory_rows += 1
         return value
 
+    def append_trajectory_time_batch(self, category: str, count: int):
+        """Record ``count`` consecutive RSI trajectory rows with exact float64 stepping."""
+        import numpy as np
+
+        if category not in self._category_time_s:
+            raise ValueError(f"unsupported timing category: {category}")
+        if count <= 0:
+            return np.empty(0, dtype=np.float32)
+        dt = self.dt
+        steps = np.full(count, dt, dtype=np.float64)
+        if self.trajectory_rows == 0:
+            steps[0] = self._time_s
+            advancing = count - 1
+        else:
+            steps[0] = self._time_s + dt
+            advancing = count
+        times64 = np.cumsum(steps)
+        self._time_s = float(times64[-1])
+        if advancing > 0:
+            cat_steps = np.full(advancing, dt, dtype=np.float64)
+            cat_steps[0] = self._category_time_s[category] + dt
+            self._category_time_s[category] = float(np.cumsum(cat_steps)[-1])
+        self.trajectory_rows += count
+        return times64.astype(np.float32)
+
     def append_event_time(
         self, event_type: str = "", payload: str = "", trigger_seq: int = -1,
     ) -> float:

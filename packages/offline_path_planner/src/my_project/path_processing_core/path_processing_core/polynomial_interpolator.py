@@ -13,6 +13,8 @@ import bisect
 import math
 import time
 
+import numpy as np
+
 from .types import Position, GlobalCurveCommand, validate_source_e_profile
 from .kuka_orientation import (
     kuka_abc_to_quaternion,
@@ -202,6 +204,112 @@ def _eval_bspline_point(
     return Position(x=x, y=y, z=z, a=a, b=b, c=c), span
 
 
+def _eval_bspline_cubic_batch(
+    u_arr: np.ndarray,
+    knots_arr: np.ndarray,
+    ctrl_x: np.ndarray,
+    ctrl_y: np.ndarray,
+    ctrl_z: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Evaluate a cubic B-spline at ``u_arr`` using exact Cox-de Boor arithmetic order."""
+    n_ctrl = len(ctrl_x)
+    span = np.searchsorted(knots_arr[3:n_ctrl], u_arr, side="right") + 2
+    span = np.clip(span, 3, n_ctrl - 1)
+    span = np.where(np.abs(u_arr - knots_arr[n_ctrl]) < 1e-9, n_ctrl - 1, span)
+
+    v0 = np.ones_like(u_arr, dtype=np.float64)
+    left1 = u_arr - knots_arr[span]
+    right1 = knots_arr[span + 1] - u_arr
+    denom = right1 + left1
+    small = np.abs(denom) < 1e-12
+    temp = np.where(small, 0.0, v0 / np.where(small, 1.0, denom))
+    v0 = right1 * temp
+    v1 = left1 * temp
+
+    left2 = u_arr - knots_arr[span - 1]
+    right2 = knots_arr[span + 2] - u_arr
+    denom = right1 + left2
+    small = np.abs(denom) < 1e-12
+    temp = np.where(small, 0.0, v0 / np.where(small, 1.0, denom))
+    v0 = right1 * temp
+    saved = left2 * temp
+    denom = right2 + left1
+    small = np.abs(denom) < 1e-12
+    temp = np.where(small, 0.0, v1 / np.where(small, 1.0, denom))
+    v1 = saved + right2 * temp
+    v2 = left1 * temp
+
+    left3 = u_arr - knots_arr[span - 2]
+    right3 = knots_arr[span + 3] - u_arr
+    denom = right1 + left3
+    small = np.abs(denom) < 1e-12
+    temp = np.where(small, 0.0, v0 / np.where(small, 1.0, denom))
+    v0 = right1 * temp
+    saved = left3 * temp
+    denom = right2 + left2
+    small = np.abs(denom) < 1e-12
+    temp = np.where(small, 0.0, v1 / np.where(small, 1.0, denom))
+    v1 = saved + right2 * temp
+    saved = left2 * temp
+    denom = right3 + left1
+    small = np.abs(denom) < 1e-12
+    temp = np.where(small, 0.0, v2 / np.where(small, 1.0, denom))
+    v2 = saved + right3 * temp
+    v3 = left1 * temp
+
+    i0 = span - 3
+    i1 = span - 2
+    i2 = span - 1
+    i3 = span
+    x = (((v0 * ctrl_x[i0]) + (v1 * ctrl_x[i1])) + (v2 * ctrl_x[i2])) + (v3 * ctrl_x[i3])
+    y = (((v0 * ctrl_y[i0]) + (v1 * ctrl_y[i1])) + (v2 * ctrl_y[i2])) + (v3 * ctrl_y[i3])
+    z = (((v0 * ctrl_z[i0]) + (v1 * ctrl_z[i1])) + (v2 * ctrl_z[i2])) + (v3 * ctrl_z[i3])
+    return x, y, z
+
+
+def _three_stage_sept_poly_batch(
+    t_arr: np.ndarray, total: float, t_acc: float, t_dec: float
+) -> np.ndarray:
+    """Vectorized 7th-order S-curve matching ``_three_stage_sept_poly``."""
+    out = np.empty_like(t_arr, dtype=np.float64)
+    t_flat = total - t_acc - t_dec
+    k = 2.1875
+    denom = t_flat + (t_acc + t_dec) / k
+    if t_flat < 0.0 or denom <= 0.0:
+        out[:] = t_arr / total
+    else:
+        v_flat = 1.0 / denom
+        acc_mask = t_arr < t_acc
+        dec_mask = t_arr >= (total - t_dec)
+        flat_mask = (~acc_mask) & (~dec_mask)
+
+        if np.any(acc_mask):
+            tau = 0.5 * (t_arr[acc_mask] / t_acc)
+            base = (
+                (35.0 * (tau ** 4))
+                - (84.0 * (tau ** 5))
+                + (70.0 * (tau ** 6))
+                - (20.0 * (tau ** 7))
+            )
+            out[acc_mask] = (2.0 * v_flat * t_acc / k) * base
+        if np.any(flat_mask):
+            s_acc = v_flat * t_acc / k
+            out[flat_mask] = s_acc + v_flat * (t_arr[flat_mask] - t_acc)
+        if np.any(dec_mask):
+            t_rem = total - t_arr[dec_mask]
+            tau = 0.5 * (t_rem / t_dec)
+            base = (
+                (35.0 * (tau ** 4))
+                - (84.0 * (tau ** 5))
+                + (70.0 * (tau ** 6))
+                - (20.0 * (tau ** 7))
+            )
+            out[dec_mask] = 1.0 - (2.0 * v_flat * t_dec / k) * base
+    out = np.where(t_arr <= 0.0, 0.0, out)
+    out = np.where(t_arr >= total, 1.0, out)
+    return out
+
+
 def _sample_kuka_orientation(
     normalized_u: float,
     parameters,
@@ -312,9 +420,6 @@ def _build_arc_length_map(
     ctrl_xyzabc = _split_ctrl_components(ctrl)
     n_ctrl = len(ctrl)
 
-    u_list: List[float] = []
-    len_list: List[float] = []
-
     normalized_parameters = {i / samples for i in range(samples + 1)}
     if extra_normalized_parameters:
         normalized_parameters.update(
@@ -322,12 +427,34 @@ def _build_arc_length_map(
             for value in extra_normalized_parameters
         )
 
+    sorted_norm = sorted(normalized_parameters)
+    if degree == 3 and n_ctrl >= 4:
+        norm_arr = np.asarray(sorted_norm, dtype=np.float64)
+        u_arr = u_min + (u_max - u_min) * norm_arr
+        u_arr[0] = u_min
+        knots_arr = np.asarray(knots, dtype=np.float64)
+        cx = np.asarray(ctrl_xyzabc[0], dtype=np.float64)
+        cy = np.asarray(ctrl_xyzabc[1], dtype=np.float64)
+        cz = np.asarray(ctrl_xyzabc[2], dtype=np.float64)
+        xs, ys, zs = _eval_bspline_cubic_batch(u_arr, knots_arr, cx, cy, cz)
+        dx = np.diff(xs)
+        dy = np.diff(ys)
+        dz = np.diff(zs)
+        seg_dists = np.sqrt((dx * dx + dy * dy) + dz * dz)
+        len_arr = np.empty(len(u_arr), dtype=np.float64)
+        len_arr[0] = 0.0
+        len_arr[1:] = np.cumsum(seg_dists)
+        return u_arr.tolist(), len_arr.tolist(), float(len_arr[-1]), knots
+
+    u_list: List[float] = []
+    len_list: List[float] = []
+
     prev_pos, span = _eval_bspline_point(u_min, degree, knots, ctrl_xyzabc, n_ctrl, degree)
     u_list.append(u_min)
     len_list.append(0.0)
 
     current_len = 0.0
-    for normalized_u in sorted(normalized_parameters)[1:]:
+    for normalized_u in sorted_norm[1:]:
         u = u_min + (u_max - u_min) * normalized_u
         curr_pos, span = _eval_bspline_point(u, degree, knots, ctrl_xyzabc, n_ctrl, span)
         dist = math.sqrt(
@@ -839,10 +966,11 @@ def sample_global_curve_iter(
     if (curve.cmd or "").upper() == "POLYLINE":
         points = [curve.start_pos] + list(curve.control_points)
         e_profile = _polyline_e_profile(curve, len(points))
+        point_qs = [kuka_abc_to_quaternion(p.a, p.b, p.c) for p in points]
         seg_lengths = []
         seg_angles = []
         total_length = 0.0
-        for start, end in zip(points, points[1:]):
+        for index, (start, end) in enumerate(zip(points, points[1:])):
             length = math.sqrt(
                 (end.x - start.x) ** 2
                 + (end.y - start.y) ** 2
@@ -850,10 +978,7 @@ def sample_global_curve_iter(
             )
             seg_lengths.append(length)
             seg_angles.append(
-                _quaternion_angle_deg(
-                    kuka_abc_to_quaternion(start.a, start.b, start.c),
-                    kuka_abc_to_quaternion(end.a, end.b, end.c),
-                )
+                _quaternion_angle_deg(point_qs[index], point_qs[index + 1])
             )
             total_length += length
         if total_length <= 1e-9:
@@ -907,6 +1032,18 @@ def sample_global_curve_iter(
         seg_start_s = 0.0
         seg_start_timing = 0.0
         previous_abc = (points[0].a, points[0].b, points[0].c)
+        all_const_orient = all(
+            p.a == points[0].a and p.b == points[0].b and p.c == points[0].c
+            for p in points[1:]
+        )
+        const_abc = (
+            quaternion_to_kuka_abc(
+                quaternion_slerp_normalized(point_qs[0], point_qs[0], 0.0),
+                near_deg=previous_abc,
+            )
+            if all_const_orient
+            else None
+        )
 
         for i in range(num_steps + 1):
             t = i * dt
@@ -935,21 +1072,29 @@ def sample_global_curve_iter(
             curr_s = seg_start_s + local * seg_len
             start = points[seg_idx]
             end = points[seg_idx + 1]
-            pos = Position(
-                x=start.x + (end.x - start.x) * local,
-                y=start.y + (end.y - start.y) * local,
-                z=start.z + (end.z - start.z) * local,
-                a=start.a,
-                b=start.b,
-                c=start.c,
-            )
-            q = quaternion_slerp(
-                kuka_abc_to_quaternion(start.a, start.b, start.c),
-                kuka_abc_to_quaternion(end.a, end.b, end.c),
-                local,
-            )
-            pos.a, pos.b, pos.c = quaternion_to_kuka_abc(q, near_deg=previous_abc)
-            previous_abc = (pos.a, pos.b, pos.c)
+            if const_abc is not None:
+                pos = Position(
+                    x=start.x + (end.x - start.x) * local,
+                    y=start.y + (end.y - start.y) * local,
+                    z=start.z + (end.z - start.z) * local,
+                    a=const_abc[0],
+                    b=const_abc[1],
+                    c=const_abc[2],
+                )
+            else:
+                q = quaternion_slerp_normalized(
+                    point_qs[seg_idx], point_qs[seg_idx + 1], local
+                )
+                pa, pb, pc = quaternion_to_kuka_abc(q, near_deg=previous_abc)
+                previous_abc = (pa, pb, pc)
+                pos = Position(
+                    x=start.x + (end.x - start.x) * local,
+                    y=start.y + (end.y - start.y) * local,
+                    z=start.z + (end.z - start.z) * local,
+                    a=pa,
+                    b=pb,
+                    c=pc,
+                )
 
             delta_s = curr_s - prev_s
             if e_profile is None:
@@ -1325,6 +1470,542 @@ def _polyline_e_profile(
     return values
 
 
+def sample_global_curve_columns(
+    curve: GlobalCurveCommand,
+    dt: float = 0.004,
+    target_velocity: float = 10.0,
+    t_acc: float = 2.0,
+    t_dec: float = 2.0,
+    max_angular_speed_deg_s: Optional[float] = None,
+    profile: Optional[dict] = None,
+) -> Optional[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """Columnar bit-exact sampler returning ``(x, y, z, a, b, c, e)`` float64 arrays.
+
+    Avoids per-frame Python ``Position``/``InterpolatedPoint`` object churn
+    while preserving exact numerical equivalence with ``sample_global_curve_iter``.
+    """
+    if curve is None:
+        return None
+
+    max_angular_speed_deg_s = _validate_max_angular_speed(max_angular_speed_deg_s)
+    ctrl = [curve.start_pos] + curve.control_points
+    degree = 3
+    n_ctrl = len(ctrl)
+
+    if profile is not None:
+        profile.setdefault("sample_arc_map_s", 0.0)
+        profile.setdefault("sample_lookup_s", 0.0)
+        profile.setdefault("sample_deboor_s", 0.0)
+        profile.setdefault("sample_pose_s", 0.0)
+        profile.setdefault("sample_extrude_s", 0.0)
+
+    if all(
+        abs(point.x - curve.start_pos.x) <= 1e-9
+        and abs(point.y - curve.start_pos.y) <= 1e-9
+        and abs(point.z - curve.start_pos.z) <= 1e-9
+        for point in ctrl[1:]
+    ):
+        pts = list(_orientation_only_samples(curve, ctrl, dt, max_angular_speed_deg_s))
+        if not pts:
+            return None
+        return (
+            np.array([p.pos.x for p in pts], dtype=np.float64),
+            np.array([p.pos.y for p in pts], dtype=np.float64),
+            np.array([p.pos.z for p in pts], dtype=np.float64),
+            np.array([p.pos.a for p in pts], dtype=np.float64),
+            np.array([p.pos.b for p in pts], dtype=np.float64),
+            np.array([p.pos.c for p in pts], dtype=np.float64),
+            np.array([p.e for p in pts], dtype=np.float64),
+        )
+
+    if (curve.cmd or "").upper() == "POLYLINE":
+        points = [curve.start_pos] + list(curve.control_points)
+        e_profile = _polyline_e_profile(curve, len(points))
+        point_qs = [kuka_abc_to_quaternion(p.a, p.b, p.c) for p in points]
+        seg_lengths = []
+        seg_angles = []
+        total_length = 0.0
+        for index, (start, end) in enumerate(zip(points, points[1:])):
+            length = math.sqrt(
+                (end.x - start.x) ** 2
+                + (end.y - start.y) ** 2
+                + (end.z - start.z) ** 2
+            )
+            seg_lengths.append(length)
+            seg_angles.append(
+                _quaternion_angle_deg(point_qs[index], point_qs[index + 1])
+            )
+            total_length += length
+        if total_length <= 1e-9:
+            sp = curve.start_pos
+            return (
+                np.array([sp.x], dtype=np.float64),
+                np.array([sp.y], dtype=np.float64),
+                np.array([sp.z], dtype=np.float64),
+                np.array([sp.a], dtype=np.float64),
+                np.array([sp.b], dtype=np.float64),
+                np.array([sp.c], dtype=np.float64),
+                np.array([curve.e_val], dtype=np.float64),
+            )
+        if curve.type == "TRAVEL" and len(points) > 2:
+            pts = list(
+                _sample_travel_polyline_with_waypoint_stops(
+                    curve,
+                    points,
+                    seg_lengths,
+                    seg_angles,
+                    e_profile,
+                    dt=dt,
+                    target_velocity=target_velocity,
+                    t_acc=t_acc,
+                    t_dec=t_dec,
+                    max_angular_speed_deg_s=max_angular_speed_deg_s,
+                )
+            )
+            if not pts:
+                return None
+            return (
+                np.array([p.pos.x for p in pts], dtype=np.float64),
+                np.array([p.pos.y for p in pts], dtype=np.float64),
+                np.array([p.pos.z for p in pts], dtype=np.float64),
+                np.array([p.pos.a for p in pts], dtype=np.float64),
+                np.array([p.pos.b for p in pts], dtype=np.float64),
+                np.array([p.pos.c for p in pts], dtype=np.float64),
+                np.array([p.e for p in pts], dtype=np.float64),
+            )
+
+        timing_seg_lengths = _smoothed_pose_timing_increments(
+            seg_lengths,
+            seg_angles,
+            target_velocity,
+            max_angular_speed_deg_s,
+            t_acc,
+            t_dec,
+        )
+        total_timing_length = sum(timing_seg_lengths)
+        total_time, _ = _compute_time_profile(
+            total_timing_length, target_velocity, t_acc, t_dec
+        )
+        if total_time <= 0.0:
+            return None
+        num_steps = int(math.ceil(total_time / dt))
+        corrected_total_time = num_steps * dt
+        count = num_steps + 1
+        t_arr = np.arange(count, dtype=np.float64) * dt
+        s_norm = np.clip(
+            _three_stage_sept_poly_batch(t_arr, corrected_total_time, t_acc, t_dec),
+            0.0,
+            1.0,
+        )
+        s_norm[-1] = 1.0
+        curr_timing = s_norm * total_timing_length
+
+        n_segs = len(timing_seg_lengths)
+        timing_seg_arr = np.asarray(timing_seg_lengths, dtype=np.float64)
+        seg_len_arr = np.asarray(seg_lengths, dtype=np.float64)
+        seg_start_timing = np.empty(n_segs, dtype=np.float64)
+        seg_start_timing[0] = 0.0
+        if n_segs > 1:
+            seg_start_timing[1:] = np.cumsum(timing_seg_arr[:-1])
+        seg_end_timing = seg_start_timing + timing_seg_arr
+        seg_start_s = np.empty(n_segs, dtype=np.float64)
+        seg_start_s[0] = 0.0
+        if n_segs > 1:
+            seg_start_s[1:] = np.cumsum(seg_len_arr[:-1])
+
+        seg_idx = np.searchsorted(seg_end_timing, curr_timing, side="left")
+        seg_idx = np.clip(seg_idx, 0, n_segs - 1)
+        t_seg = timing_seg_arr[seg_idx]
+        local = np.where(
+            t_seg <= 1e-12,
+            0.0,
+            (curr_timing - seg_start_timing[seg_idx])
+            / np.where(t_seg <= 1e-12, 1.0, t_seg),
+        )
+        local = np.clip(local, 0.0, 1.0)
+        curr_s = seg_start_s[seg_idx] + local * seg_len_arr[seg_idx]
+
+        px = np.array([p.x for p in points], dtype=np.float64)
+        py = np.array([p.y for p in points], dtype=np.float64)
+        pz = np.array([p.z for p in points], dtype=np.float64)
+        xs = px[seg_idx] + (px[seg_idx + 1] - px[seg_idx]) * local
+        ys = py[seg_idx] + (py[seg_idx + 1] - py[seg_idx]) * local
+        zs = pz[seg_idx] + (pz[seg_idx + 1] - pz[seg_idx]) * local
+
+        previous_abc = (points[0].a, points[0].b, points[0].c)
+        all_const_orient = all(
+            p.a == points[0].a and p.b == points[0].b and p.c == points[0].c
+            for p in points[1:]
+        )
+        if all_const_orient:
+            ca, cb, cc_val = quaternion_to_kuka_abc(
+                quaternion_slerp_normalized(point_qs[0], point_qs[0], 0.0),
+                near_deg=previous_abc,
+            )
+            aa = np.full(count, ca, dtype=np.float64)
+            bb = np.full(count, cb, dtype=np.float64)
+            cc = np.full(count, cc_val, dtype=np.float64)
+        else:
+            aa = np.empty(count, dtype=np.float64)
+            bb = np.empty(count, dtype=np.float64)
+            cc = np.empty(count, dtype=np.float64)
+            seg_idx_list = seg_idx.tolist()
+            local_list = local.tolist()
+            for idx_i in range(count):
+                s_i = seg_idx_list[idx_i]
+                q = quaternion_slerp_normalized(
+                    point_qs[s_i], point_qs[s_i + 1], local_list[idx_i]
+                )
+                pa, pb, pc = quaternion_to_kuka_abc(q, near_deg=previous_abc)
+                previous_abc = (pa, pb, pc)
+                aa[idx_i] = pa
+                bb[idx_i] = pb
+                cc[idx_i] = pc
+
+        start_e = curve.e_val - curve.delta_e
+        if e_profile is None:
+            delta_s = np.empty(count, dtype=np.float64)
+            delta_s[0] = curr_s[0]
+            if count > 1:
+                delta_s[1:] = curr_s[1:] - curr_s[:-1]
+            delta_e = curve.delta_e * (delta_s / total_length)
+            delta_e[0] += start_e
+            es = np.cumsum(delta_e)
+        else:
+            e_arr = np.asarray(e_profile, dtype=np.float64)
+            es = e_arr[seg_idx] + (e_arr[seg_idx + 1] - e_arr[seg_idx]) * local
+        return xs, ys, zs, aa, bb, cc, es
+
+    if _is_linear_fallback_curve(curve):
+        end_pos = curve.control_points[-1]
+        dx = end_pos.x - curve.start_pos.x
+        dy = end_pos.y - curve.start_pos.y
+        dz = end_pos.z - curve.start_pos.z
+        total_length = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if total_length <= 1e-9:
+            sp = curve.start_pos
+            return (
+                np.array([sp.x], dtype=np.float64),
+                np.array([sp.y], dtype=np.float64),
+                np.array([sp.z], dtype=np.float64),
+                np.array([sp.a], dtype=np.float64),
+                np.array([sp.b], dtype=np.float64),
+                np.array([sp.c], dtype=np.float64),
+                np.array([curve.e_val], dtype=np.float64),
+            )
+        angle_deg = _quaternion_angle_deg(
+            kuka_abc_to_quaternion(
+                curve.start_pos.a, curve.start_pos.b, curve.start_pos.c
+            ),
+            kuka_abc_to_quaternion(end_pos.a, end_pos.b, end_pos.c),
+        )
+        timing_length = _pose_timing_increment(
+            total_length, angle_deg, target_velocity, max_angular_speed_deg_s
+        )
+        total_time, _ = _compute_time_profile(
+            timing_length, target_velocity, t_acc, t_dec
+        )
+        if total_time <= 0.0:
+            return None
+        num_steps = int(math.ceil(total_time / dt))
+        corrected_total_time = num_steps * dt
+        count = num_steps + 1
+        t_arr = np.arange(count, dtype=np.float64) * dt
+        s_norm = np.clip(
+            _three_stage_sept_poly_batch(t_arr, corrected_total_time, t_acc, t_dec),
+            0.0,
+            1.0,
+        )
+        s_norm[-1] = 1.0
+        xs = curve.start_pos.x + dx * s_norm
+        ys = curve.start_pos.y + dy * s_norm
+        zs = curve.start_pos.z + dz * s_norm
+
+        same_orientation = (
+            abs(curve.start_pos.a - end_pos.a) < 1e-9
+            and abs(curve.start_pos.b - end_pos.b) < 1e-9
+            and abs(curve.start_pos.c - end_pos.c) < 1e-9
+        )
+        if same_orientation:
+            aa = np.full(count, curve.start_pos.a, dtype=np.float64)
+            bb = np.full(count, curve.start_pos.b, dtype=np.float64)
+            cc = np.full(count, curve.start_pos.c, dtype=np.float64)
+        else:
+            start_q = kuka_abc_to_quaternion(
+                curve.start_pos.a, curve.start_pos.b, curve.start_pos.c
+            )
+            end_q = kuka_abc_to_quaternion(end_pos.a, end_pos.b, end_pos.c)
+            previous_abc = (curve.start_pos.a, curve.start_pos.b, curve.start_pos.c)
+            aa = np.empty(count, dtype=np.float64)
+            bb = np.empty(count, dtype=np.float64)
+            cc = np.empty(count, dtype=np.float64)
+            for idx_i, ratio in enumerate(s_norm.tolist()):
+                q = quaternion_slerp(start_q, end_q, ratio)
+                pa, pb, pc = quaternion_to_kuka_abc(q, near_deg=previous_abc)
+                previous_abc = (pa, pb, pc)
+                aa[idx_i] = pa
+                bb[idx_i] = pb
+                cc[idx_i] = pc
+
+        start_e = curve.e_val - curve.delta_e
+        curr_s = s_norm * total_length
+        delta_s = np.empty(count, dtype=np.float64)
+        delta_s[0] = curr_s[0]
+        if count > 1:
+            delta_s[1:] = curr_s[1:] - curr_s[:-1]
+        delta_e = curve.delta_e * (delta_s / total_length)
+        delta_e[0] += start_e
+        es = np.cumsum(delta_e)
+        return xs, ys, zs, aa, bb, cc, es
+
+    t0 = time.perf_counter()
+    u_list, len_list, total_length, knots = _build_arc_length_map(
+        ctrl,
+        degree=degree,
+        samples=_arc_length_map_sample_count(len(ctrl)),
+        extra_normalized_parameters=_orientation_refinement_parameters(
+            curve.orientation_parameters
+        ),
+    )
+    if profile is not None:
+        profile["sample_arc_map_s"] += time.perf_counter() - t0
+    if total_length <= 1e-9:
+        sp = curve.start_pos
+        return (
+            np.array([sp.x], dtype=np.float64),
+            np.array([sp.y], dtype=np.float64),
+            np.array([sp.z], dtype=np.float64),
+            np.array([sp.a], dtype=np.float64),
+            np.array([sp.b], dtype=np.float64),
+            np.array([sp.c], dtype=np.float64),
+            np.array([curve.e_val], dtype=np.float64),
+        )
+
+    orientation_parameters = curve.orientation_parameters
+    orientation_quaternions = curve.orientation_quaternions
+    orientation_tangents = (
+        _build_orientation_tangents(orientation_quaternions)
+        if orientation_parameters and orientation_quaternions
+        else None
+    )
+    sampling_orientation_quaternions = (
+        [normalize_quaternion(value) for value in orientation_quaternions]
+        if orientation_parameters and orientation_quaternions
+        else None
+    )
+    sampling_orientation_tangents = (
+        [normalize_quaternion(value) for value in orientation_tangents]
+        if orientation_tangents
+        else None
+    )
+    end_pos = ctrl[-1]
+    start_q = kuka_abc_to_quaternion(
+        curve.start_pos.a, curve.start_pos.b, curve.start_pos.c
+    )
+    end_q = kuka_abc_to_quaternion(end_pos.a, end_pos.b, end_pos.c)
+    constant_orientation = (
+        abs(curve.start_pos.a - end_pos.a) < 1e-9
+        and abs(curve.start_pos.b - end_pos.b) < 1e-9
+        and abs(curve.start_pos.c - end_pos.c) < 1e-9
+        and not (orientation_parameters and orientation_quaternions)
+    )
+    u_min = knots[degree]
+    u_max = knots[n_ctrl]
+    u_span = u_max - u_min
+
+    u_arr = np.asarray(u_list, dtype=np.float64)
+    len_arr = np.asarray(len_list, dtype=np.float64)
+
+    if constant_orientation:
+        timing_len_arr = len_arr
+        total_timing_length = total_length
+    else:
+        timing_distances = []
+        timing_angles = []
+        previous_q = None
+        for index, u_value in enumerate(u_list):
+            normalized_u = (u_value - u_min) / u_span if u_span > 1e-12 else 0.0
+            normalized_s = len_list[index] / total_length
+            if orientation_parameters and orientation_quaternions:
+                current_q = _sample_kuka_orientation(
+                    normalized_u,
+                    orientation_parameters,
+                    sampling_orientation_quaternions,
+                    sampling_orientation_tangents,
+                    normalized_inputs=True,
+                )
+            else:
+                current_q = quaternion_slerp(start_q, end_q, normalized_s)
+            if previous_q is not None:
+                timing_distances.append(len_list[index] - len_list[index - 1])
+                timing_angles.append(_quaternion_angle_deg(previous_q, current_q))
+            previous_q = current_q
+
+        timing_increments = _smoothed_pose_timing_increments(
+            timing_distances,
+            timing_angles,
+            target_velocity,
+            max_angular_speed_deg_s,
+            t_acc,
+            t_dec,
+        )
+        timing_len_arr = np.empty(len(u_list), dtype=np.float64)
+        timing_len_arr[0] = 0.0
+        timing_len_arr[1:] = np.cumsum(np.asarray(timing_increments, dtype=np.float64))
+        total_timing_length = float(timing_len_arr[-1])
+
+    total_time, _ = _compute_time_profile(
+        total_timing_length, target_velocity, t_acc, t_dec
+    )
+    if total_time <= 0.0:
+        return None
+
+    num_steps = int(math.ceil(total_time / dt))
+    corrected_total_time = num_steps * dt
+    start_e = curve.e_val - curve.delta_e
+    source_e_profile = validate_source_e_profile(
+        curve.source_e_parameters,
+        curve.source_e_values,
+        start_e=start_e,
+        end_e=curve.e_val,
+    )
+
+    count = num_steps + 1
+    t_arr = np.arange(count, dtype=np.float64) * dt
+    s_norm = np.clip(
+        _three_stage_sept_poly_batch(t_arr, corrected_total_time, t_acc, t_dec),
+        0.0,
+        1.0,
+    )
+    s_norm[-1] = 1.0
+    curr_timing_length = s_norm * total_timing_length
+
+    t_lookup0 = time.perf_counter()
+    max_idx = max(0, len(timing_len_arr) - 2)
+    idx = np.searchsorted(timing_len_arr, curr_timing_length, side="left") - 1
+    idx = np.clip(idx, 0, max_idx)
+    low_mask = curr_timing_length <= 1e-9
+    high_mask = curr_timing_length >= total_timing_length - 1e-9
+    idx = np.where(low_mask, 0, np.where(high_mask, max_idx, idx))
+
+    l0 = timing_len_arr[idx]
+    l1 = timing_len_arr[idx + 1]
+    u0 = u_arr[idx]
+    u1 = u_arr[idx + 1]
+    dl = l1 - l0
+    small_dl = np.abs(dl) < 1e-12
+    ratio_l = np.where(
+        small_dl, 0.0, (curr_timing_length - l0) / np.where(small_dl, 1.0, dl)
+    )
+    u_eval = u0 + ratio_l * (u1 - u0)
+    u_eval = np.where(low_mask, u_arr[0], np.where(high_mask, u_arr[-1], u_eval))
+
+    du = u1 - u0
+    small_du = np.abs(du) <= 1e-12
+    ratio_u = np.clip(
+        np.where(small_du, 0.0, (u_eval - u0) / np.where(small_du, 1.0, du)),
+        0.0,
+        1.0,
+    )
+    curr_s = len_arr[idx] + (len_arr[idx + 1] - len_arr[idx]) * ratio_u
+    if profile is not None:
+        profile["sample_lookup_s"] += time.perf_counter() - t_lookup0
+
+    t_deboor0 = time.perf_counter()
+    knots_arr = np.asarray(knots, dtype=np.float64)
+    cx = np.array([p.x for p in ctrl], dtype=np.float64)
+    cy = np.array([p.y for p in ctrl], dtype=np.float64)
+    cz = np.array([p.z for p in ctrl], dtype=np.float64)
+    xs, ys, zs = _eval_bspline_cubic_batch(u_eval, knots_arr, cx, cy, cz)
+    if profile is not None:
+        profile["sample_deboor_s"] += time.perf_counter() - t_deboor0
+
+    t_pose0 = time.perf_counter()
+    normalized_u_arr = (
+        np.clip((u_eval - u_min) / u_span, 0.0, 1.0)
+        if u_span > 1e-12
+        else np.zeros(count, dtype=np.float64)
+    )
+    fixed_a = curve.start_pos.a
+    fixed_b = curve.start_pos.b
+    fixed_c = curve.start_pos.c
+    if constant_orientation:
+        aa = np.full(count, fixed_a, dtype=np.float64)
+        bb = np.full(count, fixed_b, dtype=np.float64)
+        cc = np.full(count, fixed_c, dtype=np.float64)
+    elif orientation_parameters and orientation_quaternions:
+        previous_abc = (fixed_a, fixed_b, fixed_c)
+        aa = np.empty(count, dtype=np.float64)
+        bb = np.empty(count, dtype=np.float64)
+        cc = np.empty(count, dtype=np.float64)
+        for idx_i, nu in enumerate(normalized_u_arr.tolist()):
+            q = _sample_kuka_orientation(
+                nu,
+                orientation_parameters,
+                sampling_orientation_quaternions,
+                sampling_orientation_tangents,
+                normalized_inputs=True,
+            )
+            pa, pb, pc = quaternion_to_kuka_abc(q, near_deg=previous_abc)
+            previous_abc = (pa, pb, pc)
+            aa[idx_i] = pa
+            bb[idx_i] = pb
+            cc[idx_i] = pc
+    else:
+        previous_abc = (fixed_a, fixed_b, fixed_c)
+        aa = np.empty(count, dtype=np.float64)
+        bb = np.empty(count, dtype=np.float64)
+        cc = np.empty(count, dtype=np.float64)
+        for idx_i, sr in enumerate((curr_s / total_length).tolist()):
+            q = quaternion_slerp(start_q, end_q, sr)
+            pa, pb, pc = quaternion_to_kuka_abc(q, near_deg=previous_abc)
+            previous_abc = (pa, pb, pc)
+            aa[idx_i] = pa
+            bb[idx_i] = pb
+            cc[idx_i] = pc
+    if profile is not None:
+        profile["sample_pose_s"] += time.perf_counter() - t_pose0
+
+    t_extrude0 = time.perf_counter()
+    if source_e_profile is None:
+        delta_s = np.empty(count, dtype=np.float64)
+        delta_s[0] = curr_s[0]
+        if count > 1:
+            delta_s[1:] = curr_s[1:] - curr_s[:-1]
+        delta_e = curve.delta_e * (delta_s / total_length)
+        delta_e[0] += start_e
+        es = np.cumsum(delta_e)
+    else:
+        ep_params = np.asarray(source_e_profile[0], dtype=np.float64)
+        ep_vals = np.asarray(source_e_profile[1], dtype=np.float64)
+        right_idx = np.searchsorted(ep_params, normalized_u_arr, side="right")
+        left_idx = np.clip(right_idx - 1, 0, len(ep_params) - 1)
+        right_idx = np.clip(right_idx, 0, len(ep_params) - 1)
+        span_ep = ep_params[right_idx] - ep_params[left_idx]
+        small_ep = span_ep <= 1e-12
+        loc_ep = np.where(
+            small_ep,
+            0.0,
+            (normalized_u_arr - ep_params[left_idx])
+            / np.where(small_ep, 1.0, span_ep),
+        )
+        raw_e = ep_vals[left_idx] + (ep_vals[right_idx] - ep_vals[left_idx]) * loc_ep
+        raw_e = np.where(normalized_u_arr <= ep_params[0], ep_vals[0], raw_e)
+        raw_e = np.where(normalized_u_arr >= ep_params[-1], ep_vals[-1], raw_e)
+        raw_e[0] = ep_vals[0]
+        raw_e[-1] = ep_vals[-1]
+        diffs_e = np.diff(raw_e, prepend=start_e)
+        if np.any(diffs_e < -1e-9):
+            raise ValueError(
+                "source E profile produced a negative sampled extrusion increment"
+            )
+        es = np.maximum.accumulate(np.maximum(raw_e, start_e))
+    if profile is not None:
+        profile["sample_extrude_s"] += time.perf_counter() - t_extrude0
+
+    return xs, ys, zs, aa, bb, cc, es
+
+
 def sample_global_curve(
     curve: GlobalCurveCommand,
     dt: float = 0.004,
@@ -1349,5 +2030,6 @@ def sample_global_curve(
 __all__ = [
     "InterpolatedPoint",
     "sample_global_curve",
+    "sample_global_curve_columns",
     "sample_global_curve_iter",
 ]

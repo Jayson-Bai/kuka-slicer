@@ -10,13 +10,17 @@ from __future__ import annotations
 
 from .cut_sync import cut_sync_payload, sync_payload
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import List, Mapping, Optional
+import io
 import os
+import struct
 import time
 import json
 import re
 import math
+import zlib
 
 from .types import (
     ParsedCommandList,
@@ -29,7 +33,11 @@ from .types import (
     Position,
 )
 from .bspline_approximation import GlobalSplinePlanner
-from .polynomial_interpolator import sample_global_curve_iter
+from .polynomial_interpolator import (
+    sample_global_curve_columns,
+    sample_global_curve_iter,
+)
+_DEFAULT_SAMPLE_GLOBAL_CURVE_ITER = sample_global_curve_iter
 from .rsi_timing import RsiTimingAccumulator
 from .resin_coasting import ResinCoasting, validate_coasting_distance
 
@@ -135,6 +143,228 @@ def _validated_direct_tool_offset(
 # MOS pulse1 1.0, rebound 0.3, MOS pulse2 1.0, K2 rise ~2.0.
 _CUT_FIRMWARE_TIME_S = 11.3
 
+_PARALLEL_ZIP_THRESHOLD_BYTES = 1_000_000
+_ZIP_DEFAULT_DOS_DATE = 0x0021  # 1980-01-01 (matches NumPy zipfile_factory)
+_ZIP_DEFAULT_DOS_TIME = 0x0000
+_ZIP64_LIMIT = 0xFFFFFFFF
+
+
+def _serialize_and_compress_npy_member(
+    item: tuple[str, object],
+    compresslevel: int,
+) -> tuple[bytes, int, int, bytes]:
+    import numpy as np
+
+    key, value = item
+    array = np.asanyarray(value)
+    buf = io.BytesIO()
+    np.lib.format.write_array(buf, array, allow_pickle=False)
+    raw = buf.getvalue()
+    crc = zlib.crc32(raw) & 0xFFFFFFFF
+    compressor = zlib.compressobj(
+        level=compresslevel,
+        method=zlib.DEFLATED,
+        wbits=-15,
+    )
+    compressed = compressor.compress(raw) + compressor.flush()
+    return f"{key}.npy".encode("utf-8"), len(raw), crc, compressed
+
+
+def _save_npz_compressed_fast(
+    file,
+    arrays: Mapping[str, object],
+    *,
+    compresslevel: int = 1,
+    max_workers: int | None = None,
+) -> None:
+    """Write a deterministic, standard ZIP/NPZ archive using parallel stdlib zlib.
+
+    Every member is an exact ``np.lib.format`` ``.npy`` stream compressed with
+    standard raw DEFLATE and fixed DOS timestamps (1980-01-01 00:00:00), so
+    ``np.load(..., allow_pickle=False)`` and ``zipfile.ZipFile`` read it
+    identically to ``np.savez_compressed`` while scaling across CPU cores.
+    """
+    import numpy as np
+
+    items = list(arrays.items())
+    total_bytes = sum(
+        int(np.asanyarray(value).nbytes) for _, value in items
+    )
+    worker_budget = (
+        max_workers
+        if max_workers is not None
+        else min(8, max(1, os.cpu_count() or 1))
+    )
+    use_threads = (
+        total_bytes >= _PARALLEL_ZIP_THRESHOLD_BYTES
+        and len(items) > 1
+        and worker_budget > 1
+    )
+    if use_threads:
+        with ThreadPoolExecutor(max_workers=min(worker_budget, len(items))) as pool:
+            entries = list(
+                pool.map(
+                    lambda item: _serialize_and_compress_npy_member(
+                        item, compresslevel
+                    ),
+                    items,
+                )
+            )
+    else:
+        entries = [
+            _serialize_and_compress_npy_member(item, compresslevel)
+            for item in items
+        ]
+
+    owns_handle = isinstance(file, (str, os.PathLike))
+    handle = open(file, "wb") if owns_handle else file
+    try:
+        central: list[tuple[bytes, int, int, int, int]] = []
+        offset = 0
+        for name_b, raw_len, crc, cdata in entries:
+            comp_len = len(cdata)
+            need_zip64_local = (
+                raw_len >= _ZIP64_LIMIT or comp_len >= _ZIP64_LIMIT
+            )
+            if need_zip64_local:
+                lf_comp = _ZIP64_LIMIT
+                lf_raw = _ZIP64_LIMIT
+                extra = struct.pack("<HHQQ", 0x0001, 16, raw_len, comp_len)
+                version_needed = 45
+            else:
+                lf_comp = comp_len
+                lf_raw = raw_len
+                extra = b""
+                version_needed = 20
+            local_header = struct.pack(
+                "<IHHHHHIIIHH",
+                0x04034B50,
+                version_needed,
+                0,
+                8,
+                _ZIP_DEFAULT_DOS_TIME,
+                _ZIP_DEFAULT_DOS_DATE,
+                crc,
+                lf_comp,
+                lf_raw,
+                len(name_b),
+                len(extra),
+            )
+            handle.write(local_header)
+            handle.write(name_b)
+            if extra:
+                handle.write(extra)
+            handle.write(cdata)
+            central.append((name_b, raw_len, comp_len, crc, offset))
+            offset += len(local_header) + len(name_b) + len(extra) + comp_len
+
+        cd_offset = offset
+        cd_size = 0
+        for name_b, raw_len, comp_len, crc, loc_off in central:
+            extra_values: list[int] = []
+            cf_raw = raw_len
+            cf_comp = comp_len
+            cf_off = loc_off
+            if raw_len >= _ZIP64_LIMIT:
+                cf_raw = _ZIP64_LIMIT
+                extra_values.append(raw_len)
+            if comp_len >= _ZIP64_LIMIT:
+                cf_comp = _ZIP64_LIMIT
+                extra_values.append(comp_len)
+            if loc_off >= _ZIP64_LIMIT:
+                cf_off = _ZIP64_LIMIT
+                extra_values.append(loc_off)
+            if extra_values:
+                extra = struct.pack(
+                    "<HH" + "Q" * len(extra_values),
+                    0x0001,
+                    8 * len(extra_values),
+                    *extra_values,
+                )
+                version_needed = 45
+            else:
+                extra = b""
+                version_needed = 20
+            central_header = struct.pack(
+                "<IHHHHHHIIIHHHHHII",
+                0x02014B50,
+                version_needed,
+                version_needed,
+                0,
+                8,
+                _ZIP_DEFAULT_DOS_TIME,
+                _ZIP_DEFAULT_DOS_DATE,
+                crc,
+                cf_comp,
+                cf_raw,
+                len(name_b),
+                len(extra),
+                0,
+                0,
+                0,
+                0,
+                cf_off,
+            )
+            handle.write(central_header)
+            handle.write(name_b)
+            if extra:
+                handle.write(extra)
+            cd_size += len(central_header) + len(name_b) + len(extra)
+
+        entry_count = len(central)
+        need_zip64_eocd = (
+            entry_count >= 0xFFFF
+            or cd_size >= _ZIP64_LIMIT
+            or cd_offset >= _ZIP64_LIMIT
+        )
+        if need_zip64_eocd:
+            zip64_eocd_offset = cd_offset + cd_size
+            zip64_eocd = struct.pack(
+                "<IQHHIIQQQQ",
+                0x06064B50,
+                44,
+                45,
+                45,
+                0,
+                0,
+                entry_count,
+                entry_count,
+                cd_size,
+                cd_offset,
+            )
+            zip64_locator = struct.pack(
+                "<IIQI",
+                0x07064B50,
+                0,
+                zip64_eocd_offset,
+                1,
+            )
+            handle.write(zip64_eocd)
+            handle.write(zip64_locator)
+            eocd_entries = min(entry_count, 0xFFFF)
+            eocd_cd_size = min(cd_size, _ZIP64_LIMIT)
+            eocd_cd_offset = min(cd_offset, _ZIP64_LIMIT)
+        else:
+            eocd_entries = entry_count
+            eocd_cd_size = cd_size
+            eocd_cd_offset = cd_offset
+
+        eocd = struct.pack(
+            "<IHHHHIIH",
+            0x06054B50,
+            0,
+            0,
+            eocd_entries,
+            eocd_entries,
+            eocd_cd_size,
+            eocd_cd_offset,
+            0,
+        )
+        handle.write(eocd)
+    finally:
+        if owns_handle:
+            handle.close()
+
 
 def export_npz(
     parsed_commands: ParsedCommandList,
@@ -170,6 +400,8 @@ def export_npz(
     print_job_manifest: Mapping[str, object] | None = None,
     resin_coast_distance_mm: float = 0.0,
     resin_layer_last_coast_distance_mm: float | None = None,
+    _compress_npz: bool = True,
+    _timing_target_layer: int | None = None,
 ) -> dict:
     """
     导出 npz（分片）.
@@ -193,6 +425,15 @@ def export_npz(
     )
     t_total_start = time.perf_counter()
     timing = RsiTimingAccumulator(dt)
+    target_layer_category_rows = (
+        {"print": 0, "travel": 0, "wait": 0, "cut": 0}
+        if _timing_target_layer is not None
+        else None
+    )
+    target_layer_first_traj_category: Optional[str] = None
+    target_layer_events: list[tuple[str, str, int]] | None = (
+        [] if _timing_target_layer is not None else None
+    )
     timings = {
         "total_s": 0.0,
         "fit_s": 0.0,
@@ -477,113 +718,200 @@ def export_npz(
     )
 
     class _Writer:
+        _ROW_COL_KEYS = (
+            "seq", "x", "y", "z", "a", "b", "c", "e",
+            "tool_id", "move_type", "src_line", "event_flag", "event_type",
+            "payload", "trigger_seq", "layer_index", "total_layers",
+            "preview_layer_index", "path_id", "path_end_flag",
+            "planned_time_s", "core_injection_block_id", "core_injection_role",
+        )
+
         def __init__(self, base_path: str):
             self.base_path = base_path
             self.part = 0
             self.wrote_any = False
-            self.rows: List[CsvRow] = []
-            # The previous implementation found a path end by scanning every
-            # buffered row.  A UI export may keep millions of rows in one
-            # chunk, making that work quadratic in the number of paths.  This
-            # index preserves the same last-row marker in O(1).
-            self.last_row_index_by_path: dict[int, int] = {}
+            self._chunks: list[dict[str, np.ndarray]] = []
+            self._pending_rows: List[CsvRow] = []
+            self._row_count: int = 0
+            # Track the latest buffered row per path in O(1), whether in
+            # ``_pending_rows`` or inside a columnar ``_chunks`` entry.
+            self._last_row_ref_by_path: dict[int, tuple[bool, int, int]] = {}
             self.last_seq: Optional[int] = None
 
+        def _clear_path_end(self, path_id: int) -> None:
+            ref = self._last_row_ref_by_path.get(path_id)
+            if ref is None:
+                return
+            is_pending, container_idx, offset = ref
+            if is_pending:
+                self._pending_rows[container_idx].path_end_flag = 0
+            else:
+                self._chunks[container_idx]["path_end_flag"][offset] = 0
+
+        def _promote_pending_rows(self) -> None:
+            if not self._pending_rows:
+                return
+            chunk = self._pending_rows
+            self._pending_rows = []
+            chunk_idx = len(self._chunks)
+            cols = {
+                "seq": np.array([r.seq for r in chunk], dtype=np.uint32),
+                "x": np.array([r.x for r in chunk], dtype=np.float32),
+                "y": np.array([r.y for r in chunk], dtype=np.float32),
+                "z": np.array([r.z for r in chunk], dtype=np.float32),
+                "a": np.array([r.a for r in chunk], dtype=np.float32),
+                "b": np.array([r.b for r in chunk], dtype=np.float32),
+                "c": np.array([r.c for r in chunk], dtype=np.float32),
+                "e": np.array([r.e for r in chunk], dtype=np.float32),
+                "tool_id": np.array([r.tool_id for r in chunk], dtype=np.uint8),
+                "move_type": np.array(
+                    [move_type_map.get(r.move_type, 255) for r in chunk],
+                    dtype=np.uint8,
+                ),
+                "src_line": np.array([r.src_line for r in chunk], dtype="S32"),
+                "event_flag": np.array([r.event_flag for r in chunk], dtype=np.uint8),
+                "event_type": np.array(
+                    [event_type_map.get(r.event_type, 255) for r in chunk],
+                    dtype=np.uint8,
+                ),
+                "payload": np.array([str(r.payload) for r in chunk], dtype="S32"),
+                "trigger_seq": np.array(
+                    [r.trigger_seq if r.trigger_seq is not None else -1 for r in chunk],
+                    dtype=np.int32,
+                ),
+                "layer_index": np.array([r.layer_index for r in chunk], dtype=np.uint32),
+                "total_layers": np.array([r.total_layers for r in chunk], dtype=np.uint32),
+                "preview_layer_index": np.array(
+                    [r.preview_layer_index for r in chunk], dtype=np.int32
+                ),
+                "path_id": np.array([r.path_id for r in chunk], dtype=np.uint32),
+                "path_end_flag": np.array([r.path_end_flag for r in chunk], dtype=np.uint8),
+                "planned_time_s": np.array(
+                    [r.planned_time_s for r in chunk], dtype=np.float32
+                ),
+                "core_injection_block_id": np.array(
+                    [r.injection_block_id for r in chunk], dtype=np.int32
+                ),
+                "core_injection_role": np.array(
+                    [r.injection_role for r in chunk], dtype=np.uint8
+                ),
+            }
+            self._chunks.append(cols)
+            for pid, (is_pending, container_idx, _offset) in list(
+                self._last_row_ref_by_path.items()
+            ):
+                if is_pending:
+                    self._last_row_ref_by_path[pid] = (False, chunk_idx, container_idx)
+
         def add(self, row: CsvRow):
-            previous_index = self.last_row_index_by_path.get(row.path_id)
-            if previous_index is not None:
-                self.rows[previous_index].path_end_flag = 0
-            self.rows.append(row)
-            self.last_row_index_by_path[row.path_id] = len(self.rows) - 1
+            self._clear_path_end(row.path_id)
+            self._pending_rows.append(row)
+            self._last_row_ref_by_path[row.path_id] = (
+                True, len(self._pending_rows) - 1, 0
+            )
+            self._row_count += 1
             self.last_seq = row.seq
-            if len(self.rows) >= chunk_size:
+            if self._row_count >= chunk_size:
                 self.flush()
 
+        def add_batch(self, cols: dict[str, np.ndarray], path_id_val: int):
+            count = len(cols["seq"])
+            if count == 0:
+                return
+            self._promote_pending_rows()
+            offset = 0
+            while offset < count:
+                remaining_space = chunk_size - self._row_count
+                if remaining_space <= 0:
+                    self.flush()
+                    remaining_space = chunk_size
+                take = min(count - offset, remaining_space)
+                part = (
+                    cols
+                    if offset == 0 and take == count
+                    else {k: v[offset:offset + take] for k, v in cols.items()}
+                )
+                self._clear_path_end(path_id_val)
+                chunk_idx = len(self._chunks)
+                self._chunks.append(part)
+                self._last_row_ref_by_path[path_id_val] = (False, chunk_idx, take - 1)
+                self._row_count += take
+                self.last_seq = int(part["seq"][-1])
+                offset += take
+                if self._row_count >= chunk_size:
+                    self.flush()
+
         def mark_path_end(self, path_id: int):
-            last_index = self.last_row_index_by_path.get(path_id)
-            if last_index is not None:
-                self.rows[last_index].path_end_flag = 1
+            ref = self._last_row_ref_by_path.get(path_id)
+            if ref is None:
+                return
+            is_pending, container_idx, offset = ref
+            if is_pending:
+                self._pending_rows[container_idx].path_end_flag = 1
+            else:
+                self._chunks[container_idx]["path_end_flag"][offset] = 1
 
         def flush(self):
-            if not self.rows:
+            if self._row_count == 0:
                 return
             t0 = time.perf_counter()
+            self._promote_pending_rows()
             out_dir = os.path.dirname(self.base_path)
             if out_dir:
                 os.makedirs(out_dir, exist_ok=True)
             out_path = f"{self.base_path}_part{self.part:04d}.npz"
-            chunk = self.rows
-            self.rows = []
-            self.last_row_index_by_path.clear()
-            seq_arr = np.array([r.seq for r in chunk], dtype=np.uint32)
-            x = np.array([r.x for r in chunk], dtype=np.float32)
-            y = np.array([r.y for r in chunk], dtype=np.float32)
-            z = np.array([r.z for r in chunk], dtype=np.float32)
-            a = np.array([r.a for r in chunk], dtype=np.float32)
-            b = np.array([r.b for r in chunk], dtype=np.float32)
-            c = np.array([r.c for r in chunk], dtype=np.float32)
-            e = np.array([r.e for r in chunk], dtype=np.float32)
-            tool_id = np.array([r.tool_id for r in chunk], dtype=np.uint8)
-            move_type = np.array([move_type_map.get(r.move_type, 255)
-                                 for r in chunk], dtype=np.uint8)
-            src_line = np.array([r.src_line for r in chunk], dtype="S32")
-            event_flag = np.array([r.event_flag for r in chunk], dtype=np.uint8)
-            event_type = np.array([event_type_map.get(r.event_type, 255)
-                                  for r in chunk], dtype=np.uint8)
-            payload = np.array([str(r.payload) for r in chunk], dtype="S32")
-            trigger_seq = np.array(
-                [r.trigger_seq if r.trigger_seq is not None else -1 for r in chunk],
-                dtype=np.int32,
-            )
-            layer_index = np.array([r.layer_index for r in chunk], dtype=np.uint32)
-            total_layers_arr = np.array([r.total_layers for r in chunk], dtype=np.uint32)
-            preview_layer_index = np.array(
-                [r.preview_layer_index for r in chunk],
-                dtype=np.int32,
-            )
-            path_id = np.array([r.path_id for r in chunk], dtype=np.uint32)
-            path_end_flag = np.array([r.path_end_flag for r in chunk], dtype=np.uint8)
-            planned_time_s = np.array(
-                [r.planned_time_s for r in chunk], dtype=np.float32)
-            core_injection_block_id = np.array(
-                [r.injection_block_id for r in chunk], dtype=np.int32)
-            core_injection_role = np.array(
-                [r.injection_role for r in chunk], dtype=np.uint8)
+            chunks = self._chunks
+            self._chunks = []
+            self._row_count = 0
+            self._last_row_ref_by_path.clear()
 
-            np.savez_compressed(
-                out_path,
-                seq=seq_arr,
-                x=x,
-                y=y,
-                z=z,
-                a=a,
-                b=b,
-                c=c,
-                e=e,
-                tool_id=tool_id,
-                move_type=move_type,
-                src_line=src_line,
-                event_flag=event_flag,
-                event_type=event_type,
-                payload=payload,
-                trigger_seq=trigger_seq,
-                layer_index=layer_index,
-                total_layers=total_layers_arr,
-                preview_layer_index=preview_layer_index,
-                path_id=path_id,
-                path_end_flag=path_end_flag,
-                planned_time_s=planned_time_s,
-                move_type_vocab_keys=move_type_keys,
-                move_type_vocab_vals=move_type_vals,
-                event_type_vocab_keys=event_type_keys,
-                event_type_vocab_vals=event_type_vals,
-                core_injection_manifest=np.asarray(core_injection_manifest_json, dtype="U"),
-                core_injection_block_id=core_injection_block_id,
-                core_injection_role=core_injection_role,
-                core_injection_role_vocab_keys=injection_role_keys,
-                core_injection_role_vocab_vals=injection_role_vals,
+            if len(chunks) == 1:
+                merged = chunks[0]
+            else:
+                merged = {
+                    key: np.concatenate([chunk[key] for chunk in chunks])
+                    for key in self._ROW_COL_KEYS
+                }
+
+            archive_payload = {
+                "seq": merged["seq"],
+                "x": merged["x"],
+                "y": merged["y"],
+                "z": merged["z"],
+                "a": merged["a"],
+                "b": merged["b"],
+                "c": merged["c"],
+                "e": merged["e"],
+                "tool_id": merged["tool_id"],
+                "move_type": merged["move_type"],
+                "src_line": merged["src_line"],
+                "event_flag": merged["event_flag"],
+                "event_type": merged["event_type"],
+                "payload": merged["payload"],
+                "trigger_seq": merged["trigger_seq"],
+                "layer_index": merged["layer_index"],
+                "total_layers": merged["total_layers"],
+                "preview_layer_index": merged["preview_layer_index"],
+                "path_id": merged["path_id"],
+                "path_end_flag": merged["path_end_flag"],
+                "planned_time_s": merged["planned_time_s"],
+                "move_type_vocab_keys": move_type_keys,
+                "move_type_vocab_vals": move_type_vals,
+                "event_type_vocab_keys": event_type_keys,
+                "event_type_vocab_vals": event_type_vals,
+                "core_injection_manifest": np.asarray(
+                    core_injection_manifest_json, dtype="U"
+                ),
+                "core_injection_block_id": merged["core_injection_block_id"],
+                "core_injection_role": merged["core_injection_role"],
+                "core_injection_role_vocab_keys": injection_role_keys,
+                "core_injection_role_vocab_vals": injection_role_vals,
                 **static_job_fields,
-            )
+            }
+            if _compress_npz:
+                _save_npz_compressed_fast(out_path, archive_payload)
+            else:
+                np.savez(out_path, **archive_payload)
             self.part += 1
             self.wrote_any = True
             timings["parts"] += 1
@@ -775,8 +1103,78 @@ def export_npz(
             last_pose_map[(layer, subtype)] = row
             last_pose = row
 
+    use_columnar_batch = (
+        sample_global_curve_iter is _DEFAULT_SAMPLE_GLOBAL_CURVE_ITER
+        and not (not split_by_layer_type and plot_layer_xy)
+        and (export_yield_every <= 0 or export_sleep_ms <= 0)
+    )
+
+    def _write_sampled_batch(
+        cols: dict[str, np.ndarray],
+        layer: int,
+        subtype: str,
+        occ: int,
+        last_xyze: tuple[float, float, float, float],
+        last_abc: tuple[float, float, float],
+        move_type_str: str,
+        src_lines_str: str,
+    ):
+        nonlocal processed_rows, last_pose
+        count = len(cols["seq"])
+        if count == 0:
+            return
+        pid = int(cols["path_id"][-1])
+        writer = _writer_for(layer, subtype, occ)
+        writer.add_batch(cols, pid)
+        processed_rows += count
+        lx, ly, lz, le = last_xyze
+        la, lb, lc = last_abc
+        tail_row = CsvRow(
+            seq=int(cols["seq"][-1]),
+            x=lx,
+            y=ly,
+            z=lz,
+            a=la,
+            b=lb,
+            c=lc,
+            e=le,
+            tool_id=int(cols["tool_id"][-1]),
+            move_type=move_type_str,
+            src_line=src_lines_str,
+            event_flag=0,
+            event_type="",
+            payload="",
+            trigger_seq=None,
+            layer_index=int(cols["layer_index"][-1]),
+            total_layers=int(cols["total_layers"][-1]),
+            preview_layer_index=int(cols["preview_layer_index"][-1]),
+            path_id=pid,
+            path_end_flag=int(cols["path_end_flag"][-1]),
+            planned_time_s=float(cols["planned_time_s"][-1]),
+            injection_block_id=int(cols["core_injection_block_id"][-1]),
+            injection_role=int(cols["core_injection_role"][-1]),
+        )
+        last_pose_map[(layer, subtype)] = tail_row
+        last_pose = tail_row
+
     def _finish_coasting(coasting, layer, subtype, occ):
-        _write_sampled_rows(coasting.finish(), layer, subtype, occ)
+        if use_columnar_batch:
+            move_type_str = getattr(coasting, "_last_move_type", "PRINT")
+            src_lines_str = getattr(coasting, "_last_src_lines", "0")
+            last_abc = getattr(coasting, "_last_abc", (0.0, 0.0, 0.0))
+            for ready_cols, ready_xyze in coasting.finish_batch():
+                _write_sampled_batch(
+                    ready_cols,
+                    layer,
+                    subtype,
+                    occ,
+                    ready_xyze,
+                    last_abc,
+                    move_type_str,
+                    src_lines_str,
+                )
+        else:
+            _write_sampled_rows(coasting.finish(), layer, subtype, occ)
         coasting_e_offsets[current_tool] = (
             coasting_e_offsets.get(current_tool, 0.0) + coasting.removed_e
         )
@@ -786,7 +1184,7 @@ def export_npz(
             gc: GlobalCurveCommand, layer: int, subtype: str, occ: int, mark_path_end: bool = True,
             injection_block_id: int = -1, injection_role: int = 0,
             coasting=None, nominal_e_offset: float = 0.0):
-        nonlocal seq, last_feedrate_mm_min
+        nonlocal seq, last_feedrate_mm_min, target_layer_first_traj_category
         nonlocal pending_injection_block_id, pending_injection_role
         t0 = time.perf_counter()
         sample_profile = (
@@ -861,89 +1259,240 @@ def export_npz(
         else:
             if time_acc_s is not None and float(time_acc_s) > 0.0:
                 sample_kwargs["t_acc"] = t_acc_value
-        for pt in sample_global_curve_iter(gc, **sample_kwargs):
-            if not has_any:
-                timing.start_segment(path_id=path_id, move_type=gc.type, start_seq=seq)
-            has_any = True
-            timing_category = (
-                "cut" if in_cut_sequence
-                else "print" if gc.type in ("PRINT", "PRINT_FIT")
-                else "travel"
-            )
-            planned_time_s = timing.append_trajectory_time(timing_category)
-            row = CsvRow(
-                seq=seq,
-                x=pt.pos.x,
-                y=pt.pos.y,
-                z=pt.pos.z,
-                a=pt.pos.a,
-                b=pt.pos.b,
-                c=pt.pos.c,
-                e=pt.e - nominal_e_offset,
-                tool_id=current_tool,
-                move_type=gc.type,
-                src_line=src_lines,
-                event_flag=0,
-                event_type="",
-                payload="",
-                trigger_seq=None,
-                path_id=path_id,
-                planned_time_s=planned_time_s,
-            )
-            sampled_rows.append(_with_layer_progress(row, layer))
-            seq += 1
-
-        if sampled_rows:
-            marker_block_id = injection_block_id
-            marker_role = injection_role
-            if marker_block_id < 0 and active_injection_block_id > 0:
-                marker_block_id = active_injection_block_id
-                marker_role = active_injection_role
-            if marker_block_id < 0 and pending_injection_block_id > 0:
-                marker_block_id = pending_injection_block_id
-                if gc.type.startswith("TRAVEL"):
-                    marker_role = pending_injection_role
-                else:
-                    # Keep the first print row as an explicit anchor, then
-                    # close the pending post-transition marker.
-                    sampled_rows[0].injection_block_id = marker_block_id
-                    sampled_rows[0].injection_role = injection_role_map["post_anchor"]
-                    pending_injection_block_id = -1
-                    pending_injection_role = 0
-                    marker_block_id = -1
-                    marker_role = 0
-            if marker_block_id > 0:
-                for row in sampled_rows:
-                    row.injection_block_id = marker_block_id
-                    row.injection_role = marker_role
-            original_moves = gc.original_moves or []
-            # Preserve this process boundary in the final-row preview without
-            # changing its geometry, timing, or extrusion sampling.
-            if gc.type.startswith("TRAVEL") and (
-                (original_moves and all(move.raw == "external_npz_resin_layer_end_wipe"
-                                        for move in original_moves))
-                or (gc.raw or "").split(" |", 1)[0] == "external_npz_resin_layer_end_wipe"
-            ):
-                for row in sampled_rows:
-                    row.injection_role = injection_role_map["resin_layer_end_wipe"]
-            timing.finish_segment(
-                t_acc_s=t_acc_value,
-                t_flat_s=max(
-                    0.0,
-                    (len(sampled_rows) - 1) * dt - t_acc_value - t_dec_value,
-                ),
-                t_dec_s=t_dec_value,
-                end_seq=sampled_rows[-1].seq,
-            )
-            if coasting is None:
-                _write_sampled_rows(sampled_rows, layer, subtype, occ)
-            else:
-                _write_sampled_rows(
-                    (ready for row in sampled_rows for ready in coasting.push(row)),
-                    layer, subtype, occ,
+        if use_columnar_batch:
+            columns = sample_global_curve_columns(gc, **sample_kwargs)
+            if columns is not None and len(columns[0]) > 0:
+                xs64, ys64, zs64, aa64, bb64, cc64, es64 = columns
+                count = len(xs64)
+                has_any = True
+                if nominal_e_offset != 0.0:
+                    es64 = es64 - nominal_e_offset
+                start_seq_val = seq
+                timing.start_segment(
+                    path_id=path_id, move_type=gc.type, start_seq=start_seq_val
                 )
-            if mark_path_end and coasting is None:
-                _mark_path_end(layer, subtype, occ)
+                timing_category = (
+                    "cut" if in_cut_sequence
+                    else "print" if gc.type in ("PRINT", "PRINT_FIT")
+                    else "travel"
+                )
+                planned_arr = timing.append_trajectory_time_batch(
+                    timing_category, count
+                )
+                seq_arr = np.arange(
+                    start_seq_val, start_seq_val + count, dtype=np.uint32
+                )
+                seq += count
+
+                if (
+                    target_layer_category_rows is not None
+                    and int(layer) == _timing_target_layer
+                ):
+                    if target_layer_first_traj_category is None:
+                        target_layer_first_traj_category = timing_category
+                    target_layer_category_rows[timing_category] += count
+
+                try:
+                    preview_layer_val = int(layer)
+                except (TypeError, ValueError):
+                    preview_layer_val = 0
+                layer_index_val = max(0, preview_layer_val)
+
+                block_id_arr = np.full(count, -1, dtype=np.int32)
+                role_arr = np.zeros(count, dtype=np.uint8)
+                marker_block_id = injection_block_id
+                marker_role = injection_role
+                if marker_block_id < 0 and active_injection_block_id > 0:
+                    marker_block_id = active_injection_block_id
+                    marker_role = active_injection_role
+                if marker_block_id < 0 and pending_injection_block_id > 0:
+                    marker_block_id = pending_injection_block_id
+                    if gc.type.startswith("TRAVEL"):
+                        marker_role = pending_injection_role
+                    else:
+                        block_id_arr[0] = marker_block_id
+                        role_arr[0] = injection_role_map["post_anchor"]
+                        pending_injection_block_id = -1
+                        pending_injection_role = 0
+                        marker_block_id = -1
+                        marker_role = 0
+                if marker_block_id > 0:
+                    block_id_arr[:] = marker_block_id
+                    role_arr[:] = marker_role
+                original_moves = gc.original_moves or []
+                if gc.type.startswith("TRAVEL") and (
+                    (original_moves and all(
+                        move.raw == "external_npz_resin_layer_end_wipe"
+                        for move in original_moves
+                    ))
+                    or (gc.raw or "").split(" |", 1)[0] == "external_npz_resin_layer_end_wipe"
+                ):
+                    role_arr[:] = injection_role_map["resin_layer_end_wipe"]
+
+                timing.finish_segment(
+                    t_acc_s=t_acc_value,
+                    t_flat_s=max(
+                        0.0,
+                        (count - 1) * dt - t_acc_value - t_dec_value,
+                    ),
+                    t_dec_s=t_dec_value,
+                    end_seq=start_seq_val + count - 1,
+                )
+
+                cols = {
+                    "seq": seq_arr,
+                    "x": xs64.astype(np.float32),
+                    "y": ys64.astype(np.float32),
+                    "z": zs64.astype(np.float32),
+                    "a": aa64.astype(np.float32),
+                    "b": bb64.astype(np.float32),
+                    "c": cc64.astype(np.float32),
+                    "e": es64.astype(np.float32),
+                    "tool_id": np.full(count, current_tool, dtype=np.uint8),
+                    "move_type": np.full(
+                        count, move_type_map.get(gc.type, 255), dtype=np.uint8
+                    ),
+                    "src_line": np.full(count, src_lines.encode("utf-8")[:32], dtype="S32"),
+                    "event_flag": np.zeros(count, dtype=np.uint8),
+                    "event_type": np.zeros(count, dtype=np.uint8),
+                    "payload": np.full(count, b"", dtype="S32"),
+                    "trigger_seq": np.full(count, -1, dtype=np.int32),
+                    "layer_index": np.full(count, layer_index_val, dtype=np.uint32),
+                    "total_layers": np.full(count, total_layers, dtype=np.uint32),
+                    "preview_layer_index": np.full(count, preview_layer_val, dtype=np.int32),
+                    "path_id": np.full(count, path_id, dtype=np.uint32),
+                    "path_end_flag": np.zeros(count, dtype=np.uint8),
+                    "planned_time_s": planned_arr,
+                    "core_injection_block_id": block_id_arr,
+                    "core_injection_role": role_arr,
+                }
+                last_abc_val = (float(aa64[-1]), float(bb64[-1]), float(cc64[-1]))
+                if coasting is None:
+                    _write_sampled_batch(
+                        cols,
+                        layer,
+                        subtype,
+                        occ,
+                        (float(xs64[-1]), float(ys64[-1]), float(zs64[-1]), float(es64[-1])),
+                        last_abc_val,
+                        gc.type,
+                        src_lines,
+                    )
+                    if mark_path_end:
+                        _mark_path_end(layer, subtype, occ)
+                else:
+                    coasting._last_move_type = gc.type
+                    coasting._last_src_lines = src_lines
+                    coasting._last_abc = last_abc_val
+                    for ready_cols, ready_xyze in coasting.push_batch(
+                        cols, xs64, ys64, zs64, es64
+                    ):
+                        _write_sampled_batch(
+                            ready_cols,
+                            layer,
+                            subtype,
+                            occ,
+                            ready_xyze,
+                            last_abc_val,
+                            gc.type,
+                            src_lines,
+                        )
+        else:
+            for pt in sample_global_curve_iter(gc, **sample_kwargs):
+                if not has_any:
+                    timing.start_segment(path_id=path_id, move_type=gc.type, start_seq=seq)
+                has_any = True
+                timing_category = (
+                    "cut" if in_cut_sequence
+                    else "print" if gc.type in ("PRINT", "PRINT_FIT")
+                    else "travel"
+                )
+                planned_time_s = timing.append_trajectory_time(timing_category)
+                row = CsvRow(
+                    seq=seq,
+                    x=pt.pos.x,
+                    y=pt.pos.y,
+                    z=pt.pos.z,
+                    a=pt.pos.a,
+                    b=pt.pos.b,
+                    c=pt.pos.c,
+                    e=pt.e - nominal_e_offset,
+                    tool_id=current_tool,
+                    move_type=gc.type,
+                    src_line=src_lines,
+                    event_flag=0,
+                    event_type="",
+                    payload="",
+                    trigger_seq=None,
+                    path_id=path_id,
+                    planned_time_s=planned_time_s,
+                )
+                sampled_rows.append(_with_layer_progress(row, layer))
+                seq += 1
+
+            if sampled_rows:
+                if (
+                    target_layer_category_rows is not None
+                    and int(layer) == _timing_target_layer
+                ):
+                    seg_category = (
+                        "cut" if in_cut_sequence
+                        else "print" if gc.type in ("PRINT", "PRINT_FIT")
+                        else "travel"
+                    )
+                    if target_layer_first_traj_category is None:
+                        target_layer_first_traj_category = seg_category
+                    target_layer_category_rows[seg_category] += len(sampled_rows)
+                marker_block_id = injection_block_id
+                marker_role = injection_role
+                if marker_block_id < 0 and active_injection_block_id > 0:
+                    marker_block_id = active_injection_block_id
+                    marker_role = active_injection_role
+                if marker_block_id < 0 and pending_injection_block_id > 0:
+                    marker_block_id = pending_injection_block_id
+                    if gc.type.startswith("TRAVEL"):
+                        marker_role = pending_injection_role
+                    else:
+                        # Keep the first print row as an explicit anchor, then
+                        # close the pending post-transition marker.
+                        sampled_rows[0].injection_block_id = marker_block_id
+                        sampled_rows[0].injection_role = injection_role_map["post_anchor"]
+                        pending_injection_block_id = -1
+                        pending_injection_role = 0
+                        marker_block_id = -1
+                        marker_role = 0
+                if marker_block_id > 0:
+                    for row in sampled_rows:
+                        row.injection_block_id = marker_block_id
+                        row.injection_role = marker_role
+                original_moves = gc.original_moves or []
+                # Preserve this process boundary in the final-row preview without
+                # changing its geometry, timing, or extrusion sampling.
+                if gc.type.startswith("TRAVEL") and (
+                    (original_moves and all(move.raw == "external_npz_resin_layer_end_wipe"
+                                            for move in original_moves))
+                    or (gc.raw or "").split(" |", 1)[0] == "external_npz_resin_layer_end_wipe"
+                ):
+                    for row in sampled_rows:
+                        row.injection_role = injection_role_map["resin_layer_end_wipe"]
+                timing.finish_segment(
+                    t_acc_s=t_acc_value,
+                    t_flat_s=max(
+                        0.0,
+                        (len(sampled_rows) - 1) * dt - t_acc_value - t_dec_value,
+                    ),
+                    t_dec_s=t_dec_value,
+                    end_seq=sampled_rows[-1].seq,
+                )
+                if coasting is None:
+                    _write_sampled_rows(sampled_rows, layer, subtype, occ)
+                else:
+                    _write_sampled_rows(
+                        (ready for row in sampled_rows for ready in coasting.push(row)),
+                        layer, subtype, occ,
+                    )
+                if mark_path_end and coasting is None:
+                    _mark_path_end(layer, subtype, occ)
         timings["sample_s"] += time.perf_counter() - t0
         if sample_profile is not None:
             timings["sample_arc_map_s"] += sample_profile["sample_arc_map_s"]
@@ -1622,7 +2171,7 @@ def export_npz(
             cmd: ExtrudeWait, layer: int, subtype: str, occ: int, mark_path_end: bool = True,
             injection_block_id: int = -1, injection_role: int = 0,
             timing_category: Optional[str] = None):
-        nonlocal seq, processed_rows, last_pose, last_feedrate_mm_min
+        nonlocal seq, processed_rows, last_pose, last_feedrate_mm_min, target_layer_first_traj_category
         if timing_category is None:
             timing_category = "cut" if in_cut_sequence else "wait"
         hold_row = last_pose or CsvRow(
@@ -1691,6 +2240,13 @@ def export_npz(
             t_dec_s=0.0,
             end_seq=seq - 1,
         )
+        if (
+            target_layer_category_rows is not None
+            and int(layer) == _timing_target_layer
+        ):
+            if target_layer_first_traj_category is None:
+                target_layer_first_traj_category = timing_category
+            target_layer_category_rows[timing_category] += steps
         if mark_path_end:
             _mark_path_end(layer, subtype, occ)
         if cmd.feedrate > 0:
@@ -2024,6 +2580,12 @@ def export_npz(
             path_id=_path_id_for(layer, subtype, occ),
         )
         planned_time_s = timing.append_event_time(ev.event_type, ev.payload, seq)
+        if (
+            target_layer_events is not None
+            and int(layer) == _timing_target_layer
+            and ev.event_type
+        ):
+            target_layer_events.append((ev.event_type, str(ev.payload), seq))
         marker_block_id = injection_block_id
         marker_role = injection_role
         if marker_block_id < 0 and active_injection_block_id > 0:
@@ -2583,6 +3145,10 @@ def export_npz(
     timings["planned_total_time_s"] = timing.trajectory_time()
     timings["rows"] = processed_rows
     timings["total_s"] = time.perf_counter() - t_total_start
+    if target_layer_category_rows is not None:
+        timings["_target_layer_category_rows"] = target_layer_category_rows
+        timings["_target_layer_first_traj_category"] = target_layer_first_traj_category
+        timings["_target_layer_events"] = target_layer_events
     return timings
 
 

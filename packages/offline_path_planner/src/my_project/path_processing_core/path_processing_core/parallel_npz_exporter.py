@@ -23,8 +23,13 @@ from typing import Any
 
 import numpy as np
 
-from .npz_exporter import _map_gcode_tool, export_npz
-from .types import MCommand, ResetECommand, ToolChangeCommand
+from .npz_exporter import (
+    _CUT_FIRMWARE_TIME_S,
+    _map_gcode_tool,
+    _save_npz_compressed_fast,
+    export_npz,
+)
+from .types import MCommand, MoveCommand, ResetECommand, ToolChangeCommand
 
 
 _ROW_FIELDS = (
@@ -163,12 +168,17 @@ def _worker_ready() -> int:
 
 
 def _persistent_worker_pool(max_workers: int) -> tuple[ProcessPoolExecutor, bool]:
-    """Return the UI-owned Core pool and whether it was just created."""
+    """Return the UI-owned Core pool and whether it was just created.
+
+    Keep an already-warmed pool whenever it has at least ``requested`` workers,
+    so jobs with fewer layers than the startup budget never tear down and
+    respawn the warmed Python workers on Windows.
+    """
 
     global _PERSISTENT_POOL, _PERSISTENT_POOL_WORKERS, _PERSISTENT_POOL_READY_PIDS
     requested = max(1, int(max_workers))
     with _PERSISTENT_POOL_LOCK:
-        if _PERSISTENT_POOL is None or _PERSISTENT_POOL_WORKERS != requested:
+        if _PERSISTENT_POOL is None or _PERSISTENT_POOL_WORKERS < requested:
             if _PERSISTENT_POOL is not None:
                 _PERSISTENT_POOL.shutdown(wait=True, cancel_futures=True)
             _PERSISTENT_POOL = ProcessPoolExecutor(max_workers=requested)
@@ -266,6 +276,20 @@ def _boundary_context(commands: list) -> tuple[int, list]:
         ),
         None,
     )
+    if last_cut is not None and last_cut >= 1:
+        before_cut = commands[last_cut - 1]
+        # Fiber strokes are never B-spline fitted or coasted; CUT only reads
+        # the final pose, E value, and feedrate reached at the stroke end.
+        # Keeping only the final fiber move avoids replaying hundreds of
+        # thousands of preceding fiber rows on every subsequent layer.
+        if (
+            isinstance(before_cut, MoveCommand)
+            and before_cut.subtype == "FIBER_PRINT"
+            and before_cut.feedrate is not None
+            and before_cut.feedrate > 0
+        ):
+            anchor = last_cut - 1
+            return anchor, commands[anchor:]
     anchor_limit = len(commands) if last_cut is None else last_cut
     anchor = next(
         (
@@ -293,8 +317,10 @@ def _read_manifest(path: Path) -> dict[str, Any]:
         return json.loads(str(data["core_injection_manifest"].item()))
 
 
-def _merge_manifests(results: list[dict[str, Any]]) -> tuple[dict[str, Any], list[dict[int, int]]]:
-    manifests = [_read_manifest(Path(result["output_path"])) for result in results]
+def _merge_manifests_from_loaded(
+    results: list[dict[str, Any]],
+    manifests: list[dict[str, Any]],
+) -> tuple[dict[str, Any], list[dict[int, int]]]:
     merged = deepcopy(manifests[0])
     base_block = deepcopy(manifests[0]["blocks"][0])
     base_block["id"] = 1
@@ -327,6 +353,34 @@ def _merge_manifests(results: list[dict[str, Any]]) -> tuple[dict[str, Any], lis
         mappings.append(mapping)
     merged["blocks"] = blocks
     return merged, mappings
+
+
+def _merge_manifests(results: list[dict[str, Any]]) -> tuple[dict[str, Any], list[dict[int, int]]]:
+    manifests = [_read_manifest(Path(result["output_path"])) for result in results]
+    return _merge_manifests_from_loaded(results, manifests)
+
+
+def _remap_block_ids(local_blocks: np.ndarray, mapping: dict[int, int]) -> np.ndarray:
+    if not mapping:
+        return np.full(local_blocks.shape, -1, dtype=np.int32)
+    positive_keys = [int(k) for k in mapping if int(k) >= 0]
+    if not positive_keys:
+        return np.full(local_blocks.shape, -1, dtype=np.int32)
+    max_key = max(positive_keys)
+    lut = np.full(max_key + 1, -1, dtype=np.int32)
+    for old_id, new_id in mapping.items():
+        if int(old_id) >= 0:
+            lut[int(old_id)] = int(new_id)
+    valid = (local_blocks >= 0) & (local_blocks <= max_key)
+    safe_idx = np.where(valid, local_blocks, 0)
+    return np.where(valid, lut[safe_idx], np.int32(-1)).astype(np.int32, copy=False)
+
+
+def _exact_repeated_dt_sum(count: int, dt: float) -> float:
+    """Match RsiTimingAccumulator's repeated float64 ``+= dt`` sum bit-for-bit."""
+    if count <= 0:
+        return 0.0
+    return float(np.cumsum(np.full(count, dt, dtype=np.float64))[-1])
 
 
 def _load_row_arrays(
@@ -416,6 +470,7 @@ def export_npz_parallel_by_layer(
     worker_kwargs["chunk_size"] = max(1_000_000, int(worker_kwargs.get("chunk_size", 100_000)))
     worker_kwargs["split_by_layer_type"] = False
     worker_kwargs["plot_layer_xy"] = False
+    worker_kwargs["_compress_npz"] = False
 
     payloads = []
     for index, ((layer, start, _end, commands), tool) in enumerate(zip(chunks, tools)):
@@ -434,6 +489,7 @@ def export_npz_parallel_by_layer(
             worker_tool = tool
         kwargs = dict(worker_kwargs)
         kwargs["initial_tool_id"] = worker_tool
+        kwargs["_timing_target_layer"] = int(layer)
         payloads.append((
             worker_start,
             layer,
@@ -490,12 +546,77 @@ def export_npz_parallel_by_layer(
         worker_pool_s = time.perf_counter() - worker_pool_started
         merge_started = time.perf_counter()
         results = sorted(results_by_start.values(), key=lambda result: result["target_layer"])
-        arrays, row_counts = _load_row_arrays(results)
+
+        # Open each uncompressed worker archive exactly once to extract all row
+        # arrays, manifests, boundary prefix rows, and static vocabs in one pass.
+        field_parts: dict[str, list[np.ndarray]] = {field: [] for field in _ROW_FIELDS}
+        local_path_parts: list[np.ndarray] = []
+        local_block_parts: list[np.ndarray] = []
+        loaded_manifests: list[dict[str, Any]] = []
+        prefix_align_rows: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None] = []
+        local_seq_starts: list[int] = []
+        row_counts: list[int] = []
+        vocabs: dict[str, np.ndarray] = {}
+        static_job_fields: dict[str, np.ndarray] = {}
+
+        for result_index, result in enumerate(results):
+            with np.load(result["output_path"], allow_pickle=False) as data:
+                preview_layer = data["preview_layer_index"]
+                selected = preview_layer == result["target_layer"]
+                selected_indices = np.flatnonzero(selected)
+                row_counts.append(int(selected_indices.size))
+                local_seq_starts.append(
+                    int(selected_indices[0]) if selected_indices.size else 0
+                )
+                for field in _ROW_FIELDS:
+                    if field == "preview_layer_index":
+                        field_parts[field].append(np.array(preview_layer[selected], copy=True))
+                    else:
+                        field_parts[field].append(np.array(data[field][selected], copy=True))
+                local_path_parts.append(np.array(data["path_id"][selected], copy=True))
+                local_block_parts.append(
+                    np.array(data["core_injection_block_id"][selected], copy=True)
+                )
+                loaded_manifests.append(
+                    json.loads(str(data["core_injection_manifest"].item()))
+                )
+                if result_index == 0:
+                    vocabs = {
+                        field: np.array(data[field], copy=True) for field in _VOCAB_FIELDS
+                    }
+                    if "print_job_manifest" in data.files:
+                        static_job_fields = {
+                            "print_job_manifest": np.array(
+                                data["print_job_manifest"], copy=True
+                            )
+                        }
+                    prefix_align_rows.append(None)
+                else:
+                    previous_layer = int(results[result_index - 1]["target_layer"])
+                    prefix = preview_layer == previous_layer
+                    if not np.any(prefix):
+                        raise ValueError(
+                            "parallel Core overlap produced no preceding-layer path ids"
+                        )
+                    prefix_align_rows.append((
+                        np.array(data["path_id"][prefix], copy=True),
+                        np.array(data["src_line"][prefix], copy=True),
+                        np.array(data["move_type"][prefix], copy=True),
+                        np.array(data["event_flag"][prefix], copy=True),
+                        np.array(data["event_type"][prefix], copy=True),
+                    ))
+
         total_rows = sum(row_counts)
         if total_rows <= 0:
             raise ValueError("parallel Core workers produced no rows")
 
-        manifest, injection_mappings = _merge_manifests(results)
+        arrays = {
+            field: np.concatenate(parts) if len(parts) > 1 else parts[0]
+            for field, parts in field_parts.items()
+        }
+        manifest, injection_mappings = _merge_manifests_from_loaded(
+            results, loaded_manifests
+        )
         manifest_json = json.dumps(manifest, ensure_ascii=False, separators=(",", ":"))
         arrays["seq"] = np.arange(total_rows, dtype=np.uint32)
         arrays["total_layers"] = np.full(
@@ -504,85 +625,73 @@ def export_npz_parallel_by_layer(
             dtype=np.uint32,
         )
 
-        path_parts = []
+        path_parts: list[np.ndarray] = []
         path_mappings: list[dict[int, int]] = []
-        block_parts = []
-        role_parts = []
-        for result_index, (result, mapping) in enumerate(zip(results, injection_mappings)):
-            with np.load(result["output_path"], allow_pickle=False) as data:
-                selected = data["preview_layer_index"] == result["target_layer"]
-                local_paths = np.array(data["path_id"][selected], copy=True)
-                positive_ids = np.unique(local_paths[local_paths > 0])
-                if result_index == 0:
-                    path_id_offset = 0
-                else:
-                    previous_layer = int(results[result_index - 1]["target_layer"])
-                    prefix = data["preview_layer_index"] == previous_layer
-                    prefix_indices = np.flatnonzero(prefix)
-                    if not prefix_indices.size:
-                        raise ValueError("parallel Core overlap produced no preceding-layer path ids")
-                    previous_result = results[result_index - 1]
-                    with np.load(previous_result["output_path"], allow_pickle=False) as previous_data:
-                        previous_selected = (
-                            previous_data["preview_layer_index"]
-                            == previous_result["target_layer"]
-                        )
-                        previous_keys = zip(
-                            previous_data["src_line"][previous_selected],
-                            previous_data["move_type"][previous_selected],
-                            previous_data["event_flag"][previous_selected],
-                            previous_data["event_type"][previous_selected],
-                            path_parts[result_index - 1],
-                        )
-                        global_path_by_row_key = {
-                            (src, int(move), int(event), int(event_type)): int(path_id)
-                            for src, move, event, event_type, path_id in previous_keys
-                            if int(path_id) > 0
-                        }
-                    path_id_offset = None
-                    for row_index in reversed(prefix_indices):
-                        local_path_id = int(data["path_id"][row_index])
-                        key = (
-                            data["src_line"][row_index],
-                            int(data["move_type"][row_index]),
-                            int(data["event_flag"][row_index]),
-                            int(data["event_type"][row_index]),
-                        )
-                        global_path_id = global_path_by_row_key.get(key)
-                        if local_path_id > 0 and global_path_id is not None:
-                            path_id_offset = global_path_id - local_path_id
-                            break
-                    if path_id_offset is None:
-                        raise ValueError("parallel Core could not align a layer boundary path id")
-                path_mapping = {
-                    int(local_path_id): int(local_path_id) + path_id_offset
-                    for local_path_id in positive_ids
-                }
-                # ``positive_ids`` is sorted by ``np.unique``.  The former
-                # per-id boolean assignment scanned every trajectory row once
-                # for every path in the layer.  One lookup maps all positive
-                # IDs while preserving the exact integer mapping.
-                positive_mask = local_paths > 0
-                if np.any(positive_mask):
-                    mapped_ids = np.asarray(
-                        [path_mapping[int(path_id)] for path_id in positive_ids],
-                        dtype=local_paths.dtype,
+        block_parts: list[np.ndarray] = []
+        for result_index, (local_paths, local_blocks, mapping) in enumerate(
+            zip(local_path_parts, local_block_parts, injection_mappings)
+        ):
+            positive_ids = np.unique(local_paths[local_paths > 0])
+            if result_index == 0:
+                path_id_offset = 0
+            else:
+                prefix_data = prefix_align_rows[result_index]
+                assert prefix_data is not None
+                (
+                    prefix_path_id,
+                    prefix_src_line,
+                    prefix_move_type,
+                    prefix_event_flag,
+                    prefix_event_type,
+                ) = prefix_data
+                prev_path_id = path_parts[result_index - 1]
+                prev_src_line = field_parts["src_line"][result_index - 1]
+                prev_move_type = field_parts["move_type"][result_index - 1]
+                prev_event_flag = field_parts["event_flag"][result_index - 1]
+                prev_event_type = field_parts["event_type"][result_index - 1]
+                prev_positive = prev_path_id > 0
+
+                path_id_offset = None
+                for row_index in range(len(prefix_path_id) - 1, -1, -1):
+                    local_path_id = int(prefix_path_id[row_index])
+                    if local_path_id <= 0:
+                        continue
+                    matches = np.flatnonzero(
+                        prev_positive
+                        & (prev_src_line == prefix_src_line[row_index])
+                        & (prev_move_type == prefix_move_type[row_index])
+                        & (prev_event_flag == prefix_event_flag[row_index])
+                        & (prev_event_type == prefix_event_type[row_index])
                     )
-                    local_paths[positive_mask] = mapped_ids[
-                        np.searchsorted(positive_ids, local_paths[positive_mask])
-                    ]
-                path_mappings.append(path_mapping)
-                path_parts.append(local_paths)
-                local_blocks = np.array(data["core_injection_block_id"][selected], copy=True)
-                remapped = np.full(local_blocks.shape, -1, dtype=np.int32)
-                for old_id, new_id in mapping.items():
-                    remapped[local_blocks == old_id] = new_id
-                local_roles = np.array(data["core_injection_role"][selected], copy=True)
-                block_parts.append(remapped)
-                role_parts.append(local_roles)
-        arrays["path_id"] = np.concatenate(path_parts)
-        arrays["core_injection_block_id"] = np.concatenate(block_parts)
-        arrays["core_injection_role"] = np.concatenate(role_parts)
+                    if matches.size:
+                        global_path_id = int(prev_path_id[matches[-1]])
+                        path_id_offset = global_path_id - local_path_id
+                        break
+                if path_id_offset is None:
+                    raise ValueError(
+                        "parallel Core could not align a layer boundary path id"
+                    )
+            path_mapping = {
+                int(local_path_id): int(local_path_id) + path_id_offset
+                for local_path_id in positive_ids
+            }
+            positive_mask = local_paths > 0
+            if np.any(positive_mask):
+                mapped_ids = np.asarray(
+                    [path_mapping[int(path_id)] for path_id in positive_ids],
+                    dtype=local_paths.dtype,
+                )
+                local_paths[positive_mask] = mapped_ids[
+                    np.searchsorted(positive_ids, local_paths[positive_mask])
+                ]
+            path_mappings.append(path_mapping)
+            path_parts.append(local_paths)
+            block_parts.append(_remap_block_ids(local_blocks, mapping))
+
+        arrays["path_id"] = np.concatenate(path_parts) if len(path_parts) > 1 else path_parts[0]
+        arrays["core_injection_block_id"] = (
+            np.concatenate(block_parts) if len(block_parts) > 1 else block_parts[0]
+        )
 
         event_rows = arrays["event_flag"] != 0
         arrays["trigger_seq"] = np.where(
@@ -591,65 +700,70 @@ def export_npz_parallel_by_layer(
             np.int32(-1),
         )
         dt = float(export_kwargs.get("dt", 0.004))
-        planned = np.empty(total_rows, dtype=np.float32)
-        planned_exact = np.empty(total_rows, dtype=np.float64)
+        traj_indices = np.flatnonzero(~event_rows)
+        trajectory_rows = int(traj_indices.size)
+        dt_steps = np.zeros(total_rows, dtype=np.float64)
+        if trajectory_rows > 1:
+            dt_steps[traj_indices[1:]] = dt
+        planned_exact = np.cumsum(dt_steps)
         clock_before_row = np.empty(total_rows, dtype=np.float64)
-        clock = 0.0
-        trajectory_rows = 0
-        for index, is_event in enumerate(event_rows):
-            clock_before_row[index] = clock
-            if not is_event:
-                if trajectory_rows:
-                    clock += dt
-                trajectory_rows += 1
-            planned[index] = clock
-            planned_exact[index] = clock
-        arrays["planned_time_s"] = planned
+        clock_before_row[0] = 0.0
+        if total_rows > 1:
+            clock_before_row[1:] = planned_exact[:-1]
+        clock = float(planned_exact[-1]) if total_rows else 0.0
+        arrays["planned_time_s"] = planned_exact.astype(np.float32)
 
-        with np.load(results[0]["output_path"], allow_pickle=False) as first:
-            vocabs = {field: np.array(first[field], copy=True) for field in _VOCAB_FIELDS}
-            static_job_fields = (
-                {"print_job_manifest": np.array(first["print_job_manifest"], copy=True)}
-                if "print_job_manifest" in first.files
-                else {}
-            )
         write_started = time.perf_counter()
-        np.savez_compressed(
+        _save_npz_compressed_fast(
             destination,
-            seq=arrays["seq"], x=arrays["x"], y=arrays["y"], z=arrays["z"],
-            a=arrays["a"], b=arrays["b"], c=arrays["c"], e=arrays["e"],
-            tool_id=arrays["tool_id"], move_type=arrays["move_type"],
-            src_line=arrays["src_line"], event_flag=arrays["event_flag"],
-            event_type=arrays["event_type"], payload=arrays["payload"],
-            trigger_seq=arrays["trigger_seq"], layer_index=arrays["layer_index"],
-            total_layers=arrays["total_layers"],
-            preview_layer_index=arrays["preview_layer_index"],
-            path_id=arrays["path_id"], path_end_flag=arrays["path_end_flag"],
-            planned_time_s=arrays["planned_time_s"],
-            move_type_vocab_keys=vocabs["move_type_vocab_keys"],
-            move_type_vocab_vals=vocabs["move_type_vocab_vals"],
-            event_type_vocab_keys=vocabs["event_type_vocab_keys"],
-            event_type_vocab_vals=vocabs["event_type_vocab_vals"],
-            core_injection_manifest=np.asarray(manifest_json, dtype="U"),
-            core_injection_block_id=arrays["core_injection_block_id"],
-            core_injection_role=arrays["core_injection_role"],
-            core_injection_role_vocab_keys=vocabs["core_injection_role_vocab_keys"],
-            core_injection_role_vocab_vals=vocabs["core_injection_role_vocab_vals"],
-            **static_job_fields,
+            {
+                "seq": arrays["seq"],
+                "x": arrays["x"],
+                "y": arrays["y"],
+                "z": arrays["z"],
+                "a": arrays["a"],
+                "b": arrays["b"],
+                "c": arrays["c"],
+                "e": arrays["e"],
+                "tool_id": arrays["tool_id"],
+                "move_type": arrays["move_type"],
+                "src_line": arrays["src_line"],
+                "event_flag": arrays["event_flag"],
+                "event_type": arrays["event_type"],
+                "payload": arrays["payload"],
+                "trigger_seq": arrays["trigger_seq"],
+                "layer_index": arrays["layer_index"],
+                "total_layers": arrays["total_layers"],
+                "preview_layer_index": arrays["preview_layer_index"],
+                "path_id": arrays["path_id"],
+                "path_end_flag": arrays["path_end_flag"],
+                "planned_time_s": arrays["planned_time_s"],
+                "move_type_vocab_keys": vocabs["move_type_vocab_keys"],
+                "move_type_vocab_vals": vocabs["move_type_vocab_vals"],
+                "event_type_vocab_keys": vocabs["event_type_vocab_keys"],
+                "event_type_vocab_vals": vocabs["event_type_vocab_vals"],
+                "core_injection_manifest": np.asarray(manifest_json, dtype="U"),
+                "core_injection_block_id": arrays["core_injection_block_id"],
+                "core_injection_role": arrays["core_injection_role"],
+                "core_injection_role_vocab_keys": vocabs["core_injection_role_vocab_keys"],
+                "core_injection_role_vocab_vals": vocabs["core_injection_role_vocab_vals"],
+                **static_job_fields,
+            },
         )
         merge_write_s = time.perf_counter() - write_started
 
         segments = []
         event_count = int(np.count_nonzero(event_rows))
+        category_rows = {"print": 0, "travel": 0, "wait": 0, "cut": 0}
+        first_global_traj_category: str | None = None
+        event_counts: dict[str, int] = {}
+        event_records: list[tuple[str, str, int, float]] = []
         seq_offset = 0
-        for result, path_mapping, row_count in zip(results, path_mappings, row_counts):
+        for result, path_mapping, row_count, local_seq_start in zip(
+            results, path_mappings, row_counts, local_seq_starts
+        ):
             timing_path = Path(result["output_path"]).with_suffix(".timing.json")
             local_timing = json.loads(timing_path.read_text(encoding="utf-8"))
-            with np.load(result["output_path"], allow_pickle=False) as data:
-                selected_indices = np.flatnonzero(
-                    data["preview_layer_index"] == result["target_layer"]
-                )
-            local_seq_start = int(selected_indices[0])
             for raw_segment in local_timing.get("segments", []):
                 local_path_id = int(raw_segment["path_id"])
                 if local_path_id not in path_mapping:
@@ -658,20 +772,101 @@ def export_npz_parallel_by_layer(
                 segment["path_id"] = path_mapping[local_path_id]
                 segment["start_seq"] = int(segment["start_seq"]) - local_seq_start + seq_offset
                 segment["end_seq"] = int(segment["end_seq"]) - local_seq_start + seq_offset
-                segment["duration_s"] = (
+                segment["duration_s"] = max(
+                    0.0,
                     float(planned_exact[segment["end_seq"]])
-                    - float(clock_before_row[segment["start_seq"]])
+                    - float(clock_before_row[segment["start_seq"]]),
                 )
                 segments.append(segment)
+
+            worker_stats = result["stats"]
+            layer_cat_rows = worker_stats.get("_target_layer_category_rows")
+            if isinstance(layer_cat_rows, dict):
+                for cat in ("print", "travel", "wait", "cut"):
+                    category_rows[cat] += int(layer_cat_rows.get(cat, 0))
+            if first_global_traj_category is None:
+                layer_first_cat = worker_stats.get("_target_layer_first_traj_category")
+                if layer_first_cat is not None:
+                    first_global_traj_category = str(layer_first_cat)
+            for ev_type, ev_payload, ev_local_seq in worker_stats.get(
+                "_target_layer_events", ()
+            ):
+                global_ev_seq = int(ev_local_seq) - local_seq_start + seq_offset
+                event_counts[ev_type] = event_counts.get(ev_type, 0) + 1
+                event_records.append(
+                    (ev_type, ev_payload, global_ev_seq, float(planned_exact[global_ev_seq]))
+                )
             seq_offset += row_count
+
+        if first_global_traj_category is not None and category_rows[first_global_traj_category] > 0:
+            category_rows[first_global_traj_category] -= 1
+        category_time_s = {
+            cat: _exact_repeated_dt_sum(category_rows[cat], dt)
+            for cat in ("print", "travel", "wait", "cut")
+        }
+
+        pending_cut: float | None = None
+        cut_sync_waits: list[dict[str, float | int]] = []
+        for ev_type, ev_payload, trigger_seq_val, event_time_s in event_records:
+            if ev_type == "cut" and "sync_v1:2" in ev_payload.split():
+                if pending_cut is not None:
+                    raise ValueError("CUT is missing its first extrude_sync")
+                pending_cut = event_time_s
+            elif ev_type == "extrude_sync" and pending_cut is not None:
+                overlap_s = max(0.0, event_time_s - pending_cut)
+                cut_sync_waits.append({
+                    "trigger_seq": trigger_seq_val,
+                    "overlap_s": overlap_s,
+                    "planned_wait_s": max(0.0, float(_CUT_FIRMWARE_TIME_S) - overlap_s),
+                })
+                pending_cut = None
+        if pending_cut is not None:
+            raise ValueError("CUT is missing its first extrude_sync")
+
+        cut_retract_delay_s = float(export_kwargs.get("cut_retract_delay_s", 0.5))
+        cut_travel_delay_s = float(export_kwargs.get("cut_travel_delay_s", 1.0))
+        planned_cut_count = int(event_counts.get("cut", 0))
+        tool_changes = (
+            event_counts.get("tool_change_cf", 0)
+            + event_counts.get("tool_change_resin", 0)
+        )
+        unquantified = sum(
+            event_counts.get(name, 0) for name in ("heat_cf", "heat_resin")
+        )
+        cut_sync_waits_s = [float(item["planned_wait_s"]) for item in cut_sync_waits]
+        planned_cut_firmware_time_s = _CUT_FIRMWARE_TIME_S * planned_cut_count
+
         timing_payload = {
             "format": "rsi_print_timing",
-            "version": 1,
+            "version": 3,
             "sample_period_s": dt,
             "total_planned_time_s": clock,
             "trajectory_rows": trajectory_rows,
             "event_rows_ignored": event_count,
+            "trajectory_time_breakdown_s": dict(category_time_s),
+            "event_counts": dict(event_counts),
+            "planned_print_motion_time_s": category_time_s["print"],
+            "planned_travel_time_s": category_time_s["travel"],
+            "planned_wait_time_s": category_time_s["wait"],
+            "planned_cut_time_s": category_time_s["cut"],
+            "planned_cut_count": planned_cut_count,
+            "planned_tool_change_count": tool_changes,
+            "planned_unquantified_event_count": unquantified,
             "segments": segments,
+            "cut_sync_trigger_seqs": [int(item["trigger_seq"]) for item in cut_sync_waits],
+            "cut_sync_waits_s": cut_sync_waits_s,
+            "planned_cut_blocking_wait_time_s": sum(cut_sync_waits_s),
+            "planned_cut_overlap_time_s": sum(
+                min(_CUT_FIRMWARE_TIME_S, float(item["overlap_s"]))
+                for item in cut_sync_waits
+            ),
+            "cut_retract_delay_s": cut_retract_delay_s,
+            "cut_travel_delay_s": cut_travel_delay_s,
+            "planned_cut_delay_time_s": (cut_retract_delay_s + cut_travel_delay_s) * planned_cut_count,
+            "cut_firmware_time_s": _CUT_FIRMWARE_TIME_S,
+            "planned_cut_firmware_time_s": planned_cut_firmware_time_s,
+            "cut_injected_wait_s": _CUT_FIRMWARE_TIME_S,
+            "planned_cut_injected_wait_time_s": planned_cut_firmware_time_s,
         }
         timing_path = destination.with_suffix(".timing.json")
         timing_path.write_text(

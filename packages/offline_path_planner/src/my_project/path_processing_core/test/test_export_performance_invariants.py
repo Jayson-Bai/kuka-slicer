@@ -168,3 +168,157 @@ def test_travel_polyline_stops_at_preserved_interior_waypoints(tmp_path) -> None
     assert segment["duration_s"] < 1.0
     assert segment["t_acc_s"] == segment["t_dec_s"]
     assert segment["t_acc_s"] < 2.0
+
+
+def test_columnar_sampler_matches_iter_sampler_bit_for_bit() -> None:
+    from path_processing_core.polynomial_interpolator import (
+        sample_global_curve_columns,
+        sample_global_curve_iter,
+    )
+    from path_processing_core.types import GlobalCurveCommand
+
+    cases = [
+        GlobalCurveCommand(
+            type="PRINT",
+            cmd="POLYLINE",
+            start_pos=Position(0.0, 0.0, 0.5, 0.0, 0.0, 0.0),
+            control_points=[
+                Position(4.0, 0.0, 0.5, 0.0, 0.0, 0.0),
+                Position(4.0, 3.0, 0.5, 0.0, 0.0, 0.0),
+            ],
+            e_val=3.5,
+            delta_e=3.5,
+            feedrate=900.0,
+            line=1,
+            e_profile=[0.0, 2.0, 3.5],
+        ),
+        GlobalCurveCommand(
+            type="PRINT",
+            cmd="POLYLINE",
+            start_pos=Position(0.0, 0.0, 0.5, 0.0, 1.5, -1.0),
+            control_points=[
+                Position(2.0, 1.0, 0.7, 3.0, 4.0, -2.5),
+                Position(5.0, 1.5, 1.0, 6.0, 6.0, -4.0),
+            ],
+            e_val=2.5,
+            delta_e=2.5,
+            feedrate=900.0,
+            line=2,
+            e_profile=[0.0, 1.0, 2.5],
+        ),
+        GlobalCurveCommand(
+            type="PRINT",
+            cmd="CURVE",
+            start_pos=Position(0.0, 0.0, 0.5, 0.0, 0.0, 0.0),
+            control_points=[
+                Position(3.0, 1.0, 0.5, 0.0, 0.0, 0.0),
+            ],
+            e_val=1.5,
+            delta_e=1.5,
+            feedrate=900.0,
+            line=3,
+        ),
+        GlobalCurveCommand(
+            type="PRINT",
+            cmd="CURVE",
+            start_pos=Position(0.0, 0.0, 0.5, 0.0, 0.0, 0.0),
+            control_points=[
+                Position(
+                    float(i * 2.0),
+                    math.sin(i * 0.5),
+                    0.5 + 0.08 * i,
+                    1.2 * i,
+                    -0.8 * i,
+                    0.5 * i,
+                )
+                for i in range(1, 8)
+            ],
+            e_val=8.2,
+            delta_e=8.2,
+            feedrate=900.0,
+            line=4,
+        ),
+    ]
+
+    for curve in cases:
+        pts = list(
+            sample_global_curve_iter(
+                curve,
+                dt=0.02,
+                target_velocity=15.0,
+                t_acc=0.2,
+                t_dec=0.2,
+            )
+        )
+        cols = sample_global_curve_columns(
+            curve,
+            dt=0.02,
+            target_velocity=15.0,
+            t_acc=0.2,
+            t_dec=0.2,
+        )
+        assert cols is not None
+        xs, ys, zs, aa, bb, cc, es = cols
+        assert len(xs) == len(pts)
+        np.testing.assert_array_equal(xs, np.array([p.pos.x for p in pts], dtype=np.float64))
+        np.testing.assert_array_equal(ys, np.array([p.pos.y for p in pts], dtype=np.float64))
+        np.testing.assert_array_equal(zs, np.array([p.pos.z for p in pts], dtype=np.float64))
+        np.testing.assert_array_equal(aa, np.array([p.pos.a for p in pts], dtype=np.float64))
+        np.testing.assert_array_equal(bb, np.array([p.pos.b for p in pts], dtype=np.float64))
+        np.testing.assert_array_equal(cc, np.array([p.pos.c for p in pts], dtype=np.float64))
+        np.testing.assert_array_equal(es, np.array([p.e for p in pts], dtype=np.float64))
+
+
+def test_fast_compressed_npz_writer_is_deterministic_valid_zip_and_bit_exact(tmp_path) -> None:
+    import zipfile
+    from path_processing_core.npz_exporter import _save_npz_compressed_fast
+
+    rng = np.random.default_rng(12345)
+    payload = {
+        "x": rng.normal(size=120_000).astype(np.float32),
+        "y": rng.normal(size=120_000).astype(np.float32),
+        "z": rng.normal(size=120_000).astype(np.float32),
+        "seq": np.arange(120_000, dtype=np.int64),
+        "meta_label": np.array("deterministic_check"),
+    }
+    out1 = tmp_path / "fast1.npz"
+    out2 = tmp_path / "fast2.npz"
+    _save_npz_compressed_fast(str(out1), payload)
+    _save_npz_compressed_fast(str(out2), payload)
+
+    assert out1.read_bytes() == out2.read_bytes()
+    with zipfile.ZipFile(out1, "r") as zf:
+        assert zf.testzip() is None
+        assert zf.namelist() == [f"{k}.npy" for k in payload.keys()]
+    with np.load(out1, allow_pickle=False) as loaded:
+        assert loaded.files == list(payload.keys())
+        for k, arr in payload.items():
+            assert loaded[k].dtype == arr.dtype
+            np.testing.assert_array_equal(loaded[k], arr)
+
+
+def test_rsi_timing_batch_matches_scalar_clock_bit_for_bit() -> None:
+    from path_processing_core.rsi_timing import RsiTimingAccumulator
+
+    scalar = RsiTimingAccumulator(dt=0.004)
+    batch = RsiTimingAccumulator(dt=0.004)
+
+    n = 10_000
+    scalar_time = np.array(
+        [scalar.append_trajectory_time("print") for _ in range(n)],
+        dtype=np.float32,
+    )
+    batch_time = batch.append_trajectory_time_batch("print", n)
+    np.testing.assert_array_equal(batch_time, scalar_time)
+    assert batch.trajectory_time() == scalar.trajectory_time()
+    assert batch.summary() == scalar.summary()
+
+    # Continue with a second category to verify non-zero initial state stepping.
+    scalar_travel = np.array(
+        [scalar.append_trajectory_time("travel") for _ in range(500)],
+        dtype=np.float32,
+    )
+    batch_travel = batch.append_trajectory_time_batch("travel", 500)
+    np.testing.assert_array_equal(batch_travel, scalar_travel)
+    assert batch.trajectory_time() == scalar.trajectory_time()
+    assert batch.summary() == scalar.summary()

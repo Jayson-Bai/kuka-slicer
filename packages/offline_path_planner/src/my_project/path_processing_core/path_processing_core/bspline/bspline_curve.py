@@ -140,63 +140,90 @@ def curve_approximation(D, N, H, k, param, knot, profile=None):
     P_all[:, H - 1] = D_norm[:, N - 1]
 
     n_unknown = H - 2
-    A = np.zeros((max(0, N - 2), n_unknown), dtype=float)
-    B = np.zeros((max(0, N - 2), n_dim), dtype=float)
+    n_rows = max(0, N - 2)
+    A = np.zeros((n_rows, n_unknown), dtype=float)
+    B = np.zeros((n_rows, n_dim), dtype=float)
 
     t_basis0 = time.perf_counter()
-    t_qk_acc = 0.0
-    t_row_fill_acc = 0.0
-    for row_idx in range(1, N - 1):
-        span = _find_span(H - 1, k, param[row_idx], knot)
-        basis_vals = _basis_funs(span, param[row_idx], k, knot)
-        start = span - k
+    if n_rows > 0 and n_unknown > 0:
+        knot_arr = np.asarray(knot, dtype=float)
+        u_inner = np.asarray(param[1:N - 1], dtype=float)
+        span_arr = np.searchsorted(knot_arr[k:H], u_inner, side="right") + k - 1
+        span_arr = np.clip(span_arr, k, H - 1)
+        span_arr = np.where(u_inner >= knot_arr[H] - 1e-12, H - 1, span_arr)
+        span_arr = np.where(u_inner <= knot_arr[k] + 1e-12, k, span_arr)
 
-        active_cols = []
-        active_vals = []
+        basis_mat = np.zeros((n_rows, k + 1), dtype=float)
+        basis_mat[:, 0] = 1.0
+        left_mat = np.zeros((n_rows, k + 1), dtype=float)
+        right_mat = np.zeros((n_rows, k + 1), dtype=float)
+        for j in range(1, k + 1):
+            left_mat[:, j] = u_inner - knot_arr[span_arr + 1 - j]
+            right_mat[:, j] = knot_arr[span_arr + j] - u_inner
+            saved = np.zeros(n_rows, dtype=float)
+            for r in range(j):
+                denom = right_mat[:, r + 1] + left_mat[:, j - r]
+                small = np.abs(denom) < 1e-12
+                temp = np.where(
+                    small, 0.0, basis_mat[:, r] / np.where(small, 1.0, denom)
+                )
+                basis_mat[:, r] = saved + right_mat[:, r + 1] * temp
+                saved = left_mat[:, j - r] * temp
+            basis_mat[:, j] = saved
 
         t_qk0 = time.perf_counter()
-        q_row = D_norm[:, row_idx].copy()
-        for local_idx, coeff in enumerate(basis_vals):
-            ctrl_idx = start + local_idx
-            if ctrl_idx == 0:
-                q_row -= coeff * P_all[:, 0]
-            elif ctrl_idx == H - 1:
-                q_row -= coeff * P_all[:, H - 1]
-            elif 0 < ctrl_idx < H - 1:
-                active_cols.append(ctrl_idx - 1)
-                active_vals.append(coeff)
-        t_qk_acc += time.perf_counter() - t_qk0
-
-        if not active_cols:
-            continue
-
-        cols = np.asarray(active_cols, dtype=int)
-        vals = np.asarray(active_vals, dtype=float)
+        ctrl_cols = span_arr[:, None] - k + np.arange(k + 1)[None, :]
+        B_work = D_norm[:, 1:N - 1].T.copy()
+        for local_idx in range(k + 1):
+            first_mask = ctrl_cols[:, local_idx] == 0
+            if np.any(first_mask):
+                B_work[first_mask] -= (
+                    basis_mat[first_mask, local_idx:local_idx + 1] * P_all[:, 0][None, :]
+                )
+            last_mask = ctrl_cols[:, local_idx] == (H - 1)
+            if np.any(last_mask):
+                B_work[last_mask] -= (
+                    basis_mat[last_mask, local_idx:local_idx + 1] * P_all[:, H - 1][None, :]
+                )
+        t_qk_acc = time.perf_counter() - t_qk0
 
         t_fill0 = time.perf_counter()
-        system_row = row_idx - 1
-        A[system_row, cols] = vals
-        B[system_row, :] = q_row
-        t_row_fill_acc += time.perf_counter() - t_fill0
+        inner_mask = (ctrl_cols > 0) & (ctrl_cols < H - 1)
+        row_has_inner = np.any(inner_mask, axis=1)
+        if np.any(row_has_inner):
+            B[row_has_inner] = B_work[row_has_inner]
+        r_idx = np.broadcast_to(
+            np.arange(n_rows, dtype=np.intp)[:, None], ctrl_cols.shape
+        )[inner_mask]
+        c_idx = (ctrl_cols - 1)[inner_mask]
+        A[r_idx, c_idx] = basis_mat[inner_mask]
+        t_row_fill_acc = time.perf_counter() - t_fill0
 
-    if profile is not None:
-        profile["lsq_basis_build_s"] += time.perf_counter() - t_basis0 - t_qk_acc - t_row_fill_acc
-        profile["lsq_qk_build_s"] += t_qk_acc
-        profile["lsq_normal_mat_s"] += t_row_fill_acc
+        if profile is not None:
+            profile["lsq_basis_build_s"] += (
+                time.perf_counter() - t_basis0 - t_qk_acc - t_row_fill_acc
+            )
+            profile["lsq_qk_build_s"] += t_qk_acc
+            profile["lsq_normal_mat_s"] += t_row_fill_acc
 
-    t_solve0 = time.perf_counter()
-    band_width = min(k, max(0, n_unknown - 1))
-    M_band = np.zeros((band_width + 1, n_unknown), dtype=float)
-    Q_all = A.transpose() @ B
-    for row_idx in range(A.shape[0]):
-        nz_cols = np.flatnonzero(A[row_idx])
-        if nz_cols.size == 0:
-            continue
-        vals = A[row_idx, nz_cols]
-        for upper_idx, col_upper in enumerate(nz_cols):
-            for lower_idx in range(upper_idx + 1):
-                col_lower = nz_cols[lower_idx]
-                M_band[col_upper - col_lower, col_lower] += vals[upper_idx] * vals[lower_idx]
+        t_solve0 = time.perf_counter()
+        band_width = min(k, max(0, n_unknown - 1))
+        M_band = np.zeros((band_width + 1, n_unknown), dtype=float)
+        Q_all = A.transpose() @ B
+        # Row-major ``np.add.at`` per band offset matches the legacy
+        # per-row accumulation order bit-for-bit without scanning zeros.
+        cols_u = ctrl_cols - 1
+        for d in range(band_width + 1):
+            ml = inner_mask[:, :k + 1 - d] & inner_mask[:, d:]
+            if np.any(ml):
+                cl = cols_u[:, :k + 1 - d][ml]
+                prod = (basis_mat[:, d:] * basis_mat[:, :k + 1 - d])[ml]
+                np.add.at(M_band[d], cl, prod)
+    else:
+        t_solve0 = time.perf_counter()
+        band_width = min(k, max(0, n_unknown - 1))
+        M_band = np.zeros((band_width + 1, n_unknown), dtype=float)
+        Q_all = A.transpose() @ B
 
     solved = False
     try:

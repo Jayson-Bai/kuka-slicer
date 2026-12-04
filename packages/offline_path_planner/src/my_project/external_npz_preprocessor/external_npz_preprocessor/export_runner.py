@@ -30,6 +30,20 @@ _CONFORMAL_JOB_KIND = "conformal_honeycomb"
 _SOLID_EXPERIMENT_JOB_KIND = "solid_double_sine"
 
 
+def _commands_support_parallel_layers(commands) -> bool:
+    """Return whether parsed commands form >= 2 non-decreasing logical layers."""
+    previous_layer: int | None = None
+    distinct_layers = 0
+    for command in commands:
+        layer = int(getattr(command, "layer", 0) or 0)
+        if previous_layer is not None and layer < previous_layer:
+            return False
+        if layer != previous_layer:
+            distinct_layers += 1
+            previous_layer = layer
+    return distinct_layers >= 2
+
+
 def _parallel_worker_budget() -> int:
     """Use at most the CPU allowance configured by the desktop launcher."""
 
@@ -304,10 +318,14 @@ def convert_source_job(
     if export_params.fiber_retract_length_mm is not None:
         export_kwargs["fiber_retract_length_mm"] = export_params.fiber_retract_length_mm
     use_parallel_layers = (
-        job.meta.get("conformal_lattice_path_bridge") is not None
-        and len(job.layers) > 1
+        len(job.layers) > 1
         and not any(abs(float(value)) > 1e-12 for value in tool_offset)
         and abs(float(resin_z_print_compensation_mm)) <= 1e-12
+        and (
+            job.meta.get("conformal_lattice_path_bridge") is not None
+            or len(commands) >= 200
+        )
+        and _commands_support_parallel_layers(commands)
     )
     if use_parallel_layers:
         return export_npz_parallel_by_layer(

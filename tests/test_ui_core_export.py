@@ -1612,3 +1612,48 @@ def test_final_preview_material_heights_use_raw_npz_and_exclude_nonprinting_move
         "resin": [.4, .404], "fiber": [.5, .51],
     }
     assert preview["layers"][1]["material_z_bounds_mm"] == {"resin": [-2., -2.]}
+
+
+def test_fast_error_bounded_preview_indices_respects_tolerance_and_anchors():
+    # Build a dense 4,800-point curve with straight segments, sinusoidal arcs,
+    # and sharp direction reversals.
+    t = np.linspace(0.0, 20.0, 4800, dtype=np.float64)
+    x = np.where(t < 10.0, t * 10.0, 200.0 - t * 10.0)
+    y = np.where((t >= 4.0) & (t <= 16.0), 3.0 * np.sin((t - 4.0) * 1.5), 0.0)
+    z = 0.5 + 0.02 * t
+    pts = np.column_stack((x, y, z))
+
+    tol = 0.05
+    mandatory = [0, 1200, 2400, 4799]
+    kept = ui_server._error_bounded_preview_indices(
+        pts,
+        xyz_tolerance_mm=tol,
+        mandatory_indices=mandatory,
+    )
+
+    assert kept[0] == 0
+    assert kept[-1] == len(pts) - 1
+    assert np.all(np.diff(kept) > 0)
+    for m in mandatory:
+        assert m in kept
+    assert len(kept) < len(pts) // 4
+
+    # Verify strict Euclidean deviation bound for EVERY original point.
+    max_err = 0.0
+    for a, b in zip(kept[:-1], kept[1:]):
+        if b - a <= 1:
+            continue
+        p0 = pts[a]
+        p1 = pts[b]
+        v = p1 - p0
+        seg_len_sq = float(np.dot(v, v))
+        mid = pts[a + 1 : b]
+        w = mid - p0
+        if seg_len_sq <= 1e-18:
+            d = np.linalg.norm(w, axis=1)
+        else:
+            proj = np.clip((w @ v) / seg_len_sq, 0.0, 1.0)
+            closest = p0 + np.outer(proj, v)
+            d = np.linalg.norm(mid - closest, axis=1)
+        max_err = max(max_err, float(np.max(d)))
+    assert max_err <= tol + 1e-12
