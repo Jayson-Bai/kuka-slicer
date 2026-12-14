@@ -29,9 +29,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--first-layer-fiber-feed-mm-s", type=float, default=10.0)
     parser.add_argument("--fiber-start-accel-s", type=float, default=2.0)
     parser.add_argument("--fiber-temperature-c", type=float, default=250.0)
-    parser.add_argument("--fiber-prime-length-mm", type=float, default=12.0)
+    parser.add_argument("--fiber-prime-length-mm", type=float, default=0.0)
     parser.add_argument("--fiber-prime-speed-mm-s", type=float, default=5.0)
-    parser.add_argument("--fiber-retract-length-mm", type=float, default=10.0)
+    parser.add_argument("--fiber-retract-length-mm", type=float, default=0.0)
     parser.add_argument("--fiber-retract-speed-mm-s", type=float, default=5.0)
     parser.add_argument("--no-fiber-fan", action="store_false", dest="fiber_fan")
     parser.add_argument("--travel-feed-mm-s", type=float, default=10.0)
@@ -42,6 +42,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--prime-settle-s", type=float, default=0.5)
     parser.add_argument("--dt", type=float, default=0.004)
     parser.add_argument("--cut-lift-mm", type=float, default=20.0)
+    parser.add_argument("--cut-retract-ratio", type=float, default=0.5)
     parser.add_argument("--cut-retract-delay-s", type=float, default=0.5)
     parser.add_argument("--cut-travel-delay-s", type=float, default=1.0)
     parser.set_defaults(resin_fan=True, fiber_fan=True)
@@ -100,6 +101,7 @@ def main(argv=None) -> int:
             args.out,
             params_from_args(args),
             cut_lift_mm=args.cut_lift_mm,
+            cut_retract_ratio=args.cut_retract_ratio,
             cut_retract_delay_s=args.cut_retract_delay_s,
             cut_travel_delay_s=args.cut_travel_delay_s,
         )

@@ -64,10 +64,11 @@ def test_default_process_params_match_current_material_setup():
     assert params.resin.prime_speed_mm_s == 12.0
     assert params.resin.retract_length_mm == 19.0
     assert params.resin.retract_speed_mm_s == 12.0
-    assert params.fiber.prime_length_mm == 9.5
+    assert params.fiber.prime_length_mm == 0.0
     assert params.fiber.prime_speed_mm_s == 5.0
-    assert params.fiber.retract_length_mm == 10.0
+    assert params.fiber.retract_length_mm == 0.0
     assert params.fiber.retract_speed_mm_s == 5.0
+    assert params.export.cut_retract_ratio == 0.5
     assert params.fiber.start_accel_s == 2.0
     assert params.travel_feed_mm_s == 20.0
     assert params.first_layer_travel_feed_mm_s == 15.0

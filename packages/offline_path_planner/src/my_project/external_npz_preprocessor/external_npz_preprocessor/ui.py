@@ -19,6 +19,7 @@ from path_processing_core.head_calibration import DEFAULT_HEAD_CALIBRATION_PATH
 
 from .param_config import default_print_params_path, load_print_params, save_print_params
 from .process_params import (
+    CoreExportParams,
     FiberProcessParams,
     ProcessParams,
     RESIN_FIXED_BEAD_WIDTH_MM,
@@ -73,10 +74,7 @@ class ExternalNpzPreprocessorWindow(QtWidgets.QWidget):
         self.first_layer_fiber_feed = self._spin(10.0, minimum=0.001)
         self.fiber_start_accel = self._spin(2.0, minimum=0.001)
         self.fiber_temp = self._spin(250.0, maximum=500.0)
-        self.fiber_prime_length = self._spin(12.0)
-        self.fiber_prime_speed = self._spin(5.0)
-        self.fiber_retract_length = self._spin(10.0)
-        self.fiber_retract_speed = self._spin(5.0)
+        self.cut_retract_ratio = self._spin(0.5, minimum=0.0, maximum=10.0)
         self.fiber_fan = QtWidgets.QCheckBox()
         self.fiber_fan.setChecked(True)
         self.travel_feed = self._spin(10.0)
@@ -112,10 +110,10 @@ class ExternalNpzPreprocessorWindow(QtWidgets.QWidget):
                 self.fiber_start_accel,
             ),
             ("树脂温度 C", self.resin_temp, "纤维温度 C", self.fiber_temp),
-            ("树脂预挤出长度 mm", self.resin_prime_length, "纤维预挤出长度 mm", self.fiber_prime_length),
-            ("树脂预挤出速度 mm/s", self.resin_prime_speed, "纤维预挤出速度 mm/s", self.fiber_prime_speed),
-            ("树脂回抽长度 mm", self.resin_retract_length, "纤维回抽长度 mm", self.fiber_retract_length),
-            ("树脂回抽速度 mm/s", self.resin_retract_speed, "纤维回抽速度 mm/s", self.fiber_retract_speed),
+            ("树脂预挤出长度 mm", self.resin_prime_length, "CUT 回抽比例", self.cut_retract_ratio),
+            ("树脂预挤出速度 mm/s", self.resin_prime_speed, "", QtWidgets.QLabel("")),
+            ("树脂回抽长度 mm", self.resin_retract_length, "", QtWidgets.QLabel("")),
+            ("树脂回抽速度 mm/s", self.resin_retract_speed, "", QtWidgets.QLabel("")),
             ("树脂风扇", self.resin_fan, "纤维风扇", self.fiber_fan),
             ("预挤出稳定等待 s", self.prime_settle_s, "非首层空走速度 mm/s", self.travel_feed),
             ("左下角 X mm", self.start_x, "左下角 Y mm", self.start_y),
@@ -244,10 +242,7 @@ class ExternalNpzPreprocessorWindow(QtWidgets.QWidget):
         self.first_layer_fiber_feed.setValue(params.fiber.first_layer_feed_mm_s)
         self.fiber_start_accel.setValue(params.fiber.start_accel_s)
         self.fiber_temp.setValue(params.fiber.temperature_c)
-        self.fiber_prime_length.setValue(params.fiber.prime_length_mm)
-        self.fiber_prime_speed.setValue(params.fiber.prime_speed_mm_s)
-        self.fiber_retract_length.setValue(params.fiber.retract_length_mm)
-        self.fiber_retract_speed.setValue(params.fiber.retract_speed_mm_s)
+        self.cut_retract_ratio.setValue(params.export.cut_retract_ratio)
         self.fiber_fan.setChecked(params.fiber.fan_enabled)
         self.travel_feed.setValue(params.travel_feed_mm_s)
         self.first_layer_travel_feed.setValue(params.first_layer_travel_feed_mm_s)
@@ -280,10 +275,6 @@ class ExternalNpzPreprocessorWindow(QtWidgets.QWidget):
                 start_accel_s=self.fiber_start_accel.value(),
                 temperature_c=self.fiber_temp.value(),
                 fan_enabled=self.fiber_fan.isChecked(),
-                prime_length_mm=self.fiber_prime_length.value(),
-                prime_speed_mm_s=self.fiber_prime_speed.value(),
-                retract_length_mm=self.fiber_retract_length.value(),
-                retract_speed_mm_s=self.fiber_retract_speed.value(),
             ),
             travel_feed_mm_s=self.travel_feed.value(),
             first_layer_travel_feed_mm_s=self.first_layer_travel_feed.value(),
@@ -293,6 +284,9 @@ class ExternalNpzPreprocessorWindow(QtWidgets.QWidget):
             default_c=self.default_c.value(),
             start_x_mm=self.start_x.value(),
             start_y_mm=self.start_y.value(),
+            export=CoreExportParams(
+                cut_retract_ratio=self.cut_retract_ratio.value(),
+            ),
         )
 
     def _save_params(self):

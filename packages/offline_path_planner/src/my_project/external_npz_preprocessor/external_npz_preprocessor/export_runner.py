@@ -182,6 +182,7 @@ def convert_external_npz(
     progress_callback=None,
     calibration_path: str | Path = DEFAULT_HEAD_CALIBRATION_PATH,
     cut_lift_mm: float | None = None,
+    cut_retract_ratio: float | None = None,
     cut_retract_delay_s: float | None = None,
     cut_travel_delay_s: float | None = None,
     chunk_size: int = 100000,
@@ -197,6 +198,7 @@ def convert_external_npz(
         progress_callback=progress_callback,
         calibration_path=calibration_path,
         cut_lift_mm=cut_lift_mm,
+        cut_retract_ratio=cut_retract_ratio,
         cut_retract_delay_s=cut_retract_delay_s,
         cut_travel_delay_s=cut_travel_delay_s,
         chunk_size=chunk_size,
@@ -212,6 +214,7 @@ def convert_gcode(
     progress_callback=None,
     calibration_path: str | Path = DEFAULT_HEAD_CALIBRATION_PATH,
     cut_lift_mm: float | None = None,
+    cut_retract_ratio: float | None = None,
     cut_retract_delay_s: float | None = None,
     cut_travel_delay_s: float | None = None,
     chunk_size: int = 100000,
@@ -235,6 +238,7 @@ def convert_gcode(
         progress_callback=progress_callback,
         calibration_path=calibration_path,
         cut_lift_mm=cut_lift_mm,
+        cut_retract_ratio=cut_retract_ratio,
         cut_retract_delay_s=cut_retract_delay_s,
         cut_travel_delay_s=cut_travel_delay_s,
         chunk_size=chunk_size,
@@ -251,6 +255,7 @@ def convert_source_job(
     progress_callback=None,
     calibration_path: str | Path = DEFAULT_HEAD_CALIBRATION_PATH,
     cut_lift_mm: float | None = None,
+    cut_retract_ratio: float | None = None,
     cut_retract_delay_s: float | None = None,
     cut_travel_delay_s: float | None = None,
     chunk_size: int = 100000,
@@ -311,6 +316,10 @@ def convert_source_job(
         "tool_change_safe_lift_mm": export_params.tool_change_safe_lift_mm,
         "cut_lift_mm": (
             export_params.cut_lift_mm if cut_lift_mm is None else float(cut_lift_mm)
+        ),
+        "cut_retract_ratio": (
+            export_params.cut_retract_ratio
+            if cut_retract_ratio is None else float(cut_retract_ratio)
         ),
         "cut_retract_delay_s": (
             export_params.cut_retract_delay_s

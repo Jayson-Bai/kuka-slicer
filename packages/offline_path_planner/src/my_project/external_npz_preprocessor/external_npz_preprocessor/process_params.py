@@ -60,9 +60,9 @@ class FiberProcessParams:
     first_layer_feed_mm_s: float = field(default=15.0, kw_only=True)
     temperature_c: float = 260.0
     fan_enabled: bool = True
-    prime_length_mm: float = 9.5
+    prime_length_mm: float = 0.0
     prime_speed_mm_s: float = 5.0
-    retract_length_mm: float = 10.0
+    retract_length_mm: float = 0.0
     retract_speed_mm_s: float = 5.0
     start_accel_s: float = 2.0
 
@@ -85,10 +85,16 @@ class CoreExportParams:
     initial_tool_id: int = 2
     tool_change_safe_lift_mm: float = 20.0
     cut_lift_mm: float = 20.0
+    cut_retract_ratio: float = 0.5
     cut_retract_delay_s: float = 0.5
     cut_travel_delay_s: float = 1.0
     fiber_retract_length_mm: float | None = None
     external_npz_cut_absolute_e: bool = True
+
+    def __post_init__(self) -> None:
+        ratio = float(self.cut_retract_ratio)
+        if not math.isfinite(ratio) or ratio < 0.0:
+            raise ValueError("export.cut_retract_ratio must be finite and >= 0")
 
 
 @dataclass(frozen=True)

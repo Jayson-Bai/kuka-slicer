@@ -391,6 +391,7 @@ def export_npz(
     initial_tool_id: int = 2,
     tool_change_safe_lift_mm: float = 20.0,
     cut_lift_mm: float = 20.0,
+    cut_retract_ratio: float = 0.5,
     cut_retract_delay_s: float = 0.5,
     cut_travel_delay_s: float = 1.0,
     fiber_retract_length_mm: float | None = None,
@@ -412,6 +413,9 @@ def export_npz(
     返回耗时统计字典（秒），用于 CLI 打印。
     """
     resin_coast_distance_mm = validate_coasting_distance(resin_coast_distance_mm)
+    cut_retract_ratio = float(cut_retract_ratio)
+    if not math.isfinite(cut_retract_ratio) or cut_retract_ratio < 0.0:
+        raise ValueError("cut_retract_ratio must be finite and >= 0")
     resin_layer_last_coast_distance_mm = (
         resin_coast_distance_mm
         if resin_layer_last_coast_distance_mm is None
@@ -606,6 +610,7 @@ def export_npz(
                     "roles": ["cut_event", "cut_action", "cut_post", "post_anchor"],
                     "injectable_parameters": [
                         "cut_lift_mm",
+                        "cut_retract_ratio",
                         "cut_retract_delay_s", "cut_travel_delay_s",
                     ],
                 })
@@ -633,6 +638,7 @@ def export_npz(
             "resin_z_print_compensation_mm": float(resin_z_print_compensation_mm),
             "tool_change_safe_lift_mm": float(tool_change_safe_lift_mm),
             "cut_lift_mm": float(cut_lift_mm),
+            "cut_retract_ratio": float(cut_retract_ratio),
             "cut_retract_delay_s": float(cut_retract_delay_s),
             "cut_travel_delay_s": float(cut_travel_delay_s),
             "cut_sync_version": 1,
@@ -648,6 +654,7 @@ def export_npz(
             "resin_z_print_compensation_mm",
             "tool_change_safe_lift_mm",
             "cut_lift_mm",
+            "cut_retract_ratio",
             "cut_retract_delay_s", "cut_travel_delay_s",
         ],
         "row_marker_fields": {
@@ -2300,11 +2307,12 @@ def export_npz(
         if is_external_npz_fiber_cut:
             # Keep converter-generated fiber CUT extrusion phases independent
             # from path E and from each other:
-            # reset -> CUT -> lift 0..L -> settle -> reset ->
-            # retract 0..-L -> settle -> reset -> remaining high hold.
+            # reset -> CUT -> lift 0..L -> sync -> delay -> reset ->
+            # retract 0..-(ratio*L) -> sync -> delay -> reset.
             # CUT stays nonblocking; putting the first reset before it prevents
             # RSI from advancing to an E=0 anchor before the reset handshake.
             lift_mm = max(0.0, float(cut_lift_mm))
+            retract_mm = lift_mm * float(cut_retract_ratio)
             lift_feedrate = max(float(default_feed_mm_s), 1e-9) * 60.0
             lift_speed = max(_feed_mm_s_from_feedrate(lift_feedrate), 1e-9)
             retract_feedrate = lift_feedrate
@@ -2405,14 +2413,14 @@ def export_npz(
                 ), layer, subtype, occ, mark_path_end=False, timing_category="cut")
 
 
-            # The reset at +L makes the equal retract a separate absolute
-            # interval 0..-L instead of allowing it to inherit lift E.
+            # The reset at +L makes the proportional retract a separate absolute
+            # interval 0..-(ratio*L) instead of allowing it to inherit lift E.
             _append_cut_reset_anchor()
-            if lift_mm > 1e-9:
+            if retract_mm > 1e-9:
                 _append_extrude_wait(ExtrudeWait(
                     type="EXTRUDE_WAIT",
-                    wait_sec=lift_mm / retract_speed,
-                    delta_e=-lift_mm,
+                    wait_sec=retract_mm / retract_speed,
+                    delta_e=-retract_mm,
                     feedrate=retract_feedrate,
                     line=cmd.line or 0,
                     layer=layer,
@@ -2420,9 +2428,10 @@ def export_npz(
                     raw="cut_safety_retract",
                 ), layer, subtype, occ, mark_path_end=False, timing_category="cut")
 
+            retract_target_e = 0.0 if retract_mm <= 1e-9 else -retract_mm
             _emit_event(_PendingEvent(
                 event_type="extrude_sync",
-                payload=sync_payload(current_tool, -lift_mm, 30.0),
+                payload=sync_payload(current_tool, retract_target_e, 30.0),
                 src_line=cmd.line or 0,
                 tool_id=current_tool,
             ), layer, subtype, occ)
@@ -2459,11 +2468,10 @@ def export_npz(
         # Generic GCode CUT has no sync handshake; the lifted high-hold uses
         # the travel delay as its pause duration.
         wait_s = max(0.0, float(cut_travel_delay_s))
-        fiber_retract_mm = (
-            max(0.0, float(fiber_retract_length_mm))
-            if current_tool == 1 and fiber_retract_length_mm is not None else 0.0
-        )
-        total_retract_mm = lift_mm + fiber_retract_mm
+        if current_tool == 1:
+            total_retract_mm = lift_mm * float(cut_retract_ratio)
+        else:
+            total_retract_mm = lift_mm
         if lift_mm <= 1e-9:
             if wait_s > 1e-9:
                 _append_extrude_wait(ExtrudeWait(
@@ -2475,7 +2483,7 @@ def export_npz(
                     layer=layer,
                     subtype=subtype,
                     raw="cut_wait",
-                ), layer, subtype, occ, mark_path_end=False, timing_category="cut")
+                ), layer, subtype, occ, mark_path_end=(total_retract_mm <= 1e-9), timing_category="cut")
             if total_retract_mm > 1e-9:
                 retract_feedrate = _next_retract_feedrate(command_index)
                 retract_speed = max(_feed_mm_s_from_feedrate(retract_feedrate), 1e-9)
@@ -2534,10 +2542,16 @@ def export_npz(
             constraints=[],
             original_moves=[],
         )
-        _append_sample(lift_gc, layer, subtype, occ, mark_path_end=False)
-
         lift_duration_s = lift_mm / max(_feed_mm_s_from_feedrate(lift_feedrate), 1e-9)
         remaining_wait_s = max(0.0, wait_s - lift_duration_s)
+        _append_sample(
+            lift_gc,
+            layer,
+            subtype,
+            occ,
+            mark_path_end=(remaining_wait_s <= 1e-9 and total_retract_mm <= 1e-9),
+        )
+
         if remaining_wait_s > 1e-9:
             _append_extrude_wait(ExtrudeWait(
                 type="EXTRUDE_WAIT",
@@ -2548,20 +2562,21 @@ def export_npz(
                 layer=layer,
                 subtype=subtype,
                 raw="cut_wait_remaining",
-            ), layer, subtype, occ, mark_path_end=False, timing_category="cut")
+            ), layer, subtype, occ, mark_path_end=(total_retract_mm <= 1e-9), timing_category="cut")
 
-        retract_feedrate = _next_retract_feedrate(command_index)
-        retract_speed = max(_feed_mm_s_from_feedrate(retract_feedrate), 1e-9)
-        _append_extrude_wait(ExtrudeWait(
-            type="EXTRUDE_WAIT",
-            wait_sec=total_retract_mm / retract_speed,
-            delta_e=-total_retract_mm,
-            feedrate=retract_feedrate,
-            line=cmd.line or 0,
-            layer=layer,
-            subtype=subtype,
-            raw="cut_safety_retract",
-        ), layer, subtype, occ, mark_path_end=True, timing_category="cut")
+        if total_retract_mm > 1e-9:
+            retract_feedrate = _next_retract_feedrate(command_index)
+            retract_speed = max(_feed_mm_s_from_feedrate(retract_feedrate), 1e-9)
+            _append_extrude_wait(ExtrudeWait(
+                type="EXTRUDE_WAIT",
+                wait_sec=total_retract_mm / retract_speed,
+                delta_e=-total_retract_mm,
+                feedrate=retract_feedrate,
+                line=cmd.line or 0,
+                layer=layer,
+                subtype=subtype,
+                raw="cut_safety_retract",
+            ), layer, subtype, occ, mark_path_end=True, timing_category="cut")
         if injection_block_id > 0:
             active_injection_block_id = -1
             active_injection_role = 0

@@ -3656,6 +3656,7 @@ def _parse_core_process_params(
         initial_tool_id=_int_param(params, "core_initial_tool", export_defaults.initial_tool_id),
         tool_change_safe_lift_mm=_float_param(params, "core_tool_safe_lift", export_defaults.tool_change_safe_lift_mm),
         cut_lift_mm=_float_param(params, "core_cut_lift", export_defaults.cut_lift_mm),
+        cut_retract_ratio=_float_param(params, "core_cut_retract_ratio", export_defaults.cut_retract_ratio),
         cut_retract_delay_s=_float_param(params, "core_cut_retract_delay", export_defaults.cut_retract_delay_s),
         cut_travel_delay_s=_float_param(params, "core_cut_travel_delay", export_defaults.cut_travel_delay_s),
         fiber_retract_length_mm=_optional_float_param(params, "core_fiber_retract_override") if "core_fiber_retract_override" in params else export_defaults.fiber_retract_length_mm,
@@ -7352,15 +7353,6 @@ def _index_html() -> str:
                 <div class="fieldGroup"><label for="coreFiberFirstLayerFeed">首层打印速度 mm/s</label><input id="coreFiberFirstLayerFeed" type="number" min="0.001" step="0.001" value="10"></div>
               </div>
             </div>
-            <div class="coreParameterSubgroup">
-              <h5>预挤出 / 回抽</h5>
-              <div class="prusaSettingsGrid">
-                <div class="fieldGroup"><label for="coreFiberPrimeLength">预挤出长度 mm</label><input id="coreFiberPrimeLength" type="number" min="0" step="0.001" value="12"></div>
-                <div class="fieldGroup"><label for="coreFiberPrimeSpeed">预挤出速度 mm/s</label><input id="coreFiberPrimeSpeed" type="number" min="0.001" step="0.001" value="5"></div>
-                <div class="fieldGroup"><label for="coreFiberRetractLength">回抽长度 mm</label><input id="coreFiberRetractLength" type="number" min="0" step="0.001" value="10"></div>
-                <div class="fieldGroup"><label for="coreFiberRetractSpeed">回抽速度 mm/s</label><input id="coreFiberRetractSpeed" type="number" min="0.001" step="0.001" value="5"></div>
-              </div>
-            </div>
           </section>
           </div>
 
@@ -7425,19 +7417,12 @@ def _index_html() -> str:
           </section>
 
           <section class="prusaAdvancedGroup">
-            <h4>Core 导出控制</h4>
-            <p class="notice">机器喷头偏置由上位机现场注入；离线切片器固定输出零偏置基础轨迹。</p>
-            <div class="prusaSettingsGrid">
-              <div class="fieldGroup"><label for="coreFiberRetractOverride">纤维回抽覆盖 mm</label><input id="coreFiberRetractOverride" type="number" min="0" step="0.001" placeholder="使用纤维工艺参数"></div>
-            </div>
-          </section>
-
-          <section class="prusaAdvancedGroup">
             <h4>现场动作与导出注入</h4>
-            <p class="notice">机械臂换头、CUT 和挤出等待参数保留在 process_core 中，供现场调试；导出时与轨迹统一注入。</p>
+            <p class="notice">机器喷头偏置由上位机现场注入；离线切片器固定输出零偏置基础轨迹。机械臂换头、CUT 和挤出等待参数保留在 process_core 中，供现场调试；导出时与轨迹统一注入。</p>
             <div class="prusaSettingsGrid">
               <div class="fieldGroup"><label for="coreToolSafeLift">换头安全抬升 mm</label><input id="coreToolSafeLift" type="number" min="0" step="0.001" value="20"></div>
               <div class="fieldGroup"><label for="coreCutLift">CUT 抬升 mm</label><input id="coreCutLift" type="number" min="0" step="0.001" value="20"></div>
+              <div class="fieldGroup"><label for="coreCutRetractRatio">CUT 回抽比例</label><input id="coreCutRetractRatio" type="number" min="0" step="0.05" value="0.5"></div>
               <div class="fieldGroup"><label for="coreCutRetractDelay">剪切完成到回抽延时 s</label><input id="coreCutRetractDelay" type="number" min="0" step="0.001" value="0.5"></div>
               <div class="fieldGroup"><label for="coreCutTravelDelay">回抽完成到横移延时 s</label><input id="coreCutTravelDelay" type="number" min="0" step="0.001" value="1"></div>
               <div class="fieldGroup"><label for="coreInitialTool">初始工具 ID</label><input id="coreInitialTool" type="number" min="0" step="1" value="2"></div>
@@ -7760,8 +7745,7 @@ def _index_html() -> str:
         'coreResinLayerLastCoastDistance',
         'coreResinEOverride', 'coreFiberLayerHeight', 'coreFiberExtrusionScale',
         'coreFiberFeed', 'coreFiberFirstLayerFeed', 'coreFiberTemp',
-        'coreFiberPrimeLength', 'coreFiberPrimeSpeed', 'coreFiberRetractLength',
-        'coreFiberRetractSpeed', 'coreFiberStartAccel', 'coreTravelFeed',
+        'coreFiberStartAccel', 'coreTravelFeed',
         'coreFirstLayerTravelFeed', 'corePrimeSettle', 'coreDefaultA',
         'coreDefaultB', 'coreDefaultC', 'coreBuildPlateX', 'coreBuildPlateY',
         'corePartPositionX', 'corePartPositionY',
@@ -7770,7 +7754,7 @@ def _index_html() -> str:
         'coreCornerRetreatRatio', 'coreSplineMaxError', 'coreSplineMaxAngle',
         'coreSourceMergeDistance', 'coreCornerRetreatMax', 'coreCornerBlendSegments',
         'coreDensity', 'coreDegree', 'coreMaxFitPoints',
-        'coreToolSafeLift', 'coreCutLift', 'coreCutRetractDelay', 'coreCutTravelDelay', 'coreFiberRetractOverride',
+        'coreToolSafeLift', 'coreCutLift', 'coreCutRetractRatio', 'coreCutRetractDelay', 'coreCutTravelDelay',
         'coreInitialTool'
       ];
       for (const id of coreFieldIds) {{
@@ -8104,10 +8088,6 @@ def _index_html() -> str:
       ['coreFiberFeed', 'core_fiber_feed', 'fiber', 'feed_mm_s'],
       ['coreFiberFirstLayerFeed', 'core_fiber_first_layer_feed', 'fiber', 'first_layer_feed_mm_s'],
       ['coreFiberTemp', 'core_fiber_temp', 'fiber', 'temperature_c'],
-      ['coreFiberPrimeLength', 'core_fiber_prime_length', 'fiber', 'prime_length_mm'],
-      ['coreFiberPrimeSpeed', 'core_fiber_prime_speed', 'fiber', 'prime_speed_mm_s'],
-      ['coreFiberRetractLength', 'core_fiber_retract_length', 'fiber', 'retract_length_mm'],
-      ['coreFiberRetractSpeed', 'core_fiber_retract_speed', 'fiber', 'retract_speed_mm_s'],
       ['coreFiberStartAccel', 'core_fiber_start_accel', 'fiber', 'start_accel_s'],
       ['coreTravelFeed', 'core_travel_feed', 'root', 'travel_feed_mm_s'],
       ['coreFirstLayerTravelFeed', 'core_first_layer_travel_feed', 'root', 'first_layer_travel_feed_mm_s'],
@@ -8135,9 +8115,9 @@ def _index_html() -> str:
       ['coreMaxFitPoints', 'core_max_fit_points', 'root', 'max_fit_points_per_segment'],
       ['coreToolSafeLift', 'core_tool_safe_lift', 'export', 'tool_change_safe_lift_mm'],
       ['coreCutLift', 'core_cut_lift', 'export', 'cut_lift_mm'],
+      ['coreCutRetractRatio', 'core_cut_retract_ratio', 'export', 'cut_retract_ratio'],
       ['coreCutRetractDelay', 'core_cut_retract_delay', 'export', 'cut_retract_delay_s'],
       ['coreCutTravelDelay', 'core_cut_travel_delay', 'export', 'cut_travel_delay_s'],
-      ['coreFiberRetractOverride', 'core_fiber_retract_override', 'export', 'fiber_retract_length_mm'],
       ['coreInitialTool', 'core_initial_tool', 'export', 'initial_tool_id']
     ];
     const coreBooleanSettings = [
@@ -8929,8 +8909,7 @@ def _index_html() -> str:
          'coreResinLayerLastCoastDistance',
          'coreResinEOverride', 'coreFiberLayerHeight', 'coreFiberExtrusionScale',
          'coreFiberFeed', 'coreFiberFirstLayerFeed', 'coreFiberTemp',
-         'coreFiberPrimeLength', 'coreFiberPrimeSpeed', 'coreFiberRetractLength',
-         'coreFiberRetractSpeed', 'coreFiberStartAccel', 'coreTravelFeed',
+         'coreFiberStartAccel', 'coreTravelFeed',
          'coreFirstLayerTravelFeed', 'corePrimeSettle', 'coreDefaultA',
          'coreDefaultB', 'coreDefaultC', 'coreBuildPlateX', 'coreBuildPlateY',
          'corePartPositionX', 'corePartPositionY',
@@ -8939,7 +8918,7 @@ def _index_html() -> str:
          'coreCornerRetreatRatio', 'coreSplineMaxError', 'coreSplineMaxAngle',
          'coreSourceMergeDistance', 'coreCornerRetreatMax', 'coreCornerBlendSegments',
          'coreDensity', 'coreDegree', 'coreMaxFitPoints',
-         'coreToolSafeLift', 'coreCutLift', 'coreCutRetractDelay', 'coreCutTravelDelay', 'coreFiberRetractOverride',
+         'coreToolSafeLift', 'coreCutLift', 'coreCutRetractRatio', 'coreCutRetractDelay', 'coreCutTravelDelay',
          'coreInitialTool'
        ];
        for (const id of coreFieldIds) {{

@@ -77,7 +77,6 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
     initial_print_prepare_done = False
 
     primeline_inserted = False
-    first_fiber_in_job = True
 
     deferred_startup_travels: list[TravelPath] = []
     startup_source_min = (
@@ -188,10 +187,6 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
                 params, first_layer=is_first_material_layer
             )
             is_fiber = material_path.material == "F"
-            is_first_fiber_in_layer = is_fiber and fiber_path_number == 0
-            is_last_fiber_in_layer = (
-                is_fiber and fiber_path_number == fiber_path_count - 1
-            )
             tool = _tool_for_material(material_path.material)
             subtype = _subtype_for_source_path(job, layer.index, material_path)
             # Each MaterialPath is one authored deposition stroke.  Preserve
@@ -273,76 +268,8 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
                 line += 1
                 current_tool = tool
                 current_e = 0.0
-            # Complete fiber pre-path retract and prime before traveling to the
-            # start position so stationary extrusion happens at the lifted
-            # tool-change / CUT / origin pose rather than on the fiber start.
-            if is_fiber:
-                if not initial_print_prepare_done:
-                    for wait in _path_retract_waits(
-                        material_path.material, params, line, layer.index, subtype
-                    ):
-                        commands.append(wait)
-                        current_e += wait.delta_e
-                        line += 1
-                    initial_print_prepare_done = True
-                if is_first_fiber_in_layer:
-                    if first_fiber_in_job:
-                        for boundary in _reset_boundary_commands(
-                            params,
-                            line,
-                            layer.index,
-                            subtype,
-                            fiber_prepare_pose,
-                            reset_raw="external_npz_fiber_prepare_reset",
-                        ):
-                            commands.append(boundary)
-                            line += 1
-                        current_e = 0.0
-                        for wait in _path_retract_waits(
-                            material_path.material,
-                            params,
-                            line,
-                            layer.index,
-                            subtype,
-                            raw="external_npz_fiber_initial_retract",
-                        ):
-                            commands.append(wait)
-                            current_e += wait.delta_e
-                            line += 1
-
-                    for boundary in _reset_boundary_commands(
-                        params,
-                        line,
-                        layer.index,
-                        subtype,
-                        fiber_prepare_pose,
-                        reset_raw="external_npz_fiber_prime_reset",
-                    ):
-                        commands.append(boundary)
-                        line += 1
-                    current_e = 0.0
-                    for wait in _path_prime_waits(
-                        material_path.material,
-                        params,
-                        line,
-                        layer.index,
-                        subtype,
-                    ):
-                        commands.append(wait)
-                        current_e += wait.delta_e
-                        line += 1
-                    for boundary in _reset_boundary_commands(
-                        params,
-                        line,
-                        layer.index,
-                        subtype,
-                        fiber_prepare_pose,
-                        reset_raw="external_npz_fiber_print_reset",
-                    ):
-                        commands.append(boundary)
-                        line += 1
-                    current_e = 0.0
-                    first_fiber_in_job = False
+            # Fiber paths do not emit pre-path prime or retract; extrusion only
+            # happens during printing and CUT lift/retract sequences.
             if deferred_startup_travels:
                 for travel_path in deferred_startup_travels:
                     line, current_pose = _append_source_travel_path(
@@ -521,29 +448,6 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
                     )
                 )
                 line += 1
-                if is_last_fiber_in_layer:
-                    for boundary in _reset_boundary_commands(
-                        params,
-                        line,
-                        layer.index,
-                        subtype,
-                        previous_pose,
-                        reset_raw="external_npz_fiber_layer_retract_reset",
-                    ):
-                        commands.append(boundary)
-                        line += 1
-                    current_e = 0.0
-                    for wait in _path_retract_waits(
-                        material_path.material,
-                        params,
-                        line,
-                        layer.index,
-                        subtype,
-                        raw="external_npz_fiber_layer_retract",
-                    ):
-                        commands.append(wait)
-                        current_e += wait.delta_e
-                        line += 1
 
             if material_path.material != "F":
                 for wait in _path_retract_waits(

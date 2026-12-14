@@ -496,8 +496,7 @@ def test_fiber_retract_and_prime_precede_approach_travel_while_resin_stays_after
     )
     assert r1_travel < r1_prime
 
-    # Layer 0 first fiber: T0 -> G92 E0 -> prepare/initial_retract -> prime ->
-    # prime_settle -> print_reset -> anchor -> TRAVEL(E=0) -> FIBER_PRINT.
+    # Layer 0 first fiber: T0 -> G92 E0 -> TRAVEL(E=0) -> FIBER_PRINT (no fiber prime/retract).
     f0_wipe = next(
         index
         for index, cmd in enumerate(commands[: print_indices[1]])
@@ -507,15 +506,6 @@ def test_fiber_retract_and_prime_precede_approach_travel_while_resin_stays_after
     assert [cmd.raw for cmd in f0_slice] == [
         "T0",
         "G92 E0",
-        "external_npz_fiber_prepare_reset",
-        "external_npz_reset_anchor",
-        "external_npz_fiber_initial_retract",
-        "external_npz_fiber_prime_reset",
-        "external_npz_reset_anchor",
-        "external_npz_prime",
-        "external_npz_prime_settle",
-        "external_npz_fiber_print_reset",
-        "external_npz_reset_anchor",
         "external_npz_travel",
     ]
     assert f0_slice[-1].type == "TRAVEL"
@@ -533,7 +523,7 @@ def test_fiber_retract_and_prime_precede_approach_travel_while_resin_stays_after
         for cmd in commands[print_indices[1] + 1 : print_indices[2]]
     )
 
-    # Layer 1 first fiber: prime executes before travel, with no second initial retract.
+    # Layer 1 first fiber: direct T0 -> G92 E0 -> TRAVEL without prime/retract.
     f2_wipe = next(
         index
         for index in range(print_indices[3] + 1, print_indices[4])
@@ -544,12 +534,6 @@ def test_fiber_retract_and_prime_precede_approach_travel_while_resin_stays_after
     assert [cmd.raw for cmd in f2_slice] == [
         "T0",
         "G92 E0",
-        "external_npz_fiber_prime_reset",
-        "external_npz_reset_anchor",
-        "external_npz_prime",
-        "external_npz_prime_settle",
-        "external_npz_fiber_print_reset",
-        "external_npz_reset_anchor",
         "external_npz_travel",
     ]
     assert f2_slice[-1].e_val == pytest.approx(0.0)
@@ -578,30 +562,20 @@ def test_consecutive_fiber_only_layers_prepare_and_prime_before_travel():
     ]
     assert len(print_indices) == 2
 
-    # First fiber in a fiber-only job: T0, initial retract, prepare retract, prime,
-    # settle, and print reset all complete before external_npz_start_xy_travel.
+    # First fiber in a fiber-only job: T0 -> G92 E0 -> external_npz_start_xy_travel
+    # with no fiber prime or retract waits.
     t0_index = next(i for i, cmd in enumerate(commands) if isinstance(cmd, ToolChangeCommand))
     f0_slice = commands[t0_index : print_indices[0]]
     assert [cmd.raw for cmd in f0_slice] == [
         "T0",
         "G92 E0",
-        "external_npz_retract",
-        "external_npz_fiber_prepare_reset",
-        "external_npz_reset_anchor",
-        "external_npz_fiber_initial_retract",
-        "external_npz_fiber_prime_reset",
-        "external_npz_reset_anchor",
-        "external_npz_prime",
-        "external_npz_prime_settle",
-        "external_npz_fiber_print_reset",
-        "external_npz_reset_anchor",
         "external_npz_start_xy_travel",
     ]
     for cmd in f0_slice:
         if isinstance(cmd, ResetECommand):
             assert (cmd.pose.x, cmd.pose.y, cmd.pose.z) == pytest.approx((0.0, 0.0, 0.6))
 
-    # Second fiber-only layer (no tool change): prime completes before external_npz_travel.
+    # Second fiber-only layer (no tool change): goes straight into external_npz_travel.
     f0_end_reset = max(
         index
         for index in range(print_indices[0] + 1, print_indices[1])
@@ -610,14 +584,12 @@ def test_consecutive_fiber_only_layers_prepare_and_prime_before_travel():
     )
     f1_slice = commands[f0_end_reset + 2 : print_indices[1]]
     assert [cmd.raw for cmd in f1_slice] == [
-        "external_npz_fiber_prime_reset",
-        "external_npz_reset_anchor",
-        "external_npz_prime",
-        "external_npz_prime_settle",
-        "external_npz_fiber_print_reset",
-        "external_npz_reset_anchor",
         "external_npz_travel",
     ]
+    assert not any(
+        isinstance(cmd, ExtrudeWait) and abs(cmd.delta_e) > 1e-9
+        for cmd in commands
+    )
 
 
 def test_fiber_first_job_defers_explicit_startup_travel_and_keeps_layers_monotonic():
@@ -650,6 +622,10 @@ def test_fiber_first_job_defers_explicit_startup_travel_and_keeps_layers_monoton
     )
     commands = source_job_to_parsed_commands(job, params)
 
+    t0_idx = next(
+        i for i, cmd in enumerate(commands)
+        if isinstance(cmd, ToolChangeCommand) and cmd.tool == 0
+    )
     startup_idx = next(
         i for i, cmd in enumerate(commands)
         if isinstance(cmd, MoveCommand) and cmd.raw == "external_npz_start_xy_travel"
@@ -658,11 +634,11 @@ def test_fiber_first_job_defers_explicit_startup_travel_and_keeps_layers_monoton
         i for i, cmd in enumerate(commands)
         if isinstance(cmd, MoveCommand) and cmd.type == "PRINT"
     )
-    prime_idx = next(
-        i for i, cmd in enumerate(commands)
-        if isinstance(cmd, ExtrudeWait) and cmd.raw == "external_npz_prime"
+    assert t0_idx < startup_idx == print_idx - 1
+    assert not any(
+        isinstance(cmd, ExtrudeWait) and abs(cmd.delta_e) > 1e-9
+        for cmd in commands
     )
-    assert prime_idx < startup_idx == print_idx - 1
     layers = [int(getattr(cmd, "layer", 0) or 0) for cmd in commands]
     assert layers == sorted(layers)
 

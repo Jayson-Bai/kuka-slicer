@@ -1657,3 +1657,22 @@ def test_fast_error_bounded_preview_indices_respects_tolerance_and_anchors():
             d = np.linalg.norm(mid - closest, axis=1)
         max_err = max(max_err, float(np.max(d)))
     assert max_err <= tol + 1e-12
+
+
+def test_core_ui_exposes_cut_retract_ratio_and_hides_non_cut_fiber_prime_retract():
+    html = _index_html()
+    assert 'id="coreCutRetractRatio"' in html
+    assert 'id="coreFiberPrimeLength"' not in html
+    assert 'id="coreFiberRetractLength"' not in html
+    assert 'id="coreFiberRetractOverride"' not in html
+
+    _ensure_offline_planner_import_paths()
+    process_params_mod = importlib.import_module("external_npz_preprocessor.process_params")
+    default_params = _parse_core_process_params({}, process_params_mod)
+    assert default_params.export.cut_retract_ratio == pytest.approx(0.5)
+    custom_params = _parse_core_process_params(
+        {"core_cut_retract_ratio": ["0.35"]}, process_params_mod
+    )
+    assert custom_params.export.cut_retract_ratio == pytest.approx(0.35)
+    with pytest.raises(ValueError):
+        _parse_core_process_params({"core_cut_retract_ratio": ["-0.1"]}, process_params_mod)

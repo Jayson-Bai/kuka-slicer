@@ -804,12 +804,12 @@ def test_external_cut_uses_timed_resets_to_isolate_lift_and_retract(tmp_path):
         assert np.isclose(data["e"][high_anchor], 0.0)
         retract_and_settle = list(range(high_anchor + 1, final_cut_reset))
         assert np.allclose(data["z"][retract_and_settle], 12.5)
-        assert np.isclose(np.min(data["e"][retract_and_settle]), -12.5)
-        assert np.isclose(data["e"][retract_and_settle[-1]], -12.5)
-        assert sum(np.isclose(data["e"][idx], -12.5) for idx in retract_and_settle) >= 3
+        assert np.isclose(np.min(data["e"][retract_and_settle]), -6.25)
+        assert np.isclose(data["e"][retract_and_settle[-1]], -6.25)
+        assert sum(np.isclose(data["e"][idx], -6.25) for idx in retract_and_settle) >= 3
 
         final_anchor = final_cut_reset + 1
-        assert np.isclose(data["e"][final_cut_reset], -12.5)
+        assert np.isclose(data["e"][final_cut_reset], -6.25)
         assert np.isclose(data["e"][final_anchor], 0.0)
         # Delays are anchored between sync barriers and their resets; no
         # trailing high-hold rows remain after the last reset.
@@ -916,9 +916,9 @@ def test_fiber_cut_and_ui_actions_use_independent_absolute_e_boundaries(tmp_path
     retract_idx = list(range(high_anchor_idx + 1, final_cut_reset_idx))
     assert retract_idx
     assert np.allclose(data["z"][retract_idx], cut_z + 20.0)
-    assert np.isclose(np.min(data["e"][retract_idx]), -20.0)
-    assert np.isclose(data["e"][retract_idx[-1]], -20.0)
-    assert np.isclose(data["e"][final_cut_reset_idx], -20.0)
+    assert np.isclose(np.min(data["e"][retract_idx]), -10.0)
+    assert np.isclose(data["e"][retract_idx[-1]], -10.0)
+    assert np.isclose(data["e"][final_cut_reset_idx], -10.0)
 
     final_cut_anchor_idx = final_cut_reset_idx + 1
     assert np.isclose(data["e"][final_cut_anchor_idx], 0.0)
@@ -979,34 +979,17 @@ def test_fiber_cut_and_ui_actions_use_independent_absolute_e_boundaries(tmp_path
     )
     assert second_retract_idx
     assert np.allclose(data["z"][second_retract_idx], second_cut_z + 20.0)
-    assert np.isclose(np.min(data["e"][second_retract_idx]), -20.0)
-    assert np.isclose(data["e"][second_final_cut_reset_idx], -20.0)
+    assert np.isclose(np.min(data["e"][second_retract_idx]), -10.0)
+    assert np.isclose(data["e"][second_final_cut_reset_idx], -10.0)
 
     second_final_cut_anchor_idx = second_final_cut_reset_idx + 1
     assert np.isclose(data["e"][second_final_cut_anchor_idx], 0.0)
-    layer_retract_reset_idx = next(
+    path_reset_idx = next(
         idx
         for idx in range(second_final_cut_anchor_idx + 1, len(event_types))
         if event_types[idx] == "extrude_reset"
     )
-    assert np.isclose(data["e"][layer_retract_reset_idx], 0.0)
-
-    layer_retract_anchor_idx = _next_src_line_group(
-        src_lines, layer_retract_reset_idx
-    )
-    assert len(layer_retract_anchor_idx) == 1
-    assert np.isclose(data["e"][layer_retract_anchor_idx[0]], 0.0)
-    ui_retract_idx = _next_src_line_group(
-        src_lines, layer_retract_anchor_idx[-1]
-    )
-    assert np.isclose(data["e"][ui_retract_idx[-1]], -4.0)
-
-    path_reset_idx = next(
-        idx
-        for idx in range(layer_retract_reset_idx + 1, len(event_types))
-        if event_types[idx] == "extrude_reset"
-    )
-    assert np.isclose(data["e"][path_reset_idx], -4.0)
+    assert np.isclose(data["e"][path_reset_idx], 0.0)
     path_anchor_idx = _next_src_line_group(src_lines, path_reset_idx)
     assert len(path_anchor_idx) == 1
     assert np.isclose(data["e"][path_anchor_idx[0]], 0.0)
@@ -1062,14 +1045,10 @@ def test_convert_writes_startup_events_and_tool_reset_order_to_npz(tmp_path):
             "tool_change_cf",
             "extrude_reset",
             "extrude_reset",
-            "extrude_reset",
-            "extrude_reset",
-            "extrude_reset",
             "cut",
             "extrude_sync",
             "extrude_reset",
             "extrude_sync",
-            "extrude_reset",
             "extrude_reset",
             "extrude_reset",
         ]
@@ -1316,35 +1295,19 @@ def test_fiber_prepare_executes_at_lifted_pose_before_bridge_and_cut_travel(
         assert bridge_rows
 
         lifted_pose = np.array([10.0 + ox, 5.0 + oy, 10.5])
-        f0_retract_cmd = next(
-            c for c in commands
-            if isinstance(c, ExtrudeWait) and c.raw == "external_npz_fiber_initial_retract"
-        )
-        f0_prime_cmd = next(
-            c for c in commands
-            if isinstance(c, ExtrudeWait)
-            and c.raw == "external_npz_prime"
+        assert not any(
+            isinstance(c, ExtrudeWait)
             and c.subtype == "FIBER_PRINT"
-            and c.layer == 0
+            and abs(c.delta_e) > 1e-9
+            for c in commands
         )
         f0_print_cmd = next(
             c for c in commands
             if isinstance(c, MoveCommand) and c.subtype == "FIBER_PRINT" and c.layer == 0
         )
-        for wait_cmd, expected_end_e in ((f0_retract_cmd, -0.4), (f0_prime_cmd, 0.6)):
-            rows = [
-                i for i, s in enumerate(src_lines)
-                if s == str(wait_cmd.line) and int(data["event_flag"][i]) == 0
-            ]
-            assert rows
-            assert tc_idx < rows[0] <= rows[-1] < bridge_rows[0]
-            assert np.allclose(xyz[rows], lifted_pose, atol=1e-5)
-            assert np.all(data["tool_id"][rows] == 1)
-            assert np.all(data["core_injection_block_id"][rows] == tc_block)
-            assert all(roles[i] == "tool_change_post" for i in rows)
-            assert float(data["e"][rows[-1]]) == pytest.approx(expected_end_e, abs=1e-5)
 
         # Bridge runs at E=0 from lifted pose straight to layer-0 fiber start.
+        assert tc_idx < bridge_rows[0]
         assert np.allclose(xyz[bridge_rows[0]], lifted_pose, atol=1e-5)
         assert np.allclose(xyz[bridge_rows[-1]], [20.0 + ox, 6.0 + oy, 0.6 + oz], atol=1e-5)
         assert np.allclose(data["e"][bridge_rows], 0.0, atol=1e-6)
@@ -1354,14 +1317,7 @@ def test_fiber_prepare_executes_at_lifted_pose_before_bridge_and_cut_travel(
         ]
         assert f0_print_rows[0] == bridge_rows[-1] + 1
 
-        # Layer 1 consecutive fiber-only layer primes at layer 0 CUT lifted pose before travel.
-        f1_prime_cmd = next(
-            c for c in commands
-            if isinstance(c, ExtrudeWait)
-            and c.raw == "external_npz_prime"
-            and c.subtype == "FIBER_PRINT"
-            and c.layer == 1
-        )
+        # Layer 1 consecutive fiber-only layer travels directly from layer 0 CUT lifted pose without prime.
         f1_travel_cmd = next(
             c for c in commands
             if isinstance(c, MoveCommand) and c.type == "TRAVEL" and c.layer == 1
@@ -1370,10 +1326,6 @@ def test_fiber_prepare_executes_at_lifted_pose_before_bridge_and_cut_travel(
             c for c in commands
             if isinstance(c, MoveCommand) and c.subtype == "FIBER_PRINT" and c.layer == 1
         )
-        f1_prime_rows = [
-            i for i, s in enumerate(src_lines)
-            if s == str(f1_prime_cmd.line) and int(data["event_flag"][i]) == 0
-        ]
         f1_travel_rows = [
             i for i, s in enumerate(src_lines)
             if s == str(f1_travel_cmd.line) and int(data["event_flag"][i]) == 0
@@ -1382,10 +1334,9 @@ def test_fiber_prepare_executes_at_lifted_pose_before_bridge_and_cut_travel(
             i for i, s in enumerate(src_lines)
             if s == str(f1_print_cmd.line) and int(data["event_flag"][i]) == 0
         ]
-        assert f1_prime_rows[-1] < f1_travel_rows[0]
         assert f1_print_rows[0] == f1_travel_rows[-1] + 1
         assert np.allclose(
-            xyz[f1_prime_rows], [30.0 + ox, 6.0 + oy, 6.6 + oz], atol=1e-5
+            xyz[f1_travel_rows[0]], [30.0 + ox, 6.0 + oy, 6.6 + oz], atol=1e-5
         )
         assert np.allclose(data["e"][f1_travel_rows], 0.0, atol=1e-6)
 
