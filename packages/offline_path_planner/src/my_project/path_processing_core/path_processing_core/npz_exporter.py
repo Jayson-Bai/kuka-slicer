@@ -2198,6 +2198,17 @@ def export_npz(
         if marker_block_id < 0 and active_injection_block_id > 0:
             marker_block_id = active_injection_block_id
             marker_role = active_injection_role
+        elif (
+            marker_block_id < 0
+            and current_tool == 1
+            and pending_tool_change_bridge is not None
+            and pending_injection_block_id > 0
+        ):
+            # Keep stationary fiber waits executed at the lifted tool-change
+            # pose before the bridge in tool_change_post so downstream local
+            # tool_offset injection does not shift them off the lifted pose.
+            marker_block_id = pending_injection_block_id
+            marker_role = pending_injection_role
         writer = _writer_for(layer, subtype, occ)
         timing.start_segment(
             path_id=_path_id_for(layer, subtype, occ),

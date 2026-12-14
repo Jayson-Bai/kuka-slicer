@@ -31,7 +31,12 @@ def mapping_preview_payload(
     """Return lightweight mapping diagnostics for the independent UI."""
 
     mapped_result = map_source_job(source, target, plan)
-    compensation = compensate_extrusion(mapped_result.flat_source, mapped_result.source)
+    compensation = compensate_extrusion(
+        mapped_result.flat_source,
+        mapped_result.source,
+        target=target,
+        alpha_by_layer=mapped_result.alpha_by_layer,
+    )
     return {
         "source": _source_summary(source),
         "target": {
@@ -52,7 +57,14 @@ def mapping_preview_payload(
             "mapped_z_bounds_mm": mapped_result.mapped_z_bounds_mm,
             "xy_bounds_mm": mapped_result.xy_bounds_mm,
             "extrusion": {
-                "status": "arc_length_ratio_compensated",
+                "status": "local_layer_thickness_compensated",
+                "format": compensation.mode,
+                "min_thickness_ratio": compensation.min_thickness_ratio,
+                "mean_thickness_ratio": compensation.mean_thickness_ratio,
+                "max_thickness_ratio": compensation.max_thickness_ratio,
+                "min_local_layer_height_mm": compensation.min_local_layer_height_mm,
+                "max_local_layer_height_mm": compensation.max_local_layer_height_mm,
+                "clamped_segment_count": compensation.clamped_segment_count,
                 "replaced_arrays": list(compensation.replaced_arrays),
                 "positive_segment_count": compensation.positive_segment_count,
                 "mean_length_ratio": compensation.mean_length_ratio,
@@ -91,7 +103,7 @@ class SurfaceMapperHandler(BaseHTTPRequestHandler):
             try:
                 params = parse_qs(parsed.query)
                 source, target = self._session_values(params)
-                plan = _plan_from_params(params, source)
+                plan = _plan_from_params(params, source, target)
                 self._send_json(
                     {
                         "ok": True,
@@ -140,10 +152,13 @@ class SurfaceMapperHandler(BaseHTTPRequestHandler):
             if parsed.path == "/api/map":
                 params = parse_qs(parsed.query)
                 source, target = self._session_values(params)
-                plan = _plan_from_params(params, source)
+                plan = _plan_from_params(params, source, target)
                 mapped_result = map_source_job(source, target, plan)
                 content = compensate_extrusion(
-                    mapped_result.flat_source, mapped_result.source
+                    mapped_result.flat_source,
+                    mapped_result.source,
+                    target=target,
+                    alpha_by_layer=mapped_result.alpha_by_layer,
                 ).source.to_bytes()
                 self._send_bytes(content, "application/octet-stream", "curved.npz")
                 return
@@ -216,9 +231,21 @@ def _source_summary(source: SourceNPZ) -> dict[str, object]:
     }
 
 
-def _plan_from_params(params: dict[str, list[str]], source: SourceNPZ) -> SurfaceMappingPlan:
+def _plan_from_params(
+    params: dict[str, list[str]], source: SourceNPZ, target: SurfaceTarget | None = None
+) -> SurfaceMappingPlan:
     layers = source.layer_indices
-    start = _integer(params, "surface_start_layer", layers[0])
+    default_start = target.surface_start_layer if (target is not None and target.surface_start_layer is not None) else layers[0]
+    start = _integer(params, "surface_start_layer", default_start)
+    if target is not None:
+        return SurfaceMappingPlan(
+            progression=LayerProgression(
+                start, layers[-1],
+                mode=target.progression_mode,
+                flat_layers=target.flat_layers,
+                full_curvature_layers=target.full_curvature_layers,
+            ),
+        )
     return SurfaceMappingPlan(
         progression=LayerProgression(start, layers[-1]),
     )

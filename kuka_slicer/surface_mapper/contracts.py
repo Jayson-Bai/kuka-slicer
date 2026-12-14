@@ -13,6 +13,7 @@ import numpy as np
 
 from ..external_npz import LOGICAL_LAYER_SEMANTICS_V1, SOURCE_NPZ_CONTRACT_ID
 from ..surface_preview.model import DoubleSineSurface
+from .progression import SUPPORTED_PROGRESSION_MODES
 
 
 _PATH_KEY = re.compile(r"^layer_(\d{4,})_([RFT])$")
@@ -29,6 +30,10 @@ class SurfaceTarget:
     source_file_name: str
     source_sha256: str
     raw_config: dict[str, object]
+    progression_mode: str = "symmetric_flat_curved_flat"
+    surface_start_layer: int | None = None
+    flat_layers: int = 2
+    full_curvature_layers: int = 3
 
 
 @dataclass(slots=True)
@@ -108,6 +113,34 @@ def load_surface_target(data: bytes | str | Mapping[str, object]) -> SurfaceTarg
     width_mm, height_mm = x_max - x_min, y_max - y_min
     if width_mm <= 0 or height_mm <= 0:
         raise ValueError("surface domain dimensions must be positive")
+    progression_mode = "symmetric_flat_curved_flat"
+    surface_start_layer: int | None = None
+    flat_layers = 2
+    full_curvature_layers = 3
+    raw_progression = raw.get("layer_progression")
+    if raw_progression is not None:
+        prog = _mapping(raw_progression, "layer_progression")
+        raw_mode = prog.get("mode", "symmetric_flat_curved_flat")
+        if not isinstance(raw_mode, str) or raw_mode not in SUPPORTED_PROGRESSION_MODES:
+            raise ValueError(
+                f"layer_progression.mode must be one of {SUPPORTED_PROGRESSION_MODES}"
+            )
+        progression_mode = raw_mode
+        if prog.get("surface_start_layer") is not None:
+            raw_start = prog.get("surface_start_layer")
+            if isinstance(raw_start, bool) or not isinstance(raw_start, int) or raw_start < 0:
+                raise ValueError("layer_progression.surface_start_layer must be a non-negative integer")
+            surface_start_layer = raw_start
+        if prog.get("flat_layers") is not None:
+            raw_flat = prog.get("flat_layers")
+            if isinstance(raw_flat, bool) or not isinstance(raw_flat, int) or raw_flat < 0:
+                raise ValueError("layer_progression.flat_layers must be a non-negative integer")
+            flat_layers = raw_flat
+        if prog.get("full_curvature_layers") is not None:
+            raw_full = prog.get("full_curvature_layers")
+            if isinstance(raw_full, bool) or not isinstance(raw_full, int) or raw_full < 1:
+                raise ValueError("layer_progression.full_curvature_layers must be an integer >= 1")
+            full_curvature_layers = raw_full
     return SurfaceTarget(
         surface=DoubleSineSurface(
             amplitude_mm=_finite(surface_data.get("amplitude_mm"), "surface.amplitude_mm"),
@@ -124,6 +157,10 @@ def load_surface_target(data: bytes | str | Mapping[str, object]) -> SurfaceTarg
         source_file_name=str(source.get("file_name", "model.stl")),
         source_sha256=str(source.get("sha256", "")),
         raw_config=raw,
+        progression_mode=progression_mode,
+        surface_start_layer=surface_start_layer,
+        flat_layers=flat_layers,
+        full_curvature_layers=full_curvature_layers,
     )
 
 

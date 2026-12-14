@@ -376,19 +376,30 @@ def prepend_prusa_startup_travel(
             )
         )
     meta = dict(job.meta)
+    first_key = str(first_layer.index)
     motion_order = dict(meta.get("motion_order", {}))
-    records = motion_order.get(str(first_layer.index), [])
+    records = motion_order.get(first_key, [])
     if isinstance(records, list):
         shifted = [
             {**record, "index": int(record.get("index", 0)) + original_offset}
-            if isinstance(record, dict) and record.get("kind") == "travel"
+            if isinstance(record, dict) and record.get("kind") in ("travel", "fiber_travel")
             else record
             for record in records
         ]
-        motion_order[str(first_layer.index)] = [{"kind": "travel", "index": 0}, *(
+        motion_order[first_key] = [{"kind": "travel", "index": 0}, *(
             [{"kind": "travel", "index": 1}] if return_target is not None else []
         ), *shifted]
     meta["motion_order"] = motion_order
+    fiber_travel_indexes = meta.get("fiber_travel_path_indexes")
+    if isinstance(fiber_travel_indexes, dict) and first_key in fiber_travel_indexes:
+        shifted_fiber_travel = dict(fiber_travel_indexes)
+        raw_indexes = shifted_fiber_travel.get(first_key)
+        if isinstance(raw_indexes, list):
+            shifted_fiber_travel[first_key] = [
+                int(idx) + original_offset if isinstance(idx, int) else idx
+                for idx in raw_indexes
+            ]
+        meta["fiber_travel_path_indexes"] = shifted_fiber_travel
     meta["startup_travel_count"] = 1
     meta["preview_startup_travel_count"] = original_offset
     meta["startup_travel_source_frame"] = "normalized_prusa"

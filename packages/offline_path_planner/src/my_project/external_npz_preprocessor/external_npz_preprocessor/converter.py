@@ -17,7 +17,11 @@ from path_processing_core.types import (
     ToolChangeCommand,
 )
 
-from .process_params import ProcessParams
+from .process_params import (
+    ProcessParams,
+    RESIN_FILAMENT_LENGTH_PER_MM3,
+    RESIN_FIXED_BEAD_WIDTH_MM,
+)
 from .source_npz import (
     LayerPaths,
     MaterialPath,
@@ -75,32 +79,39 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
     primeline_inserted = False
     first_fiber_in_job = True
 
+    deferred_startup_travels: list[TravelPath] = []
+    startup_source_min = (
+        (source_min_x, source_min_y)
+        if job.meta.get("startup_travel_source_frame") == "normalized_prusa"
+        else (float(params.start_x_mm), float(params.start_y_mm))
+    )
     if source_travel_mode and startup_travel_count:
         first_layer = job.layers[0] if job.layers else None
-        startup_source_min = (
-            (source_min_x, source_min_y)
-            if job.meta.get("startup_travel_source_frame") == "normalized_prusa"
-            else (float(params.start_x_mm), float(params.start_y_mm))
-        )
         if first_layer is not None:
-            for travel_path in first_layer.travel_paths[:startup_travel_count]:
-                line, current_pose = _append_source_travel_path(
-                    commands,
-                    travel_path,
-                    current_pose,
-                    params,
-                    line,
-                    first_layer.index,
-                    raw="external_npz_start_xy_travel",
-                    # The UI inserts this startup path after normalizing the
-                    # Prusa job into the final machine frame.  Unlike source
-                    # material/travel paths, it already contains the desired
-                    # (0, 0) origin and must not receive the normal
-                    # source-minimum -> start-XY transform a second time.
-                    source_min_x=startup_source_min[0],
-                    source_min_y=startup_source_min[1],
-                )
-            initial_travel_added = True
+            startup_travels = list(first_layer.travel_paths[:startup_travel_count])
+            if _first_material_in_job(job, params) == "F" and startup_travels:
+                # Defer fiber-first startup travel until after tool selection
+                # and pre-travel fiber retract/prime finish at the origin pose.
+                deferred_startup_travels = startup_travels
+            else:
+                for travel_path in startup_travels:
+                    line, current_pose = _append_source_travel_path(
+                        commands,
+                        travel_path,
+                        current_pose,
+                        params,
+                        line,
+                        first_layer.index,
+                        raw="external_npz_start_xy_travel",
+                        # The UI inserts this startup path after normalizing the
+                        # Prusa job into the final machine frame.  Unlike source
+                        # material/travel paths, it already contains the desired
+                        # (0, 0) origin and must not receive the normal
+                        # source-minimum -> start-XY transform a second time.
+                        source_min_x=startup_source_min[0],
+                        source_min_y=startup_source_min[1],
+                    )
+                initial_travel_added = True
 
     # Layer iteration is intentionally driven only by the source logical key;
     # curved per-point Z is geometry, not a basis for regrouping or sorting.
@@ -211,6 +222,27 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
                 and not skip_prusa_initial_travel
                 else None
             )
+            if is_fiber:
+                if current_pose is not None:
+                    fiber_prepare_pose = current_pose
+                elif deferred_startup_travels:
+                    fiber_prepare_pose = _offset_source_position(
+                        _position_from_row(deferred_startup_travels[0].points[0]),
+                        params,
+                        source_min_x=startup_source_min[0],
+                        source_min_y=startup_source_min[1],
+                    )
+                else:
+                    fiber_prepare_pose = Position(
+                        x=0.0,
+                        y=0.0,
+                        z=first_pose.z,
+                        a=float(params.default_a),
+                        b=float(params.default_b),
+                        c=float(params.default_c),
+                    )
+            else:
+                fiber_prepare_pose = first_pose
             # Emit the tool change before the approach travel so Core lifts at
             # the previous path end, switches heads at the safe height, then
             # replaces the first post-change travel with one high bridge.  The
@@ -235,13 +267,98 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
                         layer=layer.index,
                         subtype=subtype,
                         raw="G92 E0",
-                        pose=first_pose,
+                        pose=fiber_prepare_pose if is_fiber else first_pose,
                     )
                 )
                 line += 1
                 current_tool = tool
                 current_e = 0.0
-            if source_travel is not None:
+            # Complete fiber pre-path retract and prime before traveling to the
+            # start position so stationary extrusion happens at the lifted
+            # tool-change / CUT / origin pose rather than on the fiber start.
+            if is_fiber:
+                if not initial_print_prepare_done:
+                    for wait in _path_retract_waits(
+                        material_path.material, params, line, layer.index, subtype
+                    ):
+                        commands.append(wait)
+                        current_e += wait.delta_e
+                        line += 1
+                    initial_print_prepare_done = True
+                if is_first_fiber_in_layer:
+                    if first_fiber_in_job:
+                        for boundary in _reset_boundary_commands(
+                            params,
+                            line,
+                            layer.index,
+                            subtype,
+                            fiber_prepare_pose,
+                            reset_raw="external_npz_fiber_prepare_reset",
+                        ):
+                            commands.append(boundary)
+                            line += 1
+                        current_e = 0.0
+                        for wait in _path_retract_waits(
+                            material_path.material,
+                            params,
+                            line,
+                            layer.index,
+                            subtype,
+                            raw="external_npz_fiber_initial_retract",
+                        ):
+                            commands.append(wait)
+                            current_e += wait.delta_e
+                            line += 1
+
+                    for boundary in _reset_boundary_commands(
+                        params,
+                        line,
+                        layer.index,
+                        subtype,
+                        fiber_prepare_pose,
+                        reset_raw="external_npz_fiber_prime_reset",
+                    ):
+                        commands.append(boundary)
+                        line += 1
+                    current_e = 0.0
+                    for wait in _path_prime_waits(
+                        material_path.material,
+                        params,
+                        line,
+                        layer.index,
+                        subtype,
+                    ):
+                        commands.append(wait)
+                        current_e += wait.delta_e
+                        line += 1
+                    for boundary in _reset_boundary_commands(
+                        params,
+                        line,
+                        layer.index,
+                        subtype,
+                        fiber_prepare_pose,
+                        reset_raw="external_npz_fiber_print_reset",
+                    ):
+                        commands.append(boundary)
+                        line += 1
+                    current_e = 0.0
+                    first_fiber_in_job = False
+            if deferred_startup_travels:
+                for travel_path in deferred_startup_travels:
+                    line, current_pose = _append_source_travel_path(
+                        commands,
+                        travel_path,
+                        current_pose,
+                        params,
+                        line,
+                        layer.index,
+                        raw="external_npz_start_xy_travel",
+                        source_min_x=startup_source_min[0],
+                        source_min_y=startup_source_min[1],
+                    )
+                deferred_startup_travels.clear()
+                initial_travel_added = True
+            elif source_travel is not None:
                 line, current_pose = _append_source_travel_path(
                     commands,
                     source_travel,
@@ -338,74 +455,21 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
                 material_path.extrusion,
                 len(source_positions),
             )
+            if source_e_profile is not None:
+                source_e_scale = _source_e_scale_factor(
+                    job, material_path.material, params
+                )
+                if source_e_scale != 1.0:
+                    source_e_profile = source_e_profile * source_e_scale
             previous_pose = source_positions[-1]
 
-            if not initial_print_prepare_done:
-                for wait in _path_retract_waits(material_path.material, params, line, layer.index, subtype):
-                    commands.append(wait)
-                    current_e += wait.delta_e
-                    line += 1
-                initial_print_prepare_done = True
-
-            if is_first_fiber_in_layer:
-                if first_fiber_in_job:
-                    for boundary in _reset_boundary_commands(
-                        params,
-                        line,
-                        layer.index,
-                        subtype,
-                        first_pose,
-                        reset_raw="external_npz_fiber_prepare_reset",
-                    ):
-                        commands.append(boundary)
-                        line += 1
-                    current_e = 0.0
-                    for wait in _path_retract_waits(
-                        material_path.material,
-                        params,
-                        line,
-                        layer.index,
-                        subtype,
-                        raw="external_npz_fiber_initial_retract",
-                    ):
+            if not is_fiber:
+                if not initial_print_prepare_done:
+                    for wait in _path_retract_waits(material_path.material, params, line, layer.index, subtype):
                         commands.append(wait)
                         current_e += wait.delta_e
                         line += 1
-
-                for boundary in _reset_boundary_commands(
-                    params,
-                    line,
-                    layer.index,
-                    subtype,
-                    first_pose,
-                    reset_raw="external_npz_fiber_prime_reset",
-                ):
-                    commands.append(boundary)
-                    line += 1
-                current_e = 0.0
-                for wait in _path_prime_waits(
-                    material_path.material,
-                    params,
-                    line,
-                    layer.index,
-                    subtype,
-                ):
-                    commands.append(wait)
-                    current_e += wait.delta_e
-                    line += 1
-                for boundary in _reset_boundary_commands(
-                    params,
-                    line,
-                    layer.index,
-                    subtype,
-                    first_pose,
-                    reset_raw="external_npz_fiber_print_reset",
-                ):
-                    commands.append(boundary)
-                    line += 1
-                current_e = 0.0
-                first_fiber_in_job = False
-            elif not is_fiber:
+                    initial_print_prepare_done = True
                 for wait in _path_prime_waits(
                     material_path.material,
                     params,
@@ -1332,6 +1396,63 @@ def _source_path_role(
     return role if isinstance(role, str) else None
 
 
+def _source_resin_baseline_e_per_mm(job: SourceJob, params: ProcessParams) -> float:
+    """Return unscaled nominal resin E/mm corresponding to an authored source E profile."""
+
+    slicing = job.meta.get("slicing")
+    if isinstance(slicing, dict):
+        raw_w = slicing.get("line_width")
+        raw_h = slicing.get("layer_height")
+        try:
+            width = float(raw_w) if raw_w is not None else 0.0
+            height = float(raw_h) if raw_h is not None else 0.0
+        except (TypeError, ValueError):
+            width = height = 0.0
+        if (
+            math.isfinite(width)
+            and math.isfinite(height)
+            and width > 0.0
+            and height > 0.0
+            and slicing.get("slicing_kernel") == "prusa"
+        ):
+            w_eff = max(width, height)
+            area = (w_eff - height) * height + math.pi * (0.5 * height) ** 2
+            return float(area * RESIN_FILAMENT_LENGTH_PER_MM3)
+    return float(
+        RESIN_FIXED_BEAD_WIDTH_MM
+        * float(params.resin.layer_height_mm)
+        * RESIN_FILAMENT_LENGTH_PER_MM3
+    )
+
+
+def _source_e_scale_factor(
+    job: SourceJob, material: str, params: ProcessParams
+) -> float:
+    """Scale factor applying Core resin extrusion controls to external source E profiles.
+
+    Conformal lattice and solid double-sine bridge jobs already bake
+    ``params.resin.e_per_mm()`` into their authored ``_E`` arrays upstream, so
+    they must not be scaled a second time here.
+    """
+
+    if material != "R":
+        return 1.0
+    if isinstance(job.meta.get("conformal_lattice_path_bridge"), dict):
+        return 1.0
+    if params.resin.e_per_mm_override is not None:
+        override = float(params.resin.e_per_mm_override)
+        if not math.isfinite(override) or override < 0.0:
+            raise ValueError("resin.e_per_mm_override must be finite and >= 0")
+        baseline = _source_resin_baseline_e_per_mm(job, params)
+        if not math.isfinite(baseline) or baseline <= 0.0:
+            raise ValueError("resin baseline e_per_mm must be finite and > 0")
+        return override / baseline
+    scale = float(params.resin.extrusion_scale)
+    if not math.isfinite(scale) or scale < 0.0:
+        raise ValueError("resin.extrusion_scale must be finite and >= 0")
+    return scale
+
+
 def _e_per_mm_for_material(material: str, params: ProcessParams) -> float:
     if material == "R":
         return params.resin.e_per_mm()
@@ -1383,6 +1504,15 @@ def _first_material_layer_indexes(job: SourceJob) -> dict[str, int]:
         if layer.fiber_paths and "F" not in indexes:
             indexes["F"] = layer.index
     return indexes
+
+
+def _first_material_in_job(job: SourceJob, params: ProcessParams) -> str | None:
+    for layer in job.layers:
+        if layer.resin_paths or layer.fiber_paths:
+            if params.primeline_enabled:
+                return "R"
+            return "R" if layer.resin_paths else "F"
+    return None
 
 
 def _job_materials(job: SourceJob) -> set[str]:

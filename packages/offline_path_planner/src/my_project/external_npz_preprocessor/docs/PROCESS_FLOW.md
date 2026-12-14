@@ -139,22 +139,22 @@ enable_extrude_wait=True
 
 等待段不并入 travel。树脂继续使用原有的逐路径 `prime -> 可选 prime_settle -> PRINT -> retract` 规则，整件第一条可打印路径前的既有初始回抽也保持不变。
 
-纤维 UI 预挤出/回抽按“含纤维层”的首尾路径生效。每个独立 UI 动作都用 reset + anchor 从 `E=0` 开始，避免与打印累计值或 CUT 固定动作共享绝对 E 基准：
+纤维 UI 预挤出/回抽按“含纤维层”的首尾路径生效，并在空移前往纤维起点之前完成（即在换头安全抬升位、上一纤维层 CUT 抬升位或纤维首发原点位执行，随后以 `E=0` 空移到起点直接开始打印）。每个独立 UI 动作都用 reset + anchor 从 `E=0` 开始，避免与打印累计值或 CUT 固定动作共享绝对 E 基准：
 
 ```text
-# Whole job's first fiber, after travel reaches its start:
+# Whole job's first fiber, after tool selection and before approach travel:
 ResetECommand(raw="external_npz_fiber_prepare_reset")
 ExtrudeWait(delta_e=0, raw="external_npz_reset_anchor")
 ExtrudeWait(delta_e=-fiber.retract_length_mm, raw="external_npz_fiber_initial_retract")
 
-# First fiber of every fiber-bearing layer:
+# First fiber of every fiber-bearing layer, before approach travel:
 ResetECommand(raw="external_npz_fiber_prime_reset")
 ExtrudeWait(delta_e=0, raw="external_npz_reset_anchor")
 ExtrudeWait(delta_e=+fiber.prime_length_mm, raw="external_npz_prime")
 ExtrudeWait(wait_sec=prime_settle_s, delta_e=0, raw="external_npz_prime_settle")
 ResetECommand(raw="external_npz_fiber_print_reset")
 ExtrudeWait(delta_e=0, raw="external_npz_reset_anchor")
-PRINT path
+TRAVEL(E=0) -> PRINT path
 
 # Middle fibers in the same layer:
 TRAVEL(E=0) -> PRINT path

@@ -85,6 +85,9 @@ DEFAULT_PRUSA_RAFT_EXPANSION_MM = 10.0
 DEFAULT_PRUSA_RAFT_FIRST_LAYER_DENSITY_PERCENT = 80.0
 DEFAULT_PRUSA_RAFT_FIRST_LAYER_EXPANSION_MM = 5.0
 DEFAULT_PRUSA_RAFT_CONTACT_DISTANCE_MM = 0.25
+DEFAULT_PRUSA_MIN_INFILL_PATH_LENGTH_MM = 3.0
+DEFAULT_PRUSA_INFILL_ZIGZAG_ONE_STROKE = True
+DEFAULT_PRUSA_MIN_TRAVEL = True
 CONCENTRIC_RESIDUAL_GAP_TOLERANCE_MM = 0.5
 CONCENTRIC_MINIMUM_PATH_LENGTH_MM = 0.5
 RAFT_BOTTOM_ZIGZAG_ANGLE_DEGREES = 90.0
@@ -298,6 +301,9 @@ class PrusaGeometryConfig:
     # so later layers continue from that corner instead of a random seam.
     seam_position: Literal["aligned", "nearest", "rear", "random"] = "nearest"
     match_first_layer_fill: bool = False
+    min_infill_path_length_mm: float = DEFAULT_PRUSA_MIN_INFILL_PATH_LENGTH_MM
+    infill_zigzag_one_stroke: bool = DEFAULT_PRUSA_INFILL_ZIGZAG_ONE_STROKE
+    min_travel: bool = DEFAULT_PRUSA_MIN_TRAVEL
 
     def __post_init__(self) -> None:
         if self.perimeter_generator not in ("arachne", "classic"):
@@ -322,6 +328,7 @@ class PrusaGeometryConfig:
         for name, value in (
             ("elephant_foot_compensation", self.elephant_foot_compensation),
             ("avoid_crossing_max_detour", self.avoid_crossing_max_detour),
+            ("min_infill_path_length_mm", self.min_infill_path_length_mm),
         ):
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f"prusa {name} must be non-negative")
@@ -336,6 +343,9 @@ class PrusaGeometryConfig:
             "perimeter_width": self.perimeter_width,
             "infill_width": self.infill_width,
             "match_first_layer_fill": self.match_first_layer_fill,
+            "min_infill_path_length_mm": self.min_infill_path_length_mm,
+            "infill_zigzag_one_stroke": bool(self.infill_zigzag_one_stroke),
+            "min_travel": bool(self.min_travel),
             "xy_size_compensation": self.xy_size_compensation,
             "elephant_foot_compensation": self.elephant_foot_compensation,
             "avoid_crossing_max_detour": self.avoid_crossing_max_detour,
@@ -544,14 +554,28 @@ class RaftLayerConfig:
             raise ValueError("raft infill pattern must be concentric or zigzag")
 
 
-def slice_mesh_to_job(mesh: Mesh, config: SliceConfig) -> ExternalSourceJob:
+def slice_mesh_to_job(
+    mesh: Mesh,
+    config: SliceConfig,
+    *,
+    after_resin_layer_end_xy=None,
+) -> ExternalSourceJob:
     # Covers direct Python and command-line slicing.  The UI adds an outer
     # guard so its Core export phase is limited too; the limiter is re-entrant.
     with limit_slicer_task():
-        return _slice_mesh_to_job_limited(mesh, config)
+        return _slice_mesh_to_job_limited(
+            mesh,
+            config,
+            after_resin_layer_end_xy=after_resin_layer_end_xy,
+        )
 
 
-def _slice_mesh_to_job_limited(mesh: Mesh, config: SliceConfig) -> ExternalSourceJob:
+def _slice_mesh_to_job_limited(
+    mesh: Mesh,
+    config: SliceConfig,
+    *,
+    after_resin_layer_end_xy=None,
+) -> ExternalSourceJob:
     if config.infill_pattern == "isotropic":
         _validate_isotropic_infill_schedule(mesh, config)
     if config.slicing_kernel == "pyslm":
@@ -568,7 +592,11 @@ def _slice_mesh_to_job_limited(mesh: Mesh, config: SliceConfig) -> ExternalSourc
         from .prusa_backend import slice_mesh_to_job_with_prusa
         from .honeycomb_pathing import apply_honeycomb_centerline_pathing
 
-        job = slice_mesh_to_job_with_prusa(mesh, config)
+        job = slice_mesh_to_job_with_prusa(
+            mesh,
+            config,
+            after_resin_layer_end_xy=after_resin_layer_end_xy,
+        )
         if config.honeycomb_pathing.enabled:
             # This stays after the native boundary: the add-on consumes a
             # completed Prusa job but never changes the native bridge itself.

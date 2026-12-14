@@ -76,13 +76,29 @@ def _uses_preserved_source_e_profile(job: SourceJob) -> bool:
             f"zero_e_connector_semantics={_ZERO_E_CONNECTOR_SEMANTICS!r}"
         )
 
+    require_all_materials = job.meta.get("conformal_lattice_path_bridge") is not None
+    has_resin_paths = any(layer.resin_paths for layer in job.layers)
     for layer in job.layers:
-        for material_path in (*layer.resin_paths, *layer.fiber_paths):
+        required_paths = (
+            (*layer.resin_paths, *layer.fiber_paths)
+            if (require_all_materials or not has_resin_paths)
+            else tuple(layer.resin_paths)
+        )
+        for material_path in required_paths:
             extrusion = material_path.extrusion
             if extrusion is None or np.asarray(extrusion).ndim != 1:
                 raise ValueError("piecewise_preserve_v1 requires an explicit E array for every material path")
             if len(extrusion) != len(material_path.points):
                 raise ValueError("piecewise_preserve_v1 E array length must match its path point count")
+        if not require_all_materials and has_resin_paths:
+            for material_path in layer.fiber_paths:
+                extrusion = material_path.extrusion
+                if extrusion is None:
+                    continue
+                if np.asarray(extrusion).ndim != 1:
+                    raise ValueError("piecewise_preserve_v1 fiber E array must be one-dimensional")
+                if len(extrusion) != len(material_path.points):
+                    raise ValueError("piecewise_preserve_v1 E array length must match its path point count")
     return True
 
 

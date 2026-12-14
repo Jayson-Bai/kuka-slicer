@@ -5,6 +5,7 @@ from datetime import datetime
 from dataclasses import asdict, replace
 from email import policy
 from email.parser import BytesParser
+import hashlib
 import html
 import importlib
 import json
@@ -45,7 +46,12 @@ from .fiber_interlayers import (
     DEFAULT_INITIAL_RESIN_ONLY_LAYERS,
     plan_flat_resin_interlayers,
 )
-from .fiber_travel import plan_fiber_interpath_travels
+from .fiber_travel import (
+    make_fiber_after_resin_layer_hook,
+    order_fiber_paths_min_travel,
+    plan_fiber_interpath_travels,
+    predict_resin_layer_end_wipe_xy,
+)
 from .gcode_legacy_postprocess import apply_legacy_resin_optimization
 from .honeycomb_pathing import HoneycombPathingConfig
 
@@ -57,6 +63,9 @@ from .slicer import (
     DEFAULT_RESIN_LAYER_HEIGHT_MM,
     DEFAULT_RESIN_LINE_WIDTH_MM,
     DEFAULT_RESIN_PLANNING_LINE_WIDTH_MM,
+    DEFAULT_PRUSA_INFILL_ZIGZAG_ONE_STROKE,
+    DEFAULT_PRUSA_MIN_INFILL_PATH_LENGTH_MM,
+    DEFAULT_PRUSA_MIN_TRAVEL,
     DEFAULT_PRUSA_RAFT_CONTACT_DISTANCE_MM,
     DEFAULT_PRUSA_RAFT_EXPANSION_MM,
     DEFAULT_PRUSA_RAFT_FIRST_LAYER_DENSITY_PERCENT,
@@ -124,6 +133,13 @@ def _conformal_spec_ui_summary(payload: bytes, filename: str) -> dict[str, objec
             "source_surface_sha256": spec.source_sha256,
         }
 
+    raw_header = json.loads(payload.decode("utf-8"))
+    if isinstance(raw_header, dict) and raw_header.get("format") == "graded_surface_v1":
+        raise ValueError(
+            "该 JSON 是 STL 共形曲面映射配置（graded_surface_v1），不属于矩形蜂窝/双正弦实体设计文件。"
+            "请展开下方「Prusa 平面切片与导出」，在「共形曲面 JSON（可选）」中与对应 STL 一同上传并导出 Core NPZ。"
+        )
+
     spec = load_conformal_lattice_spec(payload)
     if not spec.part or not spec.manufacturing:
         raise ValueError("请选择由蜂窝网格共形设计器导出的矩形实体 JSON")
@@ -179,16 +195,18 @@ def _conformal_spec_ui_summary(payload: bytes, filename: str) -> dict[str, objec
 
 
 class FiberTemplatePaths(list[list[list[float]]]):
-    """Fiber geometry together with the declared XY coordinate semantics."""
+    """Fiber geometry together with the declared XY coordinate and layer semantics."""
 
     def __init__(
         self,
         paths: list[list[list[float]]],
         *,
         coordinate_system: str | None,
+        layer_placement: str | None = None,
     ) -> None:
         super().__init__(paths)
         self.coordinate_system = coordinate_system
+        self.layer_placement = layer_placement
 
 
 def _surface_preview_picker_state_path(output_dir: Path) -> Path:
@@ -796,6 +814,13 @@ def _part_xy_center(mesh, build_axis: str) -> tuple[float, float]:
     points = orient_mesh_for_build_axis(mesh, build_axis).triangles.reshape(-1, 3)
     center = (points[:, :2].min(axis=0) + points[:, :2].max(axis=0)) * 0.5
     return float(center[0]), float(center[1])
+
+
+def _part_xy_min(mesh, build_axis: str) -> tuple[float, float]:
+    """Return the oriented STL minimum XY corner for stl_xy_min surface alignment."""
+    points = orient_mesh_for_build_axis(mesh, build_axis).triangles.reshape(-1, 3)
+    minimum = points[:, :2].min(axis=0)
+    return float(minimum[0]), float(minimum[1])
 
 
 def _preview_payload_from_core_source_job(
@@ -1554,6 +1579,7 @@ _PRUSA_FLOAT_KEYS = {
     "prusa_external_perimeter_width", "prusa_perimeter_width", "prusa_infill_width",
     "prusa_xy_size_compensation", "prusa_elephant_foot_compensation",
     "prusa_infill_anchor", "prusa_infill_anchor_max", "prusa_avoid_crossing_max_detour",
+    "prusa_min_infill_length",
 }
 _PRUSA_INT_KEYS = {
     "prusa_perimeter_count", "prusa_raft_layers",
@@ -1561,6 +1587,8 @@ _PRUSA_INT_KEYS = {
 _PRUSA_BOOL_KEYS = {
     "prusa_print_perimeters", "prusa_raft_enabled", "prusa_raft_auto_contact",
     "prusa_match_first_layer_fill",
+    "prusa_infill_zigzag_one_stroke",
+    "prusa_min_travel",
     "prusa_gap_fill_enabled", "prusa_brim_enabled", "prusa_brim_one_stroke",
     "prusa_stl_brim_enabled", "prusa_stl_brim_one_stroke",
     "prusa_fiber_on_first_resin_layer",
@@ -1806,6 +1834,34 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
                 {"ok": True, "job_id": job_id, "state": "queued", "progress": 0, "message": message}
             )
             return
+        if parsed.path == "/export-surface-npz-core":
+            try:
+                request_data = self._read_slice_request(parsed.query)
+                selected_path = type(self).surface_preview_selected_path
+                if "source_npz" not in request_data[1] and (
+                    selected_path is None or not selected_path.is_file()
+                ):
+                    raise ValueError(
+                        "请先通过「导入曲面 NPZ」选择映射后的曲面 NPZ，或在切片时上传共形曲面 JSON。"
+                    )
+                job_id = self._start_surface_npz_core_job(
+                    parsed.query,
+                    request_data,
+                    selected_path=selected_path,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json(
+                {
+                    "ok": True,
+                    "job_id": job_id,
+                    "state": "queued",
+                    "progress": 0,
+                    "message": "已接收映射曲面 NPZ 导出 Core 任务，等待处理",
+                }
+            )
+            return
         if parsed.path != "/slice":
             self.send_error(HTTPStatus.NOT_FOUND, "Not found")
             return
@@ -1963,6 +2019,30 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
         worker.start()
         return job_id
 
+    def _start_surface_npz_core_job(
+        self,
+        query: str,
+        request_data: tuple[dict[str, list[str]], dict[str, tuple[str | None, bytes]]],
+        *,
+        selected_path: Path | None = None,
+    ) -> str:
+        job_id = uuid4().hex
+        self._update_slice_job(
+            job_id,
+            state="queued",
+            progress=0,
+            message="已接收映射曲面 NPZ 导出 Core 任务，等待处理",
+            elapsed_s=0.0,
+        )
+        worker = threading.Thread(
+            target=self._run_surface_npz_core_job,
+            args=(job_id, query, request_data, selected_path),
+            daemon=True,
+            name=f"slicer-surface-core-{job_id[:8]}",
+        )
+        worker.start()
+        return job_id
+
     def _run_slice_job(
         self,
         job_id: str,
@@ -2082,6 +2162,63 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
                 **runtime_metrics(),
             )
 
+    def _run_surface_npz_core_job(
+        self,
+        job_id: str,
+        query: str,
+        request_data: tuple[dict[str, list[str]], dict[str, tuple[str | None, bytes]]],
+        selected_path: Path | None = None,
+    ) -> None:
+        started_at = time.perf_counter()
+        started_cpu_at = time.process_time()
+
+        def runtime_metrics() -> dict[str, float]:
+            elapsed_s = time.perf_counter() - started_at
+            cpu_time_s = time.process_time() - started_cpu_at
+            return {
+                "elapsed_s": elapsed_s,
+                "cpu_time_s": cpu_time_s,
+                "cpu_execution_rate_percent": (
+                    cpu_time_s / elapsed_s * 100.0 if elapsed_s > 0.0 else 0.0
+                ),
+            }
+
+        def update_progress(progress: int, message: str) -> None:
+            self._update_slice_job(
+                job_id,
+                state="running",
+                progress=max(0, min(99, int(progress))),
+                message=message,
+                **runtime_metrics(),
+            )
+
+        try:
+            with limit_slicer_task(apply_affinity=False) as cpu_limit:
+                result = self._handle_surface_npz_core_export(
+                    query,
+                    request_data=request_data,
+                    selected_path=selected_path,
+                    progress_callback=update_progress,
+                )
+            result["cpu_limit"] = cpu_limit.to_metadata()
+            self._update_slice_job(
+                job_id,
+                state="complete",
+                progress=100,
+                message="映射曲面 NPZ 已导出为 Core NPZ",
+                result=result,
+                **runtime_metrics(),
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._update_slice_job(
+                job_id,
+                state="error",
+                progress=0,
+                message="映射曲面 NPZ 导出 Core 失败",
+                error=str(exc),
+                **runtime_metrics(),
+            )
+
     def _update_slice_job(self, job_id: str, **updates: object) -> None:
         cls = type(self)
         with cls.slice_jobs_lock:
@@ -2145,6 +2282,23 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
             raise ValueError("missing STL payload")
         stl_filename, stl_bytes = stl_upload
         filename = _safe_filename(stl_filename or filename)
+        stl_sha256 = hashlib.sha256(stl_bytes).hexdigest()
+
+        surface_json_name = None
+        surface_bytes = None
+        surface_target = None
+        surface_start_layer = None
+        if "surface_json" in files:
+            from .surface_mapper.contracts import load_surface_target
+
+            surface_filename, surface_bytes = files["surface_json"]
+            surface_json_name = _safe_filename(surface_filename or "graded_surface_v1.json")
+            surface_target = load_surface_target(surface_bytes)
+            if surface_target.source_sha256 and surface_target.source_sha256 != stl_sha256:
+                raise ValueError(
+                    "共形曲面 JSON 绑定的 STL 校验和与当前上传的 STL 不一致，请确认二者来自同一平面 STL。"
+                )
+            surface_start_layer = _optional_int_param(params, "surface_start_layer")
 
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         job_dir = self.server_output_dir / stamp
@@ -2175,11 +2329,44 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
         else:
             config = _parse_pyslm_slice_config(params, shared, build_axis)
             raft_layers = []
-        job = slice_mesh_to_job(mesh, config)
+        if surface_target is not None and getattr(config, "curve_mode", "flat") != "flat":
+            raise ValueError("启用共形曲面 JSON（graded_surface_v1）映射时，请将 Z 模式保持为平面层。")
+        skip_initial_fiber_interfaces = DEFAULT_INITIAL_RESIN_ONLY_LAYERS
+        if (
+            slicing_kernel == "prusa"
+            and _bool_param(params, "prusa_fiber_on_first_resin_layer", False)
+        ):
+            skip_initial_fiber_interfaces = 0
+        after_resin_layer_end_xy = None
+        if (
+            slicing_kernel == "prusa"
+            and fiber_template_paths
+            and config.prusa_geometry.min_travel
+        ):
+            coord_sys = getattr(fiber_template_paths, "coordinate_system", None)
+            if coord_sys == "part_center_xy":
+                tx, ty = map(float, part_center_xy)
+                planning_fiber_paths = [
+                    [[float(x) + tx, float(y) + ty, float(z)] for x, y, z in path]
+                    for path in fiber_template_paths
+                ]
+            else:
+                planning_fiber_paths = fiber_template_paths
+            after_resin_layer_end_xy = make_fiber_after_resin_layer_hook(
+                planning_fiber_paths,
+                skip_initial_interfaces=skip_initial_fiber_interfaces,
+                layer_placement=getattr(fiber_template_paths, "layer_placement", None),
+                tolerance=float(config.tolerance),
+            )
+        job = slice_mesh_to_job(
+            mesh,
+            config,
+            after_resin_layer_end_xy=after_resin_layer_end_xy,
+        )
         core_source_job = None
         native_gcode_path = None
         source_gcode_module = None
-        if _use_native_prusa_gcode_for_core(config, job.native_gcode):
+        if surface_target is None and _use_native_prusa_gcode_for_core(config, job.native_gcode):
             _ensure_offline_planner_import_paths()
             source_gcode_module = importlib.import_module(
                 "external_npz_preprocessor.source_gcode"
@@ -2198,6 +2385,11 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
                 core_source_job,
                 _planning_mesh_for_gcode_source(mesh, config),
                 config,
+                native_gcode=job.native_gcode,
+                gcode_z_translation_mm=float(
+                    (job.native_gcode_translation_mm or (0.0, 0.0, 0.0))[2]
+                ),
+                after_resin_layer_end_xy=after_resin_layer_end_xy,
             )
         progress(35, "Prusa 路径生成完成，正在保留原始预览")
         resolved_config = _resolved_slice_config(config)
@@ -2216,16 +2408,15 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
                 fiber_template_paths,
                 part_center_xy=part_center_xy,
             )
-            skip_initial_fiber_interfaces = DEFAULT_INITIAL_RESIN_ONLY_LAYERS
-            if (
-                slicing_kernel == "prusa"
-                and _bool_param(params, "prusa_fiber_on_first_resin_layer", False)
-            ):
-                skip_initial_fiber_interfaces = 0
             fiber_preview_paths = expand_fiber_template_for_resin_layers(
                 job,
                 fiber_template_paths,
                 skip_initial_interfaces=skip_initial_fiber_interfaces,
+                min_travel=(
+                    bool(config.prusa_geometry.min_travel)
+                    if slicing_kernel == "prusa"
+                    else None
+                ),
             )
             fiber_travel_paths = plan_fiber_interpath_travels(
                 mesh,
@@ -2251,6 +2442,147 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
                 len(raft_layers),
                 z_shift,
             )
+        recommendation = _triangle_infill_recommendation(mesh, config, job)
+        slicing_metadata = job.meta.get("slicing", {})
+        if not isinstance(slicing_metadata, dict):
+            slicing_metadata = {}
+
+        if surface_target is not None:
+            assert surface_bytes is not None and surface_json_name is not None
+            from .extrusion_compensator import compensate_extrusion
+            from .surface_mapper.contracts import read_source_npz
+            from .surface_mapper.mapper import SurfaceMappingPlan, map_source_job
+            from .surface_mapper.progression import LayerProgression
+
+            stl_min_xy = _part_xy_min(mesh, build_axis)
+            normalize_job_xy_origin(
+                job,
+                target_xy=(0.0, 0.0),
+                reference_material="R",
+                reference_xy=stl_min_xy,
+            )
+            part_center_in_stl_min = (
+                part_center_xy[0] - stl_min_xy[0],
+                part_center_xy[1] - stl_min_xy[1],
+            )
+            job.meta["source_model"] = {
+                "file_name": filename,
+                "sha256": stl_sha256,
+            }
+            write_external_source_npz(job, npz_path)
+            progress(38, "平面切片完成，正在执行共形曲面映射与挤出补偿")
+
+            flat_source = read_source_npz(npz_path.read_bytes(), source_name=npz_path.name)
+            layer_indices = flat_source.layer_indices
+            resolved_start_layer = (
+                (
+                    surface_target.surface_start_layer
+                    if surface_target.surface_start_layer is not None
+                    else layer_indices[0]
+                )
+                if surface_start_layer is None
+                else int(surface_start_layer)
+            )
+            plan = SurfaceMappingPlan(
+                progression=LayerProgression(
+                    resolved_start_layer,
+                    layer_indices[-1],
+                    mode=surface_target.progression_mode,
+                    flat_layers=surface_target.flat_layers,
+                    full_curvature_layers=surface_target.full_curvature_layers,
+                )
+            )
+            mapped_result = map_source_job(flat_source, surface_target, plan)
+            compensation = compensate_extrusion(
+                mapped_result.flat_source,
+                mapped_result.source,
+                target=surface_target,
+                alpha_by_layer=mapped_result.alpha_by_layer,
+            )
+            curved_source = compensation.source
+
+            # Keep the mapped NPZ and matching surface JSON in a dedicated child
+            # directory beneath job_dir so resolve_surface_collision_inputs()
+            # unambiguously resolves both the JSON (parent) and STL (parent.parent).
+            mapped_dir = job_dir / "mapped_surface"
+            mapped_dir.mkdir(parents=True, exist_ok=True)
+            (mapped_dir / surface_json_name).write_bytes(surface_bytes)
+            curved_npz_path = mapped_dir / f"{Path(filename).stem}_curved.npz"
+            curved_npz_path.write_bytes(curved_source.to_bytes())
+            type(self).surface_preview_selected_path = curved_npz_path
+
+            progress(46, "共形曲面映射完成，正在交给 path_processing_core")
+            _ensure_offline_planner_import_paths()
+            process_params_module = importlib.import_module(
+                "external_npz_preprocessor.process_params"
+            )
+            core_params = _parse_core_process_params(params, process_params_module)
+            core_npz_path = job_dir / f"{Path(filename).stem}_surface_core.npz"
+            core_stats, preview, download_path, path_count = _export_mapped_source_npz_to_core(
+                curved_source,
+                source_path=curved_npz_path,
+                core_npz_path=core_npz_path,
+                job_dir=job_dir,
+                core_params=core_params,
+                preview_config=config,
+                reference_xy=part_center_in_stl_min,
+                progress=progress,
+            )
+            return {
+                "download_url": f"/outputs/{quote(stamp)}/{quote(download_path.name)}",
+                "filename": download_path.name,
+                "layers": len(preview["layers"]),
+                "paths": path_count,
+                "preview": preview,
+                "recommendation": recommendation,
+                "fiber_json": fiber_json_name,
+                "surface_json": surface_json_name,
+                "mapped_surface_npz_download_url": (
+                    f"/outputs/{quote(stamp)}/mapped_surface/{quote(curved_npz_path.name)}"
+                ),
+                "mapped_surface_npz_filename": curved_npz_path.name,
+                "collision_check_available": True,
+                "surface_mapping": {
+                    "format": "surface_mapping_v1",
+                    "mode": plan.progression.mode,
+                    "surface_start_layer": plan.progression.surface_start_layer,
+                    "surface_return_layer": plan.progression.surface_return_layer,
+                    "peak_layers": list(plan.progression.peak_layers),
+                    "source_z_bounds_mm": list(mapped_result.source_z_bounds_mm),
+                    "mapped_z_bounds_mm": list(mapped_result.mapped_z_bounds_mm),
+                    "mean_extrusion_length_ratio": compensation.mean_length_ratio,
+                    "max_extrusion_length_ratio": compensation.max_length_ratio,
+                    "extrusion_compensation_format": compensation.mode,
+                    "min_extrusion_thickness_ratio": compensation.min_thickness_ratio,
+                    "mean_extrusion_thickness_ratio": compensation.mean_thickness_ratio,
+                    "max_extrusion_thickness_ratio": compensation.max_thickness_ratio,
+                    "min_local_layer_height_mm": compensation.min_local_layer_height_mm,
+                    "max_local_layer_height_mm": compensation.max_local_layer_height_mm,
+                    "clamped_extrusion_segment_count": compensation.clamped_segment_count,
+                },
+                "build_axis": build_axis,
+                "slicing_kernel": config.slicing_kernel,
+                "resolved_config": resolved_config,
+                "effective_infill_pattern": (
+                    f"{slicing_metadata.get('effective_infill_pattern', config.infill_pattern)}（共形曲面映射）"
+                ),
+                "infill_pattern_execution": slicing_metadata.get(
+                    "infill_pattern_execution"
+                ),
+                "planning_line_width": float(
+                    config.line_width
+                    if (
+                        config.slicing_kernel != "legacy"
+                        or config.planning_line_width is None
+                    )
+                    else config.planning_line_width
+                ),
+                "core_export_seconds": float(core_stats.get("total_s", 0.0)),
+                "core_rows": int(core_stats.get("rows", 0)),
+                "core_parts": int(core_stats.get("parts", 0)),
+                "core_runtime": _core_runtime_info(),
+            }
+
         xy_translation = normalize_job_xy_origin(
             job,
             target_xy=(float(config.start_x_mm), float(config.start_y_mm)),
@@ -2264,6 +2596,8 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
         if core_source_job is not None:
             _translate_source_gcode_job_xy(core_source_job, xy_translation)
             core_source_job.meta["core_input_frame"] = "print_plane"
+            if isinstance(slicing_metadata, dict) and "slicing" not in core_source_job.meta:
+                core_source_job.meta["slicing"] = dict(slicing_metadata)
         primeline_enabled = _bool_param(params, "core_primeline_enabled", True)
         if slicing_kernel == "prusa":
             _prepend_prusa_startup_travel(
@@ -2293,10 +2627,6 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
         progress(45, "Prusa 路径生成完成，正在交给 path_processing_core")
 
         path_count = sum(len(group.paths) for group in job.material_paths)
-        recommendation = _triangle_infill_recommendation(mesh, config, job)
-        slicing_metadata = job.meta.get("slicing", {})
-        if not isinstance(slicing_metadata, dict):
-            slicing_metadata = {}
 
         _ensure_offline_planner_import_paths()
         export_runner = importlib.import_module(
@@ -2390,6 +2720,97 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
             "core_export_seconds": float(core_stats.get("total_s", 0.0)),
             "core_rows": int(core_stats.get("rows", 0)),
             "core_parts": int(core_stats.get("parts", 0)),
+        }
+
+    def _handle_surface_npz_core_export(
+        self,
+        query: str,
+        *,
+        request_data=None,
+        selected_path: Path | None = None,
+        progress_callback=None,
+    ) -> dict[str, object]:
+        """Export an imported or recently mapped surface SourceNPZ directly to Core."""
+
+        started_at = time.perf_counter()
+        params, files = request_data or self._read_slice_request(query)
+
+        def progress(value: int, message: str) -> None:
+            if progress_callback is not None:
+                progress_callback(value, message)
+
+        progress(5, "正在读取映射曲面 NPZ")
+        source_upload = files.get("source_npz")
+        if source_upload is not None:
+            source_name, source_bytes = source_upload
+            source_filename = _safe_filename(source_name or "curved.npz")
+        else:
+            candidate = selected_path or type(self).surface_preview_selected_path
+            if candidate is None or not candidate.is_file():
+                raise ValueError(
+                    "请先通过「导入曲面 NPZ」选择映射后的曲面 NPZ，或在切片时上传共形曲面 JSON。"
+                )
+            source_filename = _safe_filename(candidate.name)
+            source_bytes = candidate.read_bytes()
+        if len(source_bytes) > MAX_SURFACE_PREVIEW_NPZ_BYTES:
+            raise ValueError("mapped source NPZ exceeds the 256 MB preview limit")
+
+        from .surface_mapper.contracts import read_source_npz
+
+        curved_source = read_source_npz(source_bytes, source_name=source_filename)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        job_dir = self.server_output_dir / stamp
+        job_dir.mkdir(parents=True, exist_ok=True)
+        persisted_source_path = job_dir / source_filename
+        persisted_source_path.write_bytes(source_bytes)
+
+        _ensure_offline_planner_import_paths()
+        process_params_module = importlib.import_module(
+            "external_npz_preprocessor.process_params"
+        )
+        core_params = _parse_core_process_params(params, process_params_module)
+        slicing_meta = curved_source.meta.get("slicing")
+        resolved_config = (
+            slicing_meta.get("resolved_config", {})
+            if isinstance(slicing_meta, dict)
+            else {}
+        )
+        try:
+            line_width = float(resolved_config.get("line_width", DEFAULT_RESIN_LINE_WIDTH_MM))
+        except (TypeError, ValueError):
+            line_width = float(DEFAULT_RESIN_LINE_WIDTH_MM)
+        preview_config = SliceConfig(
+            line_width=line_width,
+            start_x_mm=float(core_params.start_x_mm),
+            start_y_mm=float(core_params.start_y_mm),
+        )
+        core_npz_path = job_dir / f"{Path(source_filename).stem}_core.npz"
+        progress(25, "映射曲面 NPZ 校验通过，正在交给 path_processing_core")
+        core_stats, preview, download_path, path_count = _export_mapped_source_npz_to_core(
+            curved_source,
+            source_path=persisted_source_path,
+            core_npz_path=core_npz_path,
+            job_dir=job_dir,
+            core_params=core_params,
+            preview_config=preview_config,
+            reference_xy=None,
+            progress=progress,
+        )
+        surface_mapping = curved_source.meta.get("surface_mapping")
+        return {
+            "download_url": f"/outputs/{quote(stamp)}/{quote(download_path.name)}",
+            "filename": download_path.name,
+            "layers": len(preview["layers"]),
+            "paths": path_count,
+            "preview": preview,
+            "effective_infill_pattern": "映射曲面 NPZ 轨迹",
+            "source_npz_filename": source_filename,
+            "surface_mapping": surface_mapping if isinstance(surface_mapping, dict) else None,
+            "core_export_seconds": float(core_stats.get("total_s", 0.0)),
+            "core_rows": int(core_stats.get("rows", 0)),
+            "core_parts": int(core_stats.get("parts", 0)),
+            "core_runtime": _core_runtime_info(),
+            "workflow_timing": {"total_s": time.perf_counter() - started_at},
         }
 
     def _handle_conformal_slice(
@@ -3202,7 +3623,11 @@ def _parse_core_process_params(
         ),
         coast_distance_mm=_float_param(params, "core_resin_coast_distance", resin_defaults.coast_distance_mm),
         layer_last_coast_distance_mm=_float_param(params, "core_resin_layer_last_coast_distance", resin_defaults.layer_last_coast_distance_mm),
-        e_per_mm_override=_optional_float_param(params, "core_resin_e_override"),
+        e_per_mm_override=(
+            _optional_float_param(params, "core_resin_e_override")
+            if "core_resin_e_override" in params
+            else resin_defaults.e_per_mm_override
+        ),
     )
     fiber = module.FiberProcessParams(
         layer_height_mm=_float_param(params, "core_fiber_layer_height", fiber_defaults.layer_height_mm),
@@ -3382,13 +3807,14 @@ def _prepend_prusa_startup_travel(
     job.meta["startup_travel_count"] = 1
     job.meta["preview_startup_travel_count"] = len(injected_travels)
     job.meta["startup_travel_source_frame"] = "normalized_prusa"
+    first_key = str(first_layer_index)
     motion_order = job.meta.get("motion_order")
     if isinstance(motion_order, dict):
-        records = motion_order.get(str(first_layer_index), [])
+        records = motion_order.get(first_key, [])
         if isinstance(records, list):
             shifted = []
             for record in records:
-                if isinstance(record, dict) and record.get("kind") == "travel":
+                if isinstance(record, dict) and record.get("kind") in ("travel", "fiber_travel"):
                     shifted.append(
                         {
                             **record,
@@ -3397,12 +3823,20 @@ def _prepend_prusa_startup_travel(
                     )
                 else:
                     shifted.append(record)
-            motion_order[str(first_layer_index)] = [
+            motion_order[first_key] = [
                 *(
                     {"kind": "travel", "index": index}
                     for index in range(len(injected_travels))
                 ),
                 *shifted,
+            ]
+    fiber_travel_indexes = job.meta.get("fiber_travel_path_indexes")
+    if isinstance(fiber_travel_indexes, dict) and first_key in fiber_travel_indexes:
+        raw_indexes = fiber_travel_indexes.get(first_key)
+        if isinstance(raw_indexes, list):
+            fiber_travel_indexes[first_key] = [
+                int(idx) + len(injected_travels) if isinstance(idx, int) else idx
+                for idx in raw_indexes
             ]
 
 
@@ -3484,6 +3918,21 @@ def _parse_prusa_slice_config(
         ),
         seam_position=params.get("prusa_seam_position", ["nearest"])[0],  # type: ignore[arg-type]
         match_first_layer_fill=_bool_param(params, "prusa_match_first_layer_fill", False),
+        min_infill_path_length_mm=_float_param(
+            params,
+            "prusa_min_infill_length",
+            DEFAULT_PRUSA_MIN_INFILL_PATH_LENGTH_MM,
+        ),
+        infill_zigzag_one_stroke=_bool_param(
+            params,
+            "prusa_infill_zigzag_one_stroke",
+            DEFAULT_PRUSA_INFILL_ZIGZAG_ONE_STROKE,
+        ),
+        min_travel=_bool_param(
+            params,
+            "prusa_min_travel",
+            DEFAULT_PRUSA_MIN_TRAVEL,
+        ),
     )
     # Older STL clients sent the same field names as the honeycomb form.
     # If STL-specific fields are present, use only that set for this request.
@@ -3822,12 +4271,20 @@ def resolve_build_axis(mesh, requested_axis: str) -> str:
 def load_fiber_template_json(json_path: Path) -> list[list[list[float]]]:
     data = json.loads(json_path.read_text(encoding="utf-8"))
     coordinate_system: str | None = None
+    layer_placement: str | None = None
     if isinstance(data, dict):
         raw_coordinate_system = data.get("coordinate_system")
         if raw_coordinate_system is not None:
             if not isinstance(raw_coordinate_system, str):
                 raise ValueError("fiber JSON coordinate_system must be a string")
             coordinate_system = raw_coordinate_system
+        raw_layer_placement = data.get("layer_placement")
+        if raw_layer_placement is not None:
+            if raw_layer_placement not in ("interlayers", "top_layer_only"):
+                raise ValueError(
+                    "fiber JSON layer_placement must be 'interlayers' or 'top_layer_only'"
+                )
+            layer_placement = raw_layer_placement
         # Canonical fiber paths use one record per trajectory under ``paths``.
         if "paths" in data:
             data = data["paths"]
@@ -3877,7 +4334,11 @@ def load_fiber_template_json(json_path: Path) -> list[list[list[float]]]:
 
     if not paths:
         raise ValueError("fiber JSON contains no valid paths")
-    return FiberTemplatePaths(paths, coordinate_system=coordinate_system)
+    return FiberTemplatePaths(
+        paths,
+        coordinate_system=coordinate_system,
+        layer_placement=layer_placement,
+    )
 
 
 def align_fiber_template_paths_to_resin(
@@ -3913,7 +4374,11 @@ def align_fiber_template_paths_to_resin(
         "translation_x_mm": translation_x,
         "translation_y_mm": translation_y,
     }
-    return aligned_paths
+    return FiberTemplatePaths(
+        aligned_paths,
+        coordinate_system="slicer_xy",
+        layer_placement=getattr(template_paths, "layer_placement", None),
+    )
 
 
 def expand_fiber_template_for_resin_layers(
@@ -3921,6 +4386,7 @@ def expand_fiber_template_for_resin_layers(
     template_paths: list[list[list[float]]],
     *,
     skip_initial_interfaces: int = DEFAULT_INITIAL_RESIN_ONLY_LAYERS,
+    min_travel: bool | None = None,
 ) -> dict[int, list[list[list[float]]]]:
     resin_groups = [group for group in job.material_paths if group.material == "R"]
     resin_groups.sort(key=lambda group: group.layer_index)
@@ -3974,8 +4440,14 @@ def expand_fiber_template_for_resin_layers(
         for layer_index, z in fiber_reference_z_by_layer.items()
     }
 
-    # Fiber is printed between resin layers; the final resin layer is a cap.
-    selected_interfaces = set(interlayer_schedule.after_resin_layer_indices)
+    layer_placement = getattr(template_paths, "layer_placement", None)
+    if layer_placement == "top_layer_only":
+        selected_interfaces = {part_resin_groups[-1].layer_index} if part_resin_groups else set()
+        if isinstance(slicing_metadata, dict) and part_resin_groups:
+            slicing_metadata["fiber_layer_interface_policy"] = "top_layer_only_v1"
+    else:
+        # Fiber is printed between resin layers; the final resin layer is a cap.
+        selected_interfaces = set(interlayer_schedule.after_resin_layer_indices)
     for group in part_resin_groups:
         if group.layer_index not in selected_interfaces:
             continue
@@ -3983,12 +4455,42 @@ def expand_fiber_template_for_resin_layers(
         layer_paths = []
         for template_path in template_paths:
             layer_paths.append(_fiber_template_path_at_z(template_path, z))
-        layer_paths = [
-            path.tolist()
-            for path in optimize_open_path_travel(
-                [np.asarray(path, dtype=np.float64) for path in layer_paths]
+        if min_travel is True:
+            resin_end_xy = None
+            layer_y_bounds = None
+            if group.paths:
+                last_resin = np.asarray(group.paths[-1], dtype=np.float64)
+                if last_resin.ndim == 2 and last_resin.shape[0] > 0:
+                    resin_end_xy = (float(last_resin[-1, 0]), float(last_resin[-1, 1]))
+                y_parts = [
+                    np.asarray(path, dtype=np.float64)[:, 1]
+                    for path in group.paths
+                    if len(path) > 0
+                ]
+                if y_parts:
+                    layer_y_bounds = (
+                        float(min(arr.min() for arr in y_parts)),
+                        float(max(arr.max() for arr in y_parts)),
+                    )
+            fiber_start_xy = (
+                predict_resin_layer_end_wipe_xy(resin_end_xy, layer_y_bounds)
+                if resin_end_xy is not None
+                else None
             )
-        ]
+            layer_paths = [
+                path.tolist()
+                for path in order_fiber_paths_min_travel(
+                    layer_paths,
+                    start_xy=fiber_start_xy,
+                )
+            ]
+        elif min_travel is None:
+            layer_paths = [
+                path.tolist()
+                for path in optimize_open_path_travel(
+                    [np.asarray(path, dtype=np.float64) for path in layer_paths]
+                )
+            ]
         paths_by_layer[group.layer_index] = layer_paths
     return paths_by_layer
 
@@ -4335,15 +4837,9 @@ def _preview_payload(
     }
 
 
-def _preview_payload_from_source_npz(source_bytes: bytes, source_name: str) -> dict[str, object]:
-    """Adapt a legacy mapped or conformal external NPZ to the main preview schema."""
+def _source_npz_to_external_source_job(source) -> ExternalSourceJob:
+    """Convert a validated surface-mapper ``SourceNPZ`` into an ``ExternalSourceJob``."""
 
-    # The mapper contract remains the authority for validation.  This adapter
-    # only removes NaN padding and forwards XYZABC to the shared Canvas view;
-    # it does not perform mapping, interpolation, or any Core processing.
-    from .surface_mapper.contracts import read_source_npz
-
-    source = read_source_npz(source_bytes, source_name=source_name)
     material_paths: list[MaterialPaths] = []
     travel_paths: list[TravelPaths] = []
     key_pattern = re.compile(r"^layer_(\d{4,})_([RFT])$")
@@ -4353,9 +4849,10 @@ def _preview_payload_from_source_npz(source_bytes: bytes, source_name: str) -> d
             continue
         layer_index = int(match.group(1))
         material = match.group(2)
+        raw_paths = np.asarray(source.arrays[key])
         paths = [
-            np.asarray(path[np.isfinite(path[:, 0])], dtype=np.float64)
-            for path in np.asarray(source.arrays[key])
+            np.asarray(path[np.isfinite(path[:, 0])], dtype=np.float64).copy()
+            for path in raw_paths
             if np.isfinite(path[:, 0]).any()
         ]
         if material == "T":
@@ -4365,13 +4862,190 @@ def _preview_payload_from_source_npz(source_bytes: bytes, source_name: str) -> d
         extrusion_key = f"{key}_E"
         extrusion = None
         if extrusion_key in source.arrays:
+            raw_extrusion = np.asarray(source.arrays[extrusion_key])
             extrusion = [
-                np.asarray(values[np.isfinite(values)], dtype=np.float64)
-                for values in np.asarray(source.arrays[extrusion_key])
-                if np.isfinite(values).any()
+                np.asarray(values[np.isfinite(path[:, 0])], dtype=np.float64).copy()
+                for path, values in zip(raw_paths, raw_extrusion)
+                if np.isfinite(path[:, 0]).any()
             ]
         if paths:
             material_paths.append(MaterialPaths(layer_index, material, paths, extrusion))
+    return ExternalSourceJob(
+        material_paths=material_paths,
+        travel_paths=travel_paths,
+        meta=dict(source.meta),
+    )
+
+
+def _prepend_surface_startup_travel_if_needed(
+    job: ExternalSourceJob,
+    *,
+    primeline_enabled: bool,
+) -> None:
+    """Ensure a travel-bearing mapped job starts from (0, 0) when Primeline is disabled."""
+
+    if primeline_enabled or not job.material_paths or not job.travel_paths:
+        return
+    try:
+        existing_startup = int(job.meta.get("startup_travel_count", 0) or 0)
+    except (TypeError, ValueError):
+        existing_startup = 0
+    if existing_startup > 0:
+        return
+
+    first_layer_index = min(group.layer_index for group in job.material_paths)
+    first_layer_travel = next(
+        (group for group in job.travel_paths if group.layer_index == first_layer_index),
+        None,
+    )
+    if first_layer_travel is None or not first_layer_travel.paths:
+        return
+    target = np.asarray(first_layer_travel.paths[0][0], dtype=np.float64)
+    if target.shape[0] == 6:
+        start = np.array([0.0, 0.0, target[2], 0.0, 0.0, 0.0], dtype=np.float64)
+    else:
+        start = np.array([0.0, 0.0, target[2]], dtype=np.float64)
+    if float(np.linalg.norm(target[:3] - start[:3])) <= 1e-7:
+        return
+
+    first_layer_travel.paths.insert(0, np.vstack((start, target)))
+    job.meta["startup_travel_count"] = 1
+    job.meta["preview_startup_travel_count"] = 1
+    job.meta["startup_travel_source_frame"] = "normalized_prusa"
+    motion_order = job.meta.get("motion_order")
+    if isinstance(motion_order, dict):
+        records = motion_order.get(str(first_layer_index), [])
+        if isinstance(records, list):
+            shifted = []
+            for record in records:
+                if isinstance(record, dict) and record.get("kind") == "travel":
+                    shifted.append(
+                        {
+                            **record,
+                            "index": int(record.get("index", 0)) + 1,
+                        }
+                    )
+                else:
+                    shifted.append(record)
+            motion_order[str(first_layer_index)] = shifted
+
+
+def _export_mapped_source_npz_to_core(
+    curved_source,
+    *,
+    source_path: Path,
+    core_npz_path: Path,
+    job_dir: Path,
+    core_params,
+    preview_config: SliceConfig,
+    reference_xy: tuple[float, float] | None,
+    progress,
+) -> tuple[dict[str, object], dict[str, object], Path, int]:
+    """Center a mapped ``SourceNPZ`` onto the print plane and export it through Core."""
+
+    mapped_job = _source_npz_to_external_source_job(curved_source)
+    if mapped_job.meta.get("core_input_frame") != "print_plane":
+        reference_material = (
+            "R"
+            if any(group.material == "R" and group.paths for group in mapped_job.material_paths)
+            else None
+        )
+        normalize_job_xy_origin(
+            mapped_job,
+            target_xy=(float(core_params.start_x_mm), float(core_params.start_y_mm)),
+            reference_material=reference_material,
+            reference_point="center",
+            reference_xy=reference_xy,
+        )
+        mapped_job.meta["core_input_frame"] = "print_plane"
+    _prepend_surface_startup_travel_if_needed(
+        mapped_job,
+        primeline_enabled=bool(core_params.primeline_enabled),
+    )
+
+    # Surface XYZABC paths already carry their per-point surface orientation.
+    # Keep the Core fallback pose at calibrated flat (0, 0, 0) for Primeline
+    # and startup flat travels, matching the conformal honeycomb and solid routes.
+    surface_core_params = replace(
+        core_params,
+        default_a=0.0,
+        default_b=0.0,
+        default_c=0.0,
+    )
+    _ensure_offline_planner_import_paths()
+    core_source_job = external_source_job_to_core_source_job(
+        mapped_job,
+        default_abc=surface_core_params.default_abc,
+    )
+    core_source_job.meta["core_input_frame"] = "print_plane"
+    export_runner = importlib.import_module("external_npz_preprocessor.export_runner")
+
+    def core_progress(ratio: float) -> None:
+        bounded = max(0.0, min(1.0, float(ratio)))
+        progress(
+            50 + int(bounded * 45),
+            "正在执行 path_processing_core 并写出系统 NPZ",
+        )
+
+    core_stats = export_runner.convert_source_job(
+        core_source_job,
+        source_path=source_path,
+        output_path=core_npz_path,
+        params=surface_core_params,
+        progress_callback=core_progress,
+        chunk_size=5_000_000,
+        reuse_parallel_workers=True,
+    )
+    progress(97, "正在生成共形轨迹的最终 Core 预览")
+    preview = _preview_payload_from_final_core_npz(
+        core_npz_path,
+        preview_config,
+        primeline_enabled=bool(surface_core_params.primeline_enabled),
+        primeline_origin=(
+            float(surface_core_params.primeline_x_mm),
+            float(surface_core_params.primeline_y_mm),
+        ),
+        primeline_length_mm=float(surface_core_params.primeline_length_mm),
+        build_plate_size_mm=(
+            float(surface_core_params.build_plate_x_mm),
+            float(surface_core_params.build_plate_y_mm),
+        ),
+    )
+    if preview.get("primeline_origin") is not None:
+        preview["core_overlay"] = {
+            "primeline_origin": preview["primeline_origin"],
+        }
+    is_surface = bool(
+        curved_source.meta.get("surface_mapping") is not None
+        or curved_source.meta.get("conformal_lattice_path_bridge") is not None
+        or any(
+            path.shape[1] == 6 and float(np.max(np.abs(path[:, 3:6]))) > 1e-6
+            for group in mapped_job.material_paths
+            for path in group.paths
+        )
+    )
+    download_path = _core_output_download_path(core_npz_path)
+    download_path = _materialize_core_download(
+        download_path,
+        job_dir,
+        is_surface=is_surface,
+        honeycomb_cell_size_mm=None,
+    )
+    path_count = sum(len(group.paths) for group in mapped_job.material_paths)
+    return core_stats, preview, download_path, path_count
+
+
+def _preview_payload_from_source_npz(source_bytes: bytes, source_name: str) -> dict[str, object]:
+    """Adapt a legacy mapped or conformal external NPZ to the main preview schema."""
+
+    # The mapper contract remains the authority for validation.  This adapter
+    # only removes NaN padding and forwards XYZABC to the shared Canvas view;
+    # it does not perform mapping, interpolation, or any Core processing.
+    from .surface_mapper.contracts import read_source_npz
+
+    source = read_source_npz(source_bytes, source_name=source_name)
+    source_job = _source_npz_to_external_source_job(source)
+    material_paths = source_job.material_paths
 
     slicing_meta = source.meta.get("slicing")
     resolved_config = slicing_meta.get("resolved_config", {}) if isinstance(slicing_meta, dict) else {}
@@ -4383,11 +5057,7 @@ def _preview_payload_from_source_npz(source_bytes: bytes, source_name: str) -> d
     preview = _preview_payload(
         None,
         config,
-        ExternalSourceJob(
-            material_paths=material_paths,
-            travel_paths=travel_paths,
-            meta=source.meta,
-        ),
+        source_job,
     )
     bridge = source.meta.get("conformal_lattice_path_bridge")
     if isinstance(bridge, dict):
@@ -5073,6 +5743,21 @@ def _index_html() -> str:
     }}
     .inputBand .bandGrid {{
       grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 94px 94px 140px;
+    }}
+    .inputBand .surfaceMappingRow {{
+      margin-top: var(--space-2);
+      padding-top: var(--space-2);
+      border-top: 1px dashed var(--line);
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) 120px minmax(0, 1.65fr);
+      gap: var(--space-2);
+      align-items: end;
+    }}
+    .inputBand .surfaceMappingHint {{
+      margin: 0;
+      font-size: 12px;
+      line-height: 1.45;
+      color: var(--muted);
     }}
     .sectionTitleRow {{
       display: flex;
@@ -5897,6 +6582,8 @@ def _index_html() -> str:
       .bandGrid {{ grid-template-columns: repeat(6, minmax(0, 1fr)); }}
       .inputBand .bandGrid {{ grid-template-columns: repeat(6, minmax(0, 1fr)); }}
       .inputBand .bandGrid > .fieldGroup {{ grid-column: span 3; }}
+      .inputBand .surfaceMappingRow {{ grid-template-columns: 1fr 120px; }}
+      .inputBand .surfaceMappingHint {{ grid-column: 1 / -1; }}
       .inputBand .fiberNotice,
       .inputBand .layerAdvanced {{ grid-column: 1 / -1; }}
       .kernelBand > .bandGrid > .span-3 {{ grid-column: span 3; }}
@@ -5958,6 +6645,7 @@ def _index_html() -> str:
       .panel {{ padding: var(--space-4); }}
       .bandGrid {{ grid-template-columns: 1fr; }}
       .inputBand .bandGrid {{ grid-template-columns: 1fr; }}
+      .inputBand .surfaceMappingRow {{ grid-template-columns: 1fr; }}
       .span-2, .span-3, .span-4, .span-5, .span-6, .span-8, .span-9, .span-12,
       .inputBand .bandGrid > .fieldGroup,
       .inputBand .fiberNotice,
@@ -6003,6 +6691,7 @@ def _index_html() -> str:
             <button id="coreNpzPreviewButton" class="surfaceToolButton" type="button">导入 Core NPZ</button>
             <button id="surfaceNpzPreviewButton" class="surfaceToolButton" type="button">导入曲面 NPZ</button>
             <button id="surfaceNpzCollisionButton" class="surfaceToolButton" type="button" disabled>碰撞检查</button>
+            <button id="surfaceNpzExportCoreButton" class="surfaceToolButton primary" type="button" disabled>曲面 NPZ 导出 Core</button>
           </div>
         </div>
         <div id="exportProgress" class="exportProgress" aria-live="polite">
@@ -6158,6 +6847,17 @@ def _index_html() -> str:
               </select>
             </div>
           </div>
+          <div class="surfaceMappingRow">
+            <div class="fieldGroup">
+              <label for="surfaceJsonFile" class="tooltipLabel" data-tooltip="可选。上传 graded_surface_v1.json 后，自动将当前 STL 平面切片映射到双正弦共形曲面，计算逐点 KUKA XYZABC 法向姿态并补偿 3D 挤出量，然后直接导出 Core NPZ。">共形曲面 JSON（可选，graded_surface_v1）</label>
+              <input id="surfaceJsonFile" name="surfaceJsonFile" type="file" accept=".json,application/json">
+            </div>
+            <div class="fieldGroup compactDimensionField">
+              <label for="surfaceStartLayer" class="tooltipLabel" data-tooltip="开始引入曲面变形的逻辑层号（默认 0，即首层平底、中层满曲率、顶层回平的对称过渡）。">曲面起始层</label>
+              <input id="surfaceStartLayer" name="surfaceStartLayer" type="number" min="0" step="1" placeholder="自动 (0)">
+            </div>
+            <p class="surfaceMappingHint">留空时按普通平面 STL 切片；上传 <code>graded_surface_v1.json</code> 时自动执行「平面切片 → 曲面映射与 XYZABC 姿态 → 弧长挤出补偿 → Core 导出」，同时保留 <code>curved.npz</code> 供顶部「碰撞检查」使用。</p>
+          </div>
         </div>
 
         <div class="formSection kernelBand" data-layout-band="kernel">
@@ -6212,9 +6912,19 @@ def _index_html() -> str:
                 <label for="prusaContourInfillOverlap" class="tooltipLabel" data-tooltip="填充与最内侧轮廓的重叠比例。适当搭边能避免两者之间留缝；过大可能造成局部过挤。">轮廓与填充搭边 %</label>
                 <input id="prusaContourInfillOverlap" type="number" min="0" max="99" step="0.1" value="{prusa_num('prusa_contour_infill_overlap', DEFAULT_RESIN_CONTOUR_INFILL_OVERLAP_PERCENT)}">
               </div>
+              <div class="fieldGroup">
+                <label for="prusaMinInfillLength" class="tooltipLabel" data-tooltip="仅作用于 Prusa 链路：直接舍弃名义长度小于该阈值的树脂内部填充路径并重建连续空移。设为 0 表示不舍弃。">最短填充路径 mm</label>
+                <input id="prusaMinInfillLength" type="number" min="0" step="0.1" value="{prusa_num('prusa_min_infill_length', DEFAULT_PRUSA_MIN_INFILL_PATH_LENGTH_MM)}">
+              </div>
             </div>
             <div class="prusaFeatureToggle">
               <label for="prusaMatchFirstLayerFill" class="tooltipLabel checkboxLabel" data-tooltip="用首层层高切分零件，并让各层树脂填充采用首层的填充线宽。图案和填充率按所选设置执行。"><input id="prusaMatchFirstLayerFill" type="checkbox"{prusa_checked('prusa_match_first_layer_fill', False)}> 按首层参数打印</label>
+            </div>
+            <div class="prusaFeatureToggle">
+              <label for="prusaInfillZigzagOneStroke" class="tooltipLabel checkboxLabel" data-tooltip="仅作用于 Prusa 链路的 Zigzag / 直线类填充：每个连通填充区域生成统一线宽的平行 Zigzag，并在凹弧或内孔分叉处用零挤出（dE=0）贴边路径连接成一笔画，避免内部实心层碎片与频繁回抽。"><input id="prusaInfillZigzagOneStroke" type="checkbox"{prusa_checked('prusa_infill_zigzag_one_stroke', DEFAULT_PRUSA_INFILL_ZIGZAG_ONE_STROKE)}> 树脂填充 Zigzag 一笔画（零挤出贴边）</label>
+            </div>
+            <div class="prusaFeatureToggle">
+              <label for="prusaMinTravel" class="tooltipLabel checkboxLabel" data-tooltip="仅作用于 Prusa 链路（默认开启）：在不改变实际打印路径几何的前提下，统筹规划树脂路径、纤维路径与段间 travel，使下一条路径直接在上一条路径终点附近就近衔接，走最短安全空移、不绕路。"><input id="prusaMinTravel" type="checkbox"{prusa_checked('prusa_min_travel', DEFAULT_PRUSA_MIN_TRAVEL)}> 最小travel</label>
             </div>
             <div class="prusaFeatureToggle">
               <label for="prusaStlBrimEnabled" class="tooltipLabel checkboxLabel" data-tooltip="为普通 STL 的 Prusa 切片在首层生成 Brim。"><input id="prusaStlBrimEnabled" type="checkbox"{prusa_checked('prusa_stl_brim_enabled', False)}> 打印 Prusa Brim</label>
@@ -6810,11 +7520,13 @@ def _index_html() -> str:
     const conformalSpecResult = document.getElementById('conformalSpecResult');
     const conformalDebugDownload = document.getElementById('conformalDebugDownload');
     const surfaceNpzCollisionButton = document.getElementById('surfaceNpzCollisionButton');
+    const surfaceNpzExportCoreButton = document.getElementById('surfaceNpzExportCoreButton');
     const surfaceNpzCollisionResult = document.getElementById('surfaceNpzCollisionResult');
     const surfaceNpzInput = document.getElementById('surfaceNpzInput');
     const statusEl = document.getElementById('status');
     const conformalFiberEnabled = document.getElementById('conformalFiberEnabled');
     let selectedConformalSpec = null;
+    let selectedSurfaceNpzUploadFile = null;
     let selectedLatticeDesignLabel = '蜂窝结构';
     let selectedSolidExperiment = false;
     let conformalDebugExportEnabled = false;
@@ -6870,11 +7582,12 @@ def _index_html() -> str:
         ? '已载入共形格栅 NPZ：复用主三维预览的图层、路径播放和打印头显示。'
         : '已载入映射曲面 NPZ：左键旋转，箭头尖端为当前打印点。';
       surfaceNpzCollisionButton.disabled = !collisionCheckAvailable;
+      surfaceNpzExportCoreButton.disabled = false;
       surfaceNpzCollisionResult.className = 'surfaceCollisionResult';
       surfaceNpzCollisionResult.textContent = isConformalLattice
         ? '共形格栅结构边预览不适用旧版峰值曲率碰撞检查。'
         : collisionCheckAvailable
-        ? '已就绪：可检查峰值曲率层的加热块实体碰撞。'
+        ? '已就绪：可检查峰值曲率层的加热块实体碰撞，或点击「曲面 NPZ 导出 Core」。'
         : '浏览器上传的 NPZ 仅供预览；请通过“导入曲面/共形 NPZ 预览”选择本地文件后检查。';
       drawPreview();
     }}
@@ -6889,6 +7602,8 @@ def _index_html() -> str:
       statusEl.className = 'status ok';
       statusEl.textContent = '已载入 Core NPZ：预览显示最终导出的 print 与 travel 实际采样轨迹。';
       surfaceNpzCollisionButton.disabled = true;
+      surfaceNpzExportCoreButton.disabled = true;
+      selectedSurfaceNpzUploadFile = null;
       surfaceNpzCollisionResult.className = 'surfaceCollisionResult';
       surfaceNpzCollisionResult.textContent = '当前为普通 Core NPZ 预览，不适用曲面碰撞检查。';
       drawPreview();
@@ -6901,6 +7616,7 @@ def _index_html() -> str:
         const response = await fetch('/preview-source-npz', {{ method: 'POST', body: payload }});
         const result = await response.json();
         if (!response.ok || !result.ok) throw new Error(result.error || '曲面 NPZ 预览载入失败');
+        selectedSurfaceNpzUploadFile = file;
         applyMappedSurfacePreview(result.preview, file.name, false);
       }} catch (error) {{
         statusEl.className = 'status error';
@@ -6917,13 +7633,58 @@ def _index_html() -> str:
         const response = await fetch('/choose-surface-npz-preview', {{ method: 'POST' }});
         const result = await response.json();
         if (!response.ok || !result.ok) throw new Error(result.error || '曲面 NPZ 选择失败');
-        if (!result.cancelled) applyMappedSurfacePreview(result.preview, result.file_name, result.collision_check_available === true);
+        if (!result.cancelled) {{
+          selectedSurfaceNpzUploadFile = null;
+          applyMappedSurfacePreview(result.preview, result.file_name, result.collision_check_available === true);
+        }}
       }} catch (error) {{
         statusEl.className = 'status error';
         statusEl.textContent = '无法选择曲面 NPZ：' + error.message;
       }} finally {{
         surfaceNpzPreviewButton.disabled = false;
         surfaceNpzPreviewButton.textContent = originalLabel;
+      }}
+    }});
+    surfaceNpzExportCoreButton.addEventListener('click', async () => {{
+      const originalLabel = surfaceNpzExportCoreButton.textContent;
+      surfaceNpzExportCoreButton.disabled = true;
+      surfaceNpzExportCoreButton.textContent = '正在导出 Core…';
+      statusEl.className = 'status';
+      statusEl.textContent = '正在将当前映射曲面 NPZ 送入 Core 导出…';
+      downloadEl.className = 'download';
+      updateExportProgress({{ progress: 0, message: '正在提交映射曲面 NPZ 导出 Core 任务', elapsed_s: 0 }});
+      try {{
+        const formData = new FormData();
+        if (selectedSurfaceNpzUploadFile) {{
+          formData.append('source_npz', selectedSurfaceNpzUploadFile, selectedSurfaceNpzUploadFile.name);
+        }}
+        appendCurrentCoreSettings(formData);
+        const response = await fetch('/export-surface-npz-core', {{ method: 'POST', body: formData }});
+        const queued = await response.json();
+        if (!response.ok || !queued.ok) throw new Error(queued.error || '映射曲面 NPZ 导出提交失败');
+        const result = await waitForSliceJob(queued.job_id);
+        layersEl.textContent = result.layers;
+        outputNameEl.textContent = result.filename;
+        executedInfillPatternEl.textContent = result.effective_infill_pattern || '映射曲面 NPZ 轨迹';
+        previewData = result.preview;
+        updatePreviewLineWidthValue();
+        configureViewer();
+        drawPreview();
+        downloadEl.href = result.download_url;
+        downloadEl.textContent = '下载 ' + result.filename;
+        downloadEl.className = 'download visible';
+        statusEl.className = 'status ok';
+        statusEl.textContent = '完成：映射曲面 NPZ 已按当前 Core 工艺参数导出（预览：最终导出 NPZ）。';
+        const coreSeconds = Number(result.core_export_seconds);
+        if (Number.isFinite(coreSeconds)) {{
+          exportElapsedEl.textContent = 'core 最终 NPZ 处理耗时 ' + coreSeconds.toFixed(1) + ' 秒';
+        }}
+      }} catch (error) {{
+        statusEl.className = 'status error';
+        statusEl.textContent = '映射曲面 NPZ 导出 Core 失败：' + error.message;
+      }} finally {{
+        surfaceNpzExportCoreButton.disabled = false;
+        surfaceNpzExportCoreButton.textContent = originalLabel;
       }}
     }});
     async function inspectConformalSpec(file) {{
@@ -7224,6 +7985,8 @@ def _index_html() -> str:
     const printSizeLabel = document.getElementById('printSizeLabel');
     const stlFileInput = document.getElementById('stlFile');
     const fiberJsonInput = document.getElementById('fiberJsonFile');
+    const surfaceJsonInput = document.getElementById('surfaceJsonFile');
+    const surfaceStartLayerInput = document.getElementById('surfaceStartLayer');
     const fiberNotice = document.getElementById('fiberNotice');
     const showLayerOverlayInput = document.getElementById('showLayerOverlay');
     const surfaceCurvatureTextCache = new WeakMap();
@@ -7402,11 +8165,14 @@ def _index_html() -> str:
       ['prusaXySizeCompensation', 'prusa_xy_size_compensation'],
       ['prusaElephantFootCompensation', 'prusa_elephant_foot_compensation'],
       ['prusaInfillAnchor', 'prusa_infill_anchor'], ['prusaInfillAnchorMax', 'prusa_infill_anchor_max'],
-      ['prusaAvoidCrossingMaxDetour', 'prusa_avoid_crossing_max_detour']
+      ['prusaAvoidCrossingMaxDetour', 'prusa_avoid_crossing_max_detour'],
+      ['prusaMinInfillLength', 'prusa_min_infill_length']
     ];
     const prusaBooleanSettings = [
       ['prusaPrintPerimeters', 'prusa_print_perimeters'], ['prusaRaftEnabled', 'prusa_raft_enabled'],
       ['prusaMatchFirstLayerFill', 'prusa_match_first_layer_fill'],
+      ['prusaInfillZigzagOneStroke', 'prusa_infill_zigzag_one_stroke'],
+      ['prusaMinTravel', 'prusa_min_travel'],
       ['prusaRaftAutoContact', 'prusa_raft_auto_contact'],
       ['prusaGapFillEnabled', 'prusa_gap_fill_enabled'],
       ['prusaBrimEnabled', 'prusa_brim_enabled'], ['prusaBrimOneStroke', 'prusa_brim_one_stroke'],
@@ -8130,6 +8896,7 @@ def _index_html() -> str:
       event.preventDefault();
       const file = stlFileInput.files[0];
       const fiberFile = fiberJsonInput.files[0];
+      const surfaceFile = surfaceJsonInput.files[0];
       if (!file) return;
 
       button.disabled = true;
@@ -8142,6 +8909,11 @@ def _index_html() -> str:
       const formData = new FormData();
       formData.append('stl_file', file, file.name);
       if (fiberFile) formData.append('fiber_json', fiberFile, fiberFile.name);
+      if (surfaceFile) {{
+        formData.append('surface_json', surfaceFile, surfaceFile.name);
+        const startLayerRaw = surfaceStartLayerInput.value.trim();
+        if (startLayerRaw !== '') formData.append('surface_start_layer', startLayerRaw);
+      }}
       formData.append('filename', file.name);
       formData.append('layer_height', document.getElementById('layerHeight').value);
       formData.append('first_layer_height', document.getElementById('firstLayerHeight').value);
@@ -8192,9 +8964,12 @@ def _index_html() -> str:
         formData.append('prusa_match_first_layer_fill', String(
           prusaMatchFirstLayerFillInput.checked && !prusaMatchFirstLayerFillInput.disabled
         ));
+        formData.append('prusa_infill_zigzag_one_stroke', document.getElementById('prusaInfillZigzagOneStroke').checked ? 'true' : 'false');
+        formData.append('prusa_min_travel', document.getElementById('prusaMinTravel').checked ? 'true' : 'false');
         formData.append('prusa_infill_pattern', document.getElementById('prusaInfillPattern').value);
         formData.append('prusa_infill_density', document.getElementById('prusaInfillDensity').value);
         formData.append('prusa_contour_infill_overlap', document.getElementById('prusaContourInfillOverlap').value);
+        formData.append('prusa_min_infill_length', document.getElementById('prusaMinInfillLength').value);
         formData.append('prusa_raft_enabled', prusaRaftEnabledInput.checked ? 'true' : 'false');
         formData.append('prusa_raft_layers', document.getElementById('prusaRaftLayers').value);
         formData.append('prusa_raft_expansion', document.getElementById('prusaRaftExpansion').value);
@@ -8295,6 +9070,22 @@ def _index_html() -> str:
         const previewLabel = result.preview?.preview_source === 'final_core_npz'
           ? '完成（预览：最终导出 NPZ）。'
           : '完成。';
+        const mappingInfo = result.surface_mapping;
+        if (mappingInfo) {{
+          selectedSurfaceNpzUploadFile = null;
+          surfaceNpzCollisionButton.disabled = !result.collision_check_available;
+          surfaceNpzExportCoreButton.disabled = false;
+          const zBounds = Array.isArray(mappingInfo.mapped_z_bounds_mm) ? mappingInfo.mapped_z_bounds_mm : null;
+          const zText = zBounds && zBounds.length === 2
+            ? `Z 范围 ${{Number(zBounds[0]).toFixed(2)}}–${{Number(zBounds[1]).toFixed(2)}} mm`
+            : '';
+          const peaks = Array.isArray(mappingInfo.peak_layers) && mappingInfo.peak_layers.length
+            ? `峰值层 ${{mappingInfo.peak_layers.join('、')}}`
+            : '';
+          const details = [peaks, zText].filter(Boolean).join('，');
+          surfaceNpzCollisionResult.className = 'surfaceCollisionResult ok';
+          surfaceNpzCollisionResult.textContent = `已完成共形曲面映射（${{details || 'surface_mapping_v1'}}）；已保存 ${{result.mapped_surface_npz_filename || 'curved.npz'}}，可直接点击「碰撞检查」。`;
+        }}
         statusEl.textContent = result.recommendation?.message
           ? previewLabel + result.recommendation.message
           : previewLabel;

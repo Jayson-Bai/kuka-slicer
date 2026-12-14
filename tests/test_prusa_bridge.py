@@ -201,6 +201,60 @@ def test_native_bridge_accepts_advanced_geometry_and_path_controls() -> None:
     assert result["layers"]
 
 
+@pytest.mark.parametrize("match_first_layer_fill", [False, True])
+def test_native_bridge_aligns_first_layer_width_with_line_width(match_first_layer_fill: bool) -> None:
+    """Layer 0 must use line_width instead of Prusa's 200% * first_layer_height default."""
+
+    bridge = importlib.import_module("kuka_slicer.prusa_bridge")
+    native = bridge.require_native()
+    vertices = np.asarray(
+        [
+            [0.0, 0.0, 0.0], [30.0, 0.0, 0.0], [30.0, 40.0, 0.0], [0.0, 40.0, 0.0],
+            [0.0, 0.0, 1.5], [30.0, 0.0, 1.5], [30.0, 40.0, 1.5], [0.0, 40.0, 1.5],
+        ],
+        dtype=np.float32,
+    )
+    faces = np.asarray(
+        [
+            [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+            [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5],
+            [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7],
+        ],
+        dtype=np.int32,
+    )
+    result = native.slice_print_paths(
+        vertices,
+        faces,
+        layer_height=0.5,
+        first_layer_height=0.5,
+        line_width=2.0,
+        perimeter_count=1,
+        infill_density=100.0,
+        infill_pattern="rectilinear",
+        fill_angle_schedule=[90.0],
+        perimeter_infill_overlap=10.0,
+        perimeter_generator="classic",
+        gap_fill_enabled=False,
+        brim_enabled=True,
+        brim_width=6.0,
+        match_first_layer_fill=match_first_layer_fill,
+    )
+    layer0 = result["layers"][0]
+    expected_rate = ((2.0 - 0.5) * 0.5 + np.pi * 0.25**2) / (np.pi * (1.75 / 2.0) ** 2)
+    perim_idx = layer0["roles"].index("outer_contour")
+    perim_pts = np.asarray(layer0["paths"][perim_idx], dtype=np.float64)
+    perim_e = np.asarray(layer0["extrusion"][perim_idx], dtype=np.float64)
+    perim_len = float(np.linalg.norm(np.diff(perim_pts[:, :2], axis=0), axis=1).sum())
+    assert (perim_e[-1] - perim_e[0]) / perim_len == pytest.approx(expected_rate, rel=0.02)
+    # 2.0 mm perimeter centerline is inset 1.0 mm from the 30x40 box boundary (not 0.5 mm).
+    assert float(perim_pts[:, 0].max() - perim_pts[:, 0].min()) == pytest.approx(28.0, abs=0.05)
+    brim_idx = layer0["roles"].index("brim")
+    brim_pts = np.asarray(layer0["paths"][brim_idx], dtype=np.float64)
+    brim_e = np.asarray(layer0["extrusion"][brim_idx], dtype=np.float64)
+    brim_len = float(np.linalg.norm(np.diff(brim_pts[:, :2], axis=0), axis=1).sum())
+    assert (brim_e[-1] - brim_e[0]) / brim_len == pytest.approx(expected_rate, rel=0.02)
+
+
 def _hollow_box_triangles() -> np.ndarray:
     """Return a 10×10×1 rectangular tube with a 4×4 through-hole."""
 

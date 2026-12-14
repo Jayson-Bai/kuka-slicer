@@ -15,6 +15,8 @@ import numpy as np
 
 from .honeycomb_pathing import HoleSafeTravelRouter, solid_geometry_at_z
 from .prusa_contour_travel import route_prusa_contour_travels
+from .prusa_short_infill import filter_short_prusa_infill_source_job
+from .prusa_zigzag_one_stroke import apply_prusa_infill_zigzag_one_stroke_source_job
 from .slicer import (
     SliceConfig,
     _connect_brim_paths_one_stroke,
@@ -34,7 +36,15 @@ _TERMINAL_LOOP_MAX_RADIUS_MM = 0.5
 _TERMINAL_LOOP_MAX_SUFFIX_POINTS = 12
 
 
-def apply_legacy_resin_optimization(job, planning_mesh: Mesh, config: SliceConfig):
+def apply_legacy_resin_optimization(
+    job,
+    planning_mesh: Mesh,
+    config: SliceConfig,
+    *,
+    native_gcode: bytes | str | None = None,
+    gcode_z_translation_mm: float = 0.0,
+    after_resin_layer_end_xy=None,
+):
     """Return a SourceJob with narrow, G-code-local resin cleanup applied.
 
     ``planning_mesh`` must use the same oriented, placement-restored frame as
@@ -56,75 +66,128 @@ def apply_legacy_resin_optimization(job, planning_mesh: Mesh, config: SliceConfi
     SourceJob = source_npz.SourceJob
     TravelPath = source_npz.TravelPath
 
-    roles_by_layer = job.meta.get("path_roles", {}).get("R", {})
-    original_order = job.meta.get("motion_order", {})
+    working_job = job
+    brim_changed_layers: list[int] = []
+    pre_roles = working_job.meta.get("path_roles", {}).get("R", {})
+    pre_order = working_job.meta.get("motion_order", {})
+    # Merge one-stroke Brim BEFORE single-stroke zigzag so Layer 0 perimeter
+    # and infill seams anchor to the merged Brim endpoint (matching prusa_backend).
+    if config.brim_one_stroke and isinstance(pre_roles, dict) and isinstance(pre_order, dict):
+        brim_layers = []
+        updated_pre_roles = dict(pre_roles)
+        updated_pre_order = dict(pre_order)
+        for layer in working_job.layers:
+            roles = pre_roles.get(str(layer.index), [])
+            motions = pre_order.get(str(layer.index), [])
+            if isinstance(roles, list) and isinstance(motions, list):
+                brim_result = _optimize_brim_layer(
+                    layer,
+                    roles,
+                    motions,
+                    config,
+                    LayerPaths=LayerPaths,
+                    MaterialPath=MaterialPath,
+                )
+                if brim_result is not None:
+                    b_layer, b_roles, b_motions = brim_result
+                    brim_layers.append(b_layer)
+                    updated_pre_roles[str(layer.index)] = b_roles
+                    updated_pre_order[str(layer.index)] = b_motions
+                    brim_changed_layers.append(layer.index)
+                    continue
+            brim_layers.append(layer)
+        if brim_changed_layers:
+            meta = dict(working_job.meta)
+            meta["path_roles"] = {
+                **dict(working_job.meta.get("path_roles", {})),
+                "R": updated_pre_roles,
+            }
+            meta["motion_order"] = updated_pre_order
+            working_job = SourceJob(meta=meta, layers=brim_layers)
+
+    zigzag_replaced_layers: set[int] = set()
+    if not config.honeycomb_pathing.enabled and config.prusa_geometry.infill_zigzag_one_stroke:
+        working_job = apply_prusa_infill_zigzag_one_stroke_source_job(
+            working_job,
+            planning_mesh,
+            config,
+            native_gcode=native_gcode,
+            gcode_z_translation_mm=gcode_z_translation_mm,
+            after_resin_layer_end_xy=after_resin_layer_end_xy,
+        )
+        zz_meta = working_job.meta.get("prusa_infill_zigzag_one_stroke")
+        if isinstance(zz_meta, dict):
+            zigzag_replaced_layers = {
+                int(idx) for idx in zz_meta.get("changed_layers", [])
+            }
+
+    roles_by_layer = working_job.meta.get("path_roles", {}).get("R", {})
+    original_order = working_job.meta.get("motion_order", {})
     if not isinstance(roles_by_layer, dict) or not isinstance(original_order, dict):
-        return route_prusa_contour_travels(job, planning_mesh, config)
+        return route_prusa_contour_travels(
+            working_job,
+            planning_mesh,
+            config,
+            after_resin_layer_end_xy=after_resin_layer_end_xy,
+        )
 
     updated_layers = []
     updated_order = dict(original_order)
-    changed_layers: list[int] = []
-    brim_changed_layers: list[int] = []
     terminal_loop_trim_layers: list[int] = []
-    for layer in job.layers:
+    for layer in working_job.layers:
         roles = roles_by_layer.get(str(layer.index), [])
         motions = original_order.get(str(layer.index), [])
-        if not isinstance(roles, list) or not isinstance(motions, list):
+        if (
+            layer.index in zigzag_replaced_layers
+            or not isinstance(roles, list)
+            or not isinstance(motions, list)
+        ):
             updated_layers.append(layer)
             continue
-        candidate_layer = layer
-        candidate_roles = roles
-        candidate_motions = motions
-        changed = False
-        if config.brim_one_stroke:
-            brim_result = _optimize_brim_layer(
-                candidate_layer,
-                candidate_roles,
-                candidate_motions,
-                config,
-                LayerPaths=LayerPaths,
-                MaterialPath=MaterialPath,
-            )
-            if brim_result is not None:
-                candidate_layer, candidate_roles, candidate_motions = brim_result
-                changed = True
-                brim_changed_layers.append(layer.index)
         trim_result = _trim_terminal_infill_loops(
-            candidate_layer,
-            candidate_roles,
-            candidate_motions,
+            layer,
+            roles,
+            motions,
             planning_mesh,
             config,
             LayerPaths=LayerPaths,
             MaterialPath=MaterialPath,
             TravelPath=TravelPath,
         )
-        if trim_result is not None:
-            candidate_layer, candidate_motions = trim_result
-            changed = True
-            terminal_loop_trim_layers.append(layer.index)
-        if not changed:
+        if trim_result is None:
             updated_layers.append(layer)
             continue
+        candidate_layer, candidate_motions = trim_result
         updated_layers.append(candidate_layer)
-        roles_by_layer = dict(roles_by_layer)
-        roles_by_layer[str(layer.index)] = candidate_roles
         updated_order[str(layer.index)] = candidate_motions
-        changed_layers.append(layer.index)
+        terminal_loop_trim_layers.append(layer.index)
 
-    if not changed_layers:
-        return route_prusa_contour_travels(job, planning_mesh, config)
-    meta = dict(job.meta)
-    meta["path_roles"] = {**dict(job.meta.get("path_roles", {})), "R": roles_by_layer}
-    meta["motion_order"] = updated_order
-    meta["resin_source"] = "prusa_gcode_legacy_postprocess"
-    meta["legacy_resin_optimized_layers"] = changed_layers
-    meta["legacy_brim_optimized_layers"] = brim_changed_layers
-    meta["prusa_terminal_infill_loop_trim_layers"] = terminal_loop_trim_layers
+    changed_layers = sorted(set(brim_changed_layers) | set(terminal_loop_trim_layers))
+    if changed_layers:
+        meta = dict(working_job.meta)
+        meta["path_roles"] = {**dict(working_job.meta.get("path_roles", {})), "R": roles_by_layer}
+        meta["motion_order"] = updated_order
+        meta["resin_source"] = "prusa_gcode_legacy_postprocess"
+        meta["legacy_resin_optimized_layers"] = changed_layers
+        meta["legacy_brim_optimized_layers"] = brim_changed_layers
+        meta["prusa_terminal_infill_loop_trim_layers"] = terminal_loop_trim_layers
+        result_job = SourceJob(meta=meta, layers=updated_layers)
+    else:
+        result_job = working_job
+
+    if not config.honeycomb_pathing.enabled:
+        result_job = filter_short_prusa_infill_source_job(
+            result_job,
+            planning_mesh,
+            min_length_mm=float(config.prusa_geometry.min_infill_path_length_mm),
+            line_width=float(config.line_width),
+            tolerance=float(config.tolerance),
+        )
     return route_prusa_contour_travels(
-        SourceJob(meta=meta, layers=updated_layers),
+        result_job,
         planning_mesh,
         config,
+        after_resin_layer_end_xy=after_resin_layer_end_xy,
     )
 
 

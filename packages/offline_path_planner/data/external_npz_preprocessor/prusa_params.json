@@ -24,8 +24,8 @@
     "prusa_raft_contact_layer_height": 0.9,
     "prusa_raft_contact_density": 60.0,
     "prusa_raft_contact_extrusion_width": 1.2,
-    "prusa_perimeter_generator": "arachne",
-    "prusa_gap_fill_enabled": true,
+    "prusa_perimeter_generator": "classic",
+    "prusa_gap_fill_enabled": false,
     "prusa_external_perimeter_width": null,
     "prusa_perimeter_width": null,
     "prusa_infill_width": null,
@@ -42,12 +42,15 @@
     "prusa_brim_one_stroke": true,
     "honeycomb_centerline_enabled": false,
     "honeycomb_topology": "macro_partition_zero_e",
-    "prusa_stl_brim_width": 5.0,
+    "prusa_stl_brim_width": 15.0,
     "prusa_stl_brim_separation": 0.0,
     "prusa_stl_brim_enabled": false,
-    "prusa_stl_brim_one_stroke": false,
+    "prusa_stl_brim_one_stroke": true,
     "prusa_stl_brim_type": "outer_only",
     "prusa_match_first_layer_fill": true,
-    "prusa_fiber_on_first_resin_layer": true
+    "prusa_fiber_on_first_resin_layer": true,
+    "prusa_min_infill_length": 3.0,
+    "prusa_infill_zigzag_one_stroke": true,
+    "prusa_min_travel": true
   }
 }

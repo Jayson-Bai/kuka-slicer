@@ -440,3 +440,277 @@ def test_first_layer_material_speeds_are_applied_to_move_commands():
     )
 
     assert [move.feedrate for move in _print_moves(commands)] == [120.0, 180.0]
+
+
+def test_fiber_retract_and_prime_precede_approach_travel_while_resin_stays_after_travel():
+    job = SourceJob(
+        meta={},
+        layers=[
+            LayerPaths(
+                index=0,
+                resin_paths=[_path("R", [[0, 0, 0.5], [10, 0, 0.5]])],
+                fiber_paths=[
+                    _path("F", [[20, 5, 0.6], [30, 5, 0.6]]),
+                    _path("F", [[40, 5, 0.6], [50, 5, 0.6]]),
+                ],
+            ),
+            LayerPaths(
+                index=1,
+                resin_paths=[_path("R", [[0, 0, 1.0], [10, 0, 1.0]])],
+                fiber_paths=[_path("F", [[25, 8, 1.1], [35, 8, 1.1]])],
+            ),
+        ],
+    )
+    params = ProcessParams(
+        primeline_enabled=False,
+        start_x_mm=0.0,
+        start_y_mm=0.0,
+        prime_settle_s=0.5,
+        resin=ResinProcessParams(prime_length_mm=5.0, retract_length_mm=4.0),
+        fiber=FiberProcessParams(prime_length_mm=12.0, retract_length_mm=10.0),
+    )
+    commands = source_job_to_parsed_commands(job, params)
+
+    print_indices = [
+        index
+        for index, cmd in enumerate(commands)
+        if isinstance(cmd, MoveCommand) and cmd.type == "PRINT"
+    ]
+    assert [commands[idx].subtype for idx in print_indices] == [
+        "RESIN_PRINT",
+        "FIBER_PRINT",
+        "FIBER_PRINT",
+        "RESIN_PRINT",
+        "FIBER_PRINT",
+    ]
+
+    # Resin on layer 1 keeps travel -> prime -> prime_settle -> RESIN_PRINT.
+    r1_slice = commands[print_indices[2] + 1 : print_indices[3]]
+    r1_travel = max(
+        i for i, cmd in enumerate(r1_slice)
+        if isinstance(cmd, MoveCommand) and cmd.type == "TRAVEL"
+    )
+    r1_prime = next(
+        i for i, cmd in enumerate(r1_slice)
+        if isinstance(cmd, ExtrudeWait) and cmd.raw == "external_npz_prime"
+    )
+    assert r1_travel < r1_prime
+
+    # Layer 0 first fiber: T0 -> G92 E0 -> prepare/initial_retract -> prime ->
+    # prime_settle -> print_reset -> anchor -> TRAVEL(E=0) -> FIBER_PRINT.
+    f0_wipe = next(
+        index
+        for index, cmd in enumerate(commands[: print_indices[1]])
+        if isinstance(cmd, MoveCommand) and cmd.raw == "external_npz_resin_layer_end_wipe"
+    )
+    f0_slice = commands[f0_wipe + 1 : print_indices[1]]
+    assert [cmd.raw for cmd in f0_slice] == [
+        "T0",
+        "G92 E0",
+        "external_npz_fiber_prepare_reset",
+        "external_npz_reset_anchor",
+        "external_npz_fiber_initial_retract",
+        "external_npz_fiber_prime_reset",
+        "external_npz_reset_anchor",
+        "external_npz_prime",
+        "external_npz_prime_settle",
+        "external_npz_fiber_print_reset",
+        "external_npz_reset_anchor",
+        "external_npz_travel",
+    ]
+    assert f0_slice[-1].type == "TRAVEL"
+    assert f0_slice[-1].e_val == pytest.approx(0.0)
+    assert f0_slice[-1].delta_e == pytest.approx(0.0)
+    for cmd in f0_slice:
+        if isinstance(cmd, ResetECommand):
+            assert cmd.pose == commands[f0_wipe].pos
+
+    # Layer 0 second fiber: TRAVEL goes straight into FIBER_PRINT with no extra UI prime/retract.
+    assert commands[print_indices[2] - 1].type == "TRAVEL"
+    assert not any(
+        isinstance(cmd, ExtrudeWait)
+        and cmd.raw in ("external_npz_prime", "external_npz_fiber_initial_retract")
+        for cmd in commands[print_indices[1] + 1 : print_indices[2]]
+    )
+
+    # Layer 1 first fiber: prime executes before travel, with no second initial retract.
+    f2_wipe = next(
+        index
+        for index in range(print_indices[3] + 1, print_indices[4])
+        if isinstance(commands[index], MoveCommand)
+        and commands[index].raw == "external_npz_resin_layer_end_wipe"
+    )
+    f2_slice = commands[f2_wipe + 1 : print_indices[4]]
+    assert [cmd.raw for cmd in f2_slice] == [
+        "T0",
+        "G92 E0",
+        "external_npz_fiber_prime_reset",
+        "external_npz_reset_anchor",
+        "external_npz_prime",
+        "external_npz_prime_settle",
+        "external_npz_fiber_print_reset",
+        "external_npz_reset_anchor",
+        "external_npz_travel",
+    ]
+    assert f2_slice[-1].e_val == pytest.approx(0.0)
+
+
+def test_consecutive_fiber_only_layers_prepare_and_prime_before_travel():
+    job = SourceJob(
+        meta={},
+        layers=[
+            LayerPaths(index=0, fiber_paths=[_path("F", [[10, 0, 0.6], [20, 0, 0.6]])]),
+            LayerPaths(index=1, fiber_paths=[_path("F", [[30, 5, 0.8], [40, 5, 0.8]])]),
+        ],
+    )
+    params = ProcessParams(
+        primeline_enabled=False,
+        start_x_mm=10.0,
+        start_y_mm=10.0,
+        prime_settle_s=0.2,
+        fiber=FiberProcessParams(prime_length_mm=12.0, retract_length_mm=10.0),
+    )
+    commands = source_job_to_parsed_commands(job, params)
+    print_indices = [
+        index
+        for index, cmd in enumerate(commands)
+        if isinstance(cmd, MoveCommand) and cmd.type == "PRINT"
+    ]
+    assert len(print_indices) == 2
+
+    # First fiber in a fiber-only job: T0, initial retract, prepare retract, prime,
+    # settle, and print reset all complete before external_npz_start_xy_travel.
+    t0_index = next(i for i, cmd in enumerate(commands) if isinstance(cmd, ToolChangeCommand))
+    f0_slice = commands[t0_index : print_indices[0]]
+    assert [cmd.raw for cmd in f0_slice] == [
+        "T0",
+        "G92 E0",
+        "external_npz_retract",
+        "external_npz_fiber_prepare_reset",
+        "external_npz_reset_anchor",
+        "external_npz_fiber_initial_retract",
+        "external_npz_fiber_prime_reset",
+        "external_npz_reset_anchor",
+        "external_npz_prime",
+        "external_npz_prime_settle",
+        "external_npz_fiber_print_reset",
+        "external_npz_reset_anchor",
+        "external_npz_start_xy_travel",
+    ]
+    for cmd in f0_slice:
+        if isinstance(cmd, ResetECommand):
+            assert (cmd.pose.x, cmd.pose.y, cmd.pose.z) == pytest.approx((0.0, 0.0, 0.6))
+
+    # Second fiber-only layer (no tool change): prime completes before external_npz_travel.
+    f0_end_reset = max(
+        index
+        for index in range(print_indices[0] + 1, print_indices[1])
+        if isinstance(commands[index], ResetECommand)
+        and commands[index].raw == "external_npz_path_reset"
+    )
+    f1_slice = commands[f0_end_reset + 2 : print_indices[1]]
+    assert [cmd.raw for cmd in f1_slice] == [
+        "external_npz_fiber_prime_reset",
+        "external_npz_reset_anchor",
+        "external_npz_prime",
+        "external_npz_prime_settle",
+        "external_npz_fiber_print_reset",
+        "external_npz_reset_anchor",
+        "external_npz_travel",
+    ]
+
+
+def test_fiber_first_job_defers_explicit_startup_travel_and_keeps_layers_monotonic():
+    startup = TravelPath(
+        order=0,
+        points=np.asarray(
+            [
+                [0.0, 0.0, 0.5, 0.0, 0.0, 0.0],
+                [15.0, 20.0, 0.5, 0.0, 0.0, 0.0],
+            ],
+            dtype=np.float64,
+        ),
+    )
+    job = SourceJob(
+        meta={
+            "startup_travel_count": 1,
+            "startup_travel_source_frame": "normalized_prusa",
+        },
+        layers=[
+            LayerPaths(index=0, travel_paths=[startup]),
+            LayerPaths(index=1, fiber_paths=[_path("F", [[15, 20, 0.5], [25, 20, 0.5]])]),
+        ],
+    )
+    params = ProcessParams(
+        primeline_enabled=False,
+        start_x_mm=15.0,
+        start_y_mm=20.0,
+        prime_settle_s=0.0,
+        fiber=FiberProcessParams(prime_length_mm=8.0, retract_length_mm=6.0),
+    )
+    commands = source_job_to_parsed_commands(job, params)
+
+    startup_idx = next(
+        i for i, cmd in enumerate(commands)
+        if isinstance(cmd, MoveCommand) and cmd.raw == "external_npz_start_xy_travel"
+    )
+    print_idx = next(
+        i for i, cmd in enumerate(commands)
+        if isinstance(cmd, MoveCommand) and cmd.type == "PRINT"
+    )
+    prime_idx = next(
+        i for i, cmd in enumerate(commands)
+        if isinstance(cmd, ExtrudeWait) and cmd.raw == "external_npz_prime"
+    )
+    assert prime_idx < startup_idx == print_idx - 1
+    layers = [int(getattr(cmd, "layer", 0) or 0) for cmd in commands]
+    assert layers == sorted(layers)
+
+
+def test_resin_extrusion_scale_and_override_apply_to_prusa_source_e_without_double_scaling_conformal():
+    prusa_job = SourceJob(
+        meta={"slicing": {"slicing_kernel": "prusa", "line_width": 2.0, "layer_height": 0.5}},
+        layers=[
+            LayerPaths(
+                index=0,
+                resin_paths=[
+                    _path(
+                        "R",
+                        [[0, 0, 0.5], [10, 0, 0.5], [10, 2, 0.5], [0, 2, 0.5]],
+                        extrusion=[10.0, 14.0, 14.0, 20.0],
+                    )
+                ],
+            )
+        ],
+    )
+    scaled_cmds = source_job_to_parsed_commands(
+        prusa_job,
+        ProcessParams(
+            primeline_enabled=False,
+            resin=ResinProcessParams(extrusion_scale=1.25),
+        ),
+    )
+    assert [m.delta_e for m in _print_moves(scaled_cmds)] == pytest.approx([5.0, 0.0, 7.5])
+
+    prusa_nom = ((2.0 - 0.5) * 0.5 + np.pi * 0.25**2) / (np.pi * (1.75 / 2.0) ** 2)
+    override_cmds = source_job_to_parsed_commands(
+        prusa_job,
+        ProcessParams(
+            primeline_enabled=False,
+            resin=ResinProcessParams(e_per_mm_override=prusa_nom * 1.5),
+        ),
+    )
+    assert [m.delta_e for m in _print_moves(override_cmds)] == pytest.approx([6.0, 0.0, 9.0])
+
+    conformal_job = SourceJob(
+        meta={"conformal_lattice_path_bridge": {"job_kind": "conformal_honeycomb"}},
+        layers=prusa_job.layers,
+    )
+    conformal_cmds = source_job_to_parsed_commands(
+        conformal_job,
+        ProcessParams(
+            primeline_enabled=False,
+            resin=ResinProcessParams(extrusion_scale=1.25),
+        ),
+    )
+    assert [m.delta_e for m in _print_moves(conformal_cmds)] == pytest.approx([4.0, 0.0, 6.0])

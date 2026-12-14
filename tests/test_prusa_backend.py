@@ -107,7 +107,7 @@ def test_prusa_backend_preserves_native_deposit_and_travel_motion_order(monkeypa
                         "z": 10.5,
                         "paths": [
                             [[10.0, 10.0, 10.5], [12.0, 10.0, 10.5]],
-                            [[14.0, 10.0, 10.5], [16.0, 10.0, 10.5]],
+                            [[14.0, 10.0, 10.5], [18.0, 10.0, 10.5]],
                         ],
                         "extrusion": [[0.0, 1.0], [1.0, 2.0]],
                         "roles": ["outer_contour", "infill"],

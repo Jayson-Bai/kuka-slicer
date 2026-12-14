@@ -158,7 +158,8 @@ def test_mapper_preview_and_web_shell_expose_the_separate_mapping_controls(tmp_p
     payload = mapping_preview_payload(source, _target(), SurfaceMappingPlan(LayerProgression(0, 3)))
 
     assert payload["plan"]["alpha_by_layer"] == {0: 0.0, 1: 1.0, 2: 1.0, 3: 0.0}
-    assert payload["result"]["extrusion"]["status"] == "arc_length_ratio_compensated"
+    assert payload["result"]["extrusion"]["status"] == "local_layer_thickness_compensated"
+    assert payload["result"]["extrusion"]["format"] == "local_layer_thickness_v1"
     html = surface_mapper_html()
     assert 'data-mapping-mode="legacy"' in html
     assert "Legacy：surface_mapping_v1" in html
@@ -283,7 +284,9 @@ def test_mapper_http_api_imports_previews_and_exports_without_writing_server_fil
     assert preview["plan"]["alpha_by_layer"] == {"0": 0.0, "1": 1.0, "2": 1.0, "3": 0.0}
     exported_source = read_source_npz(exported)
     assert exported_source.meta["surface_mapping"]["format"] == "surface_mapping_v1"
-    assert exported_source.meta["surface_mapping"]["extrusion"] == "arc_length_ratio_compensated"
+    assert exported_source.meta["surface_mapping"]["extrusion"] == "local_layer_thickness_compensated"
+    assert exported_source.meta["extrusion_compensation"]["format"] == "local_layer_thickness_v1"
+    assert exported_source.meta["core_processing"]["source_e_profile_mode"] == "piecewise_preserve_v1"
     assert exported_source.meta["extrusion_compensation"]["replaced_arrays"] == ["layer_0001_R_E"]
     assert exported_source.arrays["layer_0001_R_E"][0, 1] > source.arrays["layer_0001_R_E"][0, 1]
 

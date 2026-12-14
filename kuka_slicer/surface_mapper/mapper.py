@@ -87,7 +87,8 @@ def map_source_job(source: SourceNPZ, target: SurfaceTarget, plan: SurfaceMappin
         "target_source_sha256": target.source_sha256,
         "progression": {
             "basis": "logical_layer_index",
-            "mode": "symmetric_flat_curved_flat",
+            "mode": plan.progression.mode,
+            **({"flat_layers": plan.progression.flat_layers, "full_curvature_layers": plan.progression.full_curvature_layers} if plan.progression.mode == "flat_to_curved" else {}),
             "surface_start_layer": plan.progression.surface_start_layer,
             "surface_return_layer": plan.progression.surface_return_layer,
             "peak_layers": list(plan.progression.peak_layers),

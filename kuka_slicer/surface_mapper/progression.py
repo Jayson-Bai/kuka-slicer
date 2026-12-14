@@ -1,43 +1,66 @@
-"""Symmetric logical-layer progression owned by the surface mapper."""
+"""Logical-layer curvature progression owned by the surface mapper."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
+SUPPORTED_PROGRESSION_MODES = ("symmetric_flat_curved_flat", "flat_to_curved")
+
 
 @dataclass(frozen=True, slots=True)
 class LayerProgression:
-    """A flat → curved → flat profile inferred from one user-selected start layer.
+    """Layer curvature completion ratio ``alpha(logical_layer)`` in ``[0, 1]``.
 
-    ``surface_return_layer`` is mirrored from ``surface_start_layer`` about the
-    last logical layer.  One central layer (odd layer count) or the two central
-    layers (even layer count) therefore reach the complete target curvature.
+    Two modes are supported:
+    - ``symmetric_flat_curved_flat`` (default): flat → smoothstep to central
+      peak layer(s) → mirrored smoothstep back to flat top.
+    - ``flat_to_curved`` (Experiment-1 one-way strategy): ``flat_layers`` flat
+      base layers → one-way cubic smoothstep → ``full_curvature_layers`` final
+      full-curvature layers ending at ``alpha = 1.0`` on the top layer.
     """
 
     surface_start_layer: int
     final_logical_layer: int
+    mode: str = "symmetric_flat_curved_flat"
+    flat_layers: int = 2
+    full_curvature_layers: int = 3
 
     def __post_init__(self) -> None:
+        if self.mode not in SUPPORTED_PROGRESSION_MODES:
+            raise ValueError(
+                f"progression mode must be one of {SUPPORTED_PROGRESSION_MODES}; got {self.mode!r}"
+            )
         if self.surface_start_layer < 0 or self.final_logical_layer < 0:
             raise ValueError("logical layer indices must be non-negative")
-        if self.surface_start_layer > self.final_logical_layer // 2:
-            raise ValueError(
-                "surface_start_layer must leave a symmetric curved region around the middle layer"
-            )
+        if self.mode == "symmetric_flat_curved_flat":
+            if self.surface_start_layer > self.final_logical_layer // 2:
+                raise ValueError(
+                    "surface_start_layer must leave a symmetric curved region around the middle layer"
+                )
+        else:
+            if self.surface_start_layer > self.final_logical_layer:
+                raise ValueError("surface_start_layer cannot exceed final_logical_layer")
+            if self.flat_layers < 0 or self.full_curvature_layers < 1:
+                raise ValueError("flat_layers must be >= 0 and full_curvature_layers must be >= 1")
 
     @property
     def surface_return_layer(self) -> int:
-        """Last layer of the mirrored curved region; later layers are flat."""
+        """Last layer of the curved region."""
 
+        if self.mode == "flat_to_curved":
+            return self.final_logical_layer
         return self.final_logical_layer - self.surface_start_layer
 
     @property
     def peak_layers(self) -> tuple[int, ...]:
-        """One middle peak layer for odd counts, two for even counts."""
+        """Layers that reach complete target curvature (alpha == 1.0)."""
 
         first = self.surface_start_layer
         last = self.surface_return_layer
         count = last - first + 1
+        if self.mode == "flat_to_curved":
+            peak_start = max(first, last - self.full_curvature_layers + 1)
+            return tuple(range(peak_start, last + 1))
         if count <= 2:
             return tuple(range(first, last + 1))
         midpoint = (first + last) / 2.0
@@ -46,13 +69,26 @@ class LayerProgression:
         return (int(midpoint - 0.5), int(midpoint + 0.5))
 
     def alpha(self, logical_layer: int) -> float:
-        """Return a smooth, symmetric completion ratio without reading path Z."""
+        """Return a smooth completion ratio without reading path Z."""
 
         first = self.surface_start_layer
         last = self.surface_return_layer
         if logical_layer < first or logical_layer > last:
             return 0.0
         active_count = last - first + 1
+        if self.mode == "flat_to_curved":
+            offset = logical_layer - first
+            if active_count <= self.full_curvature_layers:
+                return 1.0
+            effective_flat = min(self.flat_layers, max(0, active_count - self.full_curvature_layers))
+            if offset < effective_flat:
+                return 0.0
+            peak_start_offset = active_count - self.full_curvature_layers
+            if offset >= peak_start_offset:
+                return 1.0
+            graded_count = peak_start_offset - effective_flat
+            raw = (offset - effective_flat + 1) / (graded_count + 1)
+            return raw * raw * (3.0 - 2.0 * raw)
         if active_count <= 2:
             return 1.0
         distance_from_edge = min(logical_layer - first, last - logical_layer)

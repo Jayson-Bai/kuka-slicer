@@ -499,6 +499,10 @@ py::dict slice_print_paths(
     config.set_deserialize_strict("fill_pattern", infill_pattern);
     config.set_deserialize_strict("infill_overlap", std::to_string(perimeter_infill_overlap) + "%");
     config.set_deserialize_strict("extrusion_width", std::to_string(line_width));
+    // PrusaSlicer defaults first_layer_extrusion_width to 200% of
+    // first_layer_height (e.g. 1.0 mm when first_layer_height = 0.5 mm), which
+    // halves Layer 0 bead width and E/mm for wider process nozzles such as 2.0 mm.
+    config.set_deserialize_strict("first_layer_extrusion_width", std::to_string(line_width));
     // The bridge treats line_width as the process nozzle/track width.  Prusa's
     // default 0.4 mm nozzle would otherwise reject the application's 0.5 mm+
     // resin layers during Print::validate().

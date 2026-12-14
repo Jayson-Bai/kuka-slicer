@@ -1205,3 +1205,292 @@ def test_system_npz_embeds_local_injection_catalog_and_row_markers(tmp_path):
     assert np.any(marked)
     marked_roles = set(int(value) for value in roles[marked])
     assert {1, 2, 4, 5, 6, 7}.issubset(marked_roles)
+
+
+@pytest.mark.parametrize("tool_offset", [(0.0, 0.0, 0.0), (3.0, -4.0, 2.0)])
+def test_fiber_prepare_executes_at_lifted_pose_before_bridge_and_cut_travel(
+    tmp_path, tool_offset
+):
+    import json
+    import numpy as np
+
+    from external_npz_preprocessor.export_runner import convert_source_job
+    from external_npz_preprocessor.process_params import (
+        CoreExportParams,
+        FiberProcessParams,
+        ProcessParams,
+        ResinProcessParams,
+    )
+    from external_npz_preprocessor.source_npz import LayerPaths, MaterialPath, SourceJob
+    from path_processing_core.npz_exporter import export_npz
+    from path_processing_core.parallel_npz_exporter import export_npz_parallel_by_layer
+    from path_processing_core.types import ExtrudeWait, MoveCommand
+
+    def _mat(material, pts):
+        arr = np.asarray(pts, dtype=np.float64)
+        return MaterialPath(
+            material=material,
+            order=0,
+            points=np.hstack((arr, np.zeros((len(arr), 3), dtype=np.float64))),
+        )
+
+    job = SourceJob(
+        meta={},
+        layers=[
+            LayerPaths(
+                index=0,
+                resin_paths=[_mat("R", [[0.0, 0.0, 0.5], [10.0, 0.0, 0.5]])],
+                fiber_paths=[_mat("F", [[20.0, 6.0, 0.6], [30.0, 6.0, 0.6]])],
+            ),
+            LayerPaths(
+                index=1,
+                fiber_paths=[_mat("F", [[40.0, 12.0, 0.8], [50.0, 12.0, 0.8]])],
+            ),
+        ],
+    )
+    calibration = tmp_path / "head_offsets.json"
+    calibration.write_text(json.dumps({"resin": {}, "fiber": {}}), encoding="utf-8")
+    params = ProcessParams(
+        primeline_enabled=False,
+        start_x_mm=0.0,
+        start_y_mm=0.0,
+        dt=0.004,
+        prime_settle_s=0.04,
+        travel_feed_mm_s=20.0,
+        first_layer_travel_feed_mm_s=20.0,
+        resin=ResinProcessParams(prime_length_mm=1.0, retract_length_mm=1.0),
+        fiber=FiberProcessParams(
+            prime_length_mm=0.6,
+            prime_speed_mm_s=10.0,
+            retract_length_mm=0.4,
+            retract_speed_mm_s=10.0,
+            feed_mm_s=10.0,
+            first_layer_feed_mm_s=10.0,
+        ),
+        export=CoreExportParams(
+            fiber_x_print_compensation_mm=tool_offset[0],
+            fiber_y_print_compensation_mm=tool_offset[1],
+            fiber_z_print_compensation_mm=tool_offset[2],
+            resin_z_print_compensation_mm=0.0,
+            tool_change_safe_lift_mm=10.0,
+            cut_lift_mm=6.0,
+            cut_retract_delay_s=0.04,
+            cut_travel_delay_s=0.04,
+        ),
+    )
+    captured = {}
+    output = tmp_path / "fiber_pre_travel.npz"
+    convert_source_job(
+        job,
+        source_path=tmp_path / "source.npz",
+        output_path=output,
+        params=params,
+        calibration_path=calibration,
+        commands_callback=lambda cmds: captured.setdefault("commands", list(cmds)),
+    )
+
+    commands = captured["commands"]
+    ox, oy, oz = tool_offset
+    with np.load(output, allow_pickle=False) as data:
+        src_lines = _decoded_src_lines(data)
+        events = _decoded_event_types(data)
+        role_vocab = {
+            int(v): k.decode("utf-8").rstrip("\x00")
+            for k, v in zip(
+                data["core_injection_role_vocab_keys"],
+                data["core_injection_role_vocab_vals"],
+            )
+        }
+        roles = [role_vocab[int(v)] for v in data["core_injection_role"]]
+        xyz = np.column_stack([data["x"], data["y"], data["z"]]).astype(np.float64)
+
+        # Entire sampled trajectory remains continuous without step jumps.
+        assert float(np.max(np.linalg.norm(np.diff(xyz, axis=0), axis=1))) < 0.15
+
+        tc_idx = events.index("tool_change_cf")
+        tc_block = int(data["core_injection_block_id"][tc_idx])
+        bridge_rows = [
+            i for i, r in enumerate(roles)
+            if r == "tool_change_bridge" and int(data["core_injection_block_id"][i]) == tc_block
+        ]
+        assert bridge_rows
+
+        lifted_pose = np.array([10.0 + ox, 5.0 + oy, 10.5])
+        f0_retract_cmd = next(
+            c for c in commands
+            if isinstance(c, ExtrudeWait) and c.raw == "external_npz_fiber_initial_retract"
+        )
+        f0_prime_cmd = next(
+            c for c in commands
+            if isinstance(c, ExtrudeWait)
+            and c.raw == "external_npz_prime"
+            and c.subtype == "FIBER_PRINT"
+            and c.layer == 0
+        )
+        f0_print_cmd = next(
+            c for c in commands
+            if isinstance(c, MoveCommand) and c.subtype == "FIBER_PRINT" and c.layer == 0
+        )
+        for wait_cmd, expected_end_e in ((f0_retract_cmd, -0.4), (f0_prime_cmd, 0.6)):
+            rows = [
+                i for i, s in enumerate(src_lines)
+                if s == str(wait_cmd.line) and int(data["event_flag"][i]) == 0
+            ]
+            assert rows
+            assert tc_idx < rows[0] <= rows[-1] < bridge_rows[0]
+            assert np.allclose(xyz[rows], lifted_pose, atol=1e-5)
+            assert np.all(data["tool_id"][rows] == 1)
+            assert np.all(data["core_injection_block_id"][rows] == tc_block)
+            assert all(roles[i] == "tool_change_post" for i in rows)
+            assert float(data["e"][rows[-1]]) == pytest.approx(expected_end_e, abs=1e-5)
+
+        # Bridge runs at E=0 from lifted pose straight to layer-0 fiber start.
+        assert np.allclose(xyz[bridge_rows[0]], lifted_pose, atol=1e-5)
+        assert np.allclose(xyz[bridge_rows[-1]], [20.0 + ox, 6.0 + oy, 0.6 + oz], atol=1e-5)
+        assert np.allclose(data["e"][bridge_rows], 0.0, atol=1e-6)
+        f0_print_rows = [
+            i for i, s in enumerate(src_lines)
+            if s == str(f0_print_cmd.line) and int(data["event_flag"][i]) == 0
+        ]
+        assert f0_print_rows[0] == bridge_rows[-1] + 1
+
+        # Layer 1 consecutive fiber-only layer primes at layer 0 CUT lifted pose before travel.
+        f1_prime_cmd = next(
+            c for c in commands
+            if isinstance(c, ExtrudeWait)
+            and c.raw == "external_npz_prime"
+            and c.subtype == "FIBER_PRINT"
+            and c.layer == 1
+        )
+        f1_travel_cmd = next(
+            c for c in commands
+            if isinstance(c, MoveCommand) and c.type == "TRAVEL" and c.layer == 1
+        )
+        f1_print_cmd = next(
+            c for c in commands
+            if isinstance(c, MoveCommand) and c.subtype == "FIBER_PRINT" and c.layer == 1
+        )
+        f1_prime_rows = [
+            i for i, s in enumerate(src_lines)
+            if s == str(f1_prime_cmd.line) and int(data["event_flag"][i]) == 0
+        ]
+        f1_travel_rows = [
+            i for i, s in enumerate(src_lines)
+            if s == str(f1_travel_cmd.line) and int(data["event_flag"][i]) == 0
+        ]
+        f1_print_rows = [
+            i for i, s in enumerate(src_lines)
+            if s == str(f1_print_cmd.line) and int(data["event_flag"][i]) == 0
+        ]
+        assert f1_prime_rows[-1] < f1_travel_rows[0]
+        assert f1_print_rows[0] == f1_travel_rows[-1] + 1
+        assert np.allclose(
+            xyz[f1_prime_rows], [30.0 + ox, 6.0 + oy, 6.6 + oz], atol=1e-5
+        )
+        assert np.allclose(data["e"][f1_travel_rows], 0.0, atol=1e-6)
+
+        if tool_offset == (0.0, 0.0, 0.0):
+            serial_out = tmp_path / "serial.npz"
+            parallel_out = tmp_path / "parallel.npz"
+            kwargs = dict(
+                dt=0.004,
+                default_feed_mm_s=20.0,
+                enable_extrude_wait=True,
+                tool_offset=(0.0, 0.0, 0.0),
+                resin_z_print_compensation_mm=0.0,
+                tool_change_safe_lift_mm=10.0,
+                cut_lift_mm=6.0,
+                cut_retract_delay_s=0.04,
+                cut_travel_delay_s=0.04,
+                external_npz_cut_absolute_e=True,
+            )
+            export_npz(commands, str(serial_out), **kwargs)
+            export_npz_parallel_by_layer(commands, str(parallel_out), max_workers=2, **kwargs)
+            with np.load(serial_out, allow_pickle=False) as s_data, np.load(
+                parallel_out, allow_pickle=False
+            ) as p_data:
+                assert s_data.files == p_data.files
+                for key in s_data.files:
+                    assert np.array_equal(s_data[key], p_data[key]), key
+
+
+def test_piecewise_preserve_v1_allows_external_fiber_without_e_for_surface_mapping(
+    tmp_path, monkeypatch
+):
+    import numpy as np
+
+    import external_npz_preprocessor.export_runner as runner
+    from external_npz_preprocessor.process_params import ProcessParams
+    from external_npz_preprocessor.source_npz import LayerPaths, MaterialPath, SourceJob
+
+    captured = {}
+
+    def fake_export_npz(commands, output_path, **kwargs):
+        captured["preserve_source_e_profile"] = kwargs["preserve_source_e_profile"]
+        return {"rows": 0, "parts": 0, "total_s": 0.0}
+
+    monkeypatch.setattr(runner, "export_npz", fake_export_npz)
+    calibration = tmp_path / "head_offsets.json"
+    calibration.write_text('{"resin": {}, "fiber": {}}', encoding="utf-8")
+
+    layers = [
+        LayerPaths(
+            index=0,
+            resin_paths=[
+                MaterialPath(
+                    "R",
+                    0,
+                    np.asarray([[0, 0, 0.5, 0, 0, 0], [5, 0, 0.5, 0, 0, 0]], dtype=np.float64),
+                    extrusion=np.asarray([0.0, 2.0], dtype=np.float64),
+                )
+            ],
+            fiber_paths=[
+                MaterialPath(
+                    "F",
+                    0,
+                    np.asarray([[0, 0, 0.6, 0, 0, 0], [5, 0, 0.6, 0, 0, 0]], dtype=np.float64),
+                    extrusion=None,
+                )
+            ],
+        )
+    ]
+    surface_job = SourceJob(
+        meta={
+            "surface_mapping": {"format": "surface_mapping_v1"},
+            "core_processing": {
+                "source_e_profile_mode": "piecewise_preserve_v1",
+                "zero_e_connector_semantics": "print_context_constant_e",
+            },
+        },
+        layers=layers,
+    )
+    runner.convert_source_job(
+        surface_job,
+        source_path=tmp_path / "curved.npz",
+        output_path=tmp_path / "core.npz",
+        params=ProcessParams(),
+        calibration_path=calibration,
+    )
+    assert captured["preserve_source_e_profile"] is True
+
+    conformal_job = SourceJob(
+        meta={
+            "conformal_lattice_path_bridge": {
+                "job_kind": "conformal_honeycomb",
+                "source_surface_sha256": "a" * 64,
+            },
+            "core_processing": {
+                "source_e_profile_mode": "piecewise_preserve_v1",
+                "zero_e_connector_semantics": "print_context_constant_e",
+            },
+        },
+        layers=layers,
+    )
+    with pytest.raises(ValueError, match="explicit E array"):
+        runner.convert_source_job(
+            conformal_job,
+            source_path=tmp_path / "conformal.npz",
+            output_path=tmp_path / "core2.npz",
+            params=ProcessParams(),
+            calibration_path=calibration,
+        )

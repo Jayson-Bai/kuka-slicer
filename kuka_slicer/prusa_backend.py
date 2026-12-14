@@ -12,6 +12,9 @@ import numpy as np
 from .external_npz import ExternalSourceJob, MaterialPaths, TravelPaths
 from .prusa_bridge import PrusaBridgeUnavailable, require_native
 from .stl_io import Mesh
+from .prusa_contour_travel import optimize_prusa_layer_continuity_external_job
+from .prusa_short_infill import filter_short_prusa_infill_external_job
+from .prusa_zigzag_one_stroke import apply_prusa_infill_zigzag_one_stroke_external_job
 from .slicer import (
     DEFAULT_MATERIAL_PROCESS,
     SliceConfig,
@@ -50,7 +53,12 @@ _PRUSA_FILL_ANGLE_SCHEDULES = {
 }
 
 
-def slice_mesh_to_job_with_prusa(mesh: Mesh, config: SliceConfig) -> ExternalSourceJob:
+def slice_mesh_to_job_with_prusa(
+    mesh: Mesh,
+    config: SliceConfig,
+    *,
+    after_resin_layer_end_xy=None,
+) -> ExternalSourceJob:
     """Return complete Prusa material and travel paths for a resin part.
 
     G-code extrusion is represented as a cumulative E value per deposited XYZ
@@ -203,7 +211,7 @@ def slice_mesh_to_job_with_prusa(mesh: Mesh, config: SliceConfig) -> ExternalSou
         if ordered_motions:
             motion_order[str(layer_index)] = ordered_motions
 
-    return ExternalSourceJob(
+    job = ExternalSourceJob(
         material_paths=material_paths,
         travel_paths=travel_paths,
         meta=_prusa_metadata(
@@ -218,6 +226,29 @@ def slice_mesh_to_job_with_prusa(mesh: Mesh, config: SliceConfig) -> ExternalSou
         ),
         native_gcode_translation_mm=tuple(float(value) for value in -placement),
     )
+    if not config.honeycomb_pathing.enabled:
+        if config.prusa_geometry.infill_zigzag_one_stroke:
+            job = apply_prusa_infill_zigzag_one_stroke_external_job(
+                job,
+                oriented_mesh,
+                config,
+                after_resin_layer_end_xy=after_resin_layer_end_xy,
+            )
+        job = filter_short_prusa_infill_external_job(
+            job,
+            oriented_mesh,
+            min_length_mm=float(config.prusa_geometry.min_infill_path_length_mm),
+            line_width=float(config.line_width),
+            tolerance=float(config.tolerance),
+        )
+        job = optimize_prusa_layer_continuity_external_job(
+            job,
+            oriented_mesh,
+            config,
+            route_boundary_travels=True,
+            after_resin_layer_end_xy=after_resin_layer_end_xy,
+        )
+    return job
 
 
 def _restore_paths(raw_paths: object, placement: np.ndarray) -> list[np.ndarray]:

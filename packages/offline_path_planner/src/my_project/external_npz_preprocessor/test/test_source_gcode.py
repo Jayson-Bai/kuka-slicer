@@ -1,6 +1,7 @@
 import json
 
 import numpy as np
+import pytest
 
 from external_npz_preprocessor.export_runner import (
     convert_source_job,
@@ -335,3 +336,48 @@ def test_prusa_ui_gcode_route_matches_legacy_normalized_npz_byte_for_byte(tmp_pa
     convert_external_npz(source_npz, output_npz, params, calibration_path=calibration)
 
     assert output_gcode.read_bytes() == output_npz.read_bytes()
+
+
+@pytest.mark.parametrize("primeline_enabled", [False, True])
+def test_prepend_prusa_startup_travel_shifts_first_layer_fiber_travel_indexes(
+    tmp_path, primeline_enabled
+):
+    gcode = tmp_path / "native.gcode"
+    gcode.write_text(_PRUSA_GCODE, encoding="utf-8")
+    fiber_paths = {
+        0: [
+            np.asarray([[0.0, 2.0, 0.6], [1.0, 2.0, 0.6]]),
+            np.asarray([[3.0, 2.0, 0.6], [4.0, 2.0, 0.6]]),
+        ],
+    }
+    connector = np.asarray([[1.0, 2.0, 0.6], [3.0, 2.0, 0.6]])
+
+    base = with_fiber_paths(
+        load_source_gcode(gcode),
+        fiber_paths,
+        fiber_travel_paths_by_layer={0: [connector]},
+    )
+    assert base.meta["fiber_travel_path_indexes"] == {"0": [1]}
+
+    prepared = prepend_prusa_startup_travel(
+        base,
+        start_xy=(10.0, 10.0),
+        primeline_enabled=primeline_enabled,
+        primeline_xy=(0.0, -10.0),
+        return_xy=(10.0, 10.0) if primeline_enabled else None,
+    )
+    expected_offset = 2 if primeline_enabled else 1
+    assert prepared.meta["fiber_travel_path_indexes"] == {"0": [1 + expected_offset]}
+
+    commands = source_job_to_parsed_commands(
+        prepared,
+        ProcessParams(
+            primeline_enabled=primeline_enabled,
+            resin=ResinProcessParams(prime_length_mm=0.0, retract_length_mm=0.0),
+        ),
+    )
+    fiber_travel = [cmd for cmd in commands if cmd.raw == "external_npz_fiber_travel"]
+    assert len(fiber_travel) == 1
+    assert fiber_travel[0].pos.x == pytest.approx(13.0)
+    assert fiber_travel[0].pos.y == pytest.approx(12.0)
+    assert fiber_travel[0].pos.z == pytest.approx(0.6)
