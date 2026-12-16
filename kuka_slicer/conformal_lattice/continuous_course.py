@@ -16,12 +16,34 @@ import numpy as np
 
 from .contracts import ConformalLatticeSpec
 from .layer_embedding import LayerEmbedding
-from .surface_field import height_field_from_spec
+from .surface_field import has_nonzero_surface_curvature, height_field_from_spec
 
 
 _TOW_WIDTH_MM = 2.0
 _PARENT_HALF_SPAN_MM = 150.0
 _EPSILON = 1e-8
+DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM = 1.5
+
+
+def subdivide_polyline_xy(points_xy: np.ndarray, max_segment_length_mm: float) -> np.ndarray:
+    """Subdivide 2-D polyline segments longer than ``max_segment_length_mm`` while preserving all corners."""
+
+    xy = np.asarray(points_xy, dtype=np.float64)
+    if xy.ndim != 2 or xy.shape[1] != 2 or len(xy) < 2:
+        raise ValueError("subdivide_polyline_xy requires an Nx2 array with at least 2 points")
+    limit = float(max_segment_length_mm)
+    if not math.isfinite(limit) or limit <= 0.0:
+        raise ValueError("max_segment_length_mm must be positive and finite")
+    chunks: list[np.ndarray] = [xy[:1]]
+    for start, end in zip(xy[:-1], xy[1:]):
+        length = float(np.linalg.norm(end - start))
+        if length <= limit + _EPSILON:
+            chunks.append(end[None, :])
+            continue
+        steps = max(2, int(math.ceil(length / limit)))
+        t = np.linspace(0.0, 1.0, steps + 1, dtype=np.float64)[1:]
+        chunks.append(start[None, :] + t[:, None] * (end - start)[None, :])
+    return np.vstack(chunks)
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,18 +170,35 @@ def embed_continuous_course_plan(
     plan: ContinuousCoursePlan,
     spec: ConformalLatticeSpec,
     layer_embedding: LayerEmbedding,
+    *,
+    max_segment_length_mm: float | None = DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM,
 ) -> tuple[tuple[tuple[np.ndarray, np.ndarray], ...], ...]:
-    """Map already-final planar courses to every physical layer once."""
+    """Map already-final planar courses to every physical layer once.
+
+    Non-planar surfaces subdivide straight planar chords before Z/normal
+    evaluation so every course tracks high-frequency surface curvature and
+    supports spatially varying local extrusion without altering corners.
+    Planar designs keep their exact unsubdivided corner vertices.
+    """
 
     surface = height_field_from_spec(spec)
     alpha = np.asarray(layer_embedding.report.get("alpha_by_layer"), dtype=np.float64)
     base_z = np.asarray(layer_embedding.report.get("base_z_by_layer_mm"), dtype=np.float64)
     if alpha.ndim != 1 or alpha.shape != base_z.shape:
         raise ValueError("continuous course embedding is missing layer alpha/base-Z values")
+    should_subdivide = (
+        has_nonzero_surface_curvature(spec.source_surface)
+        and max_segment_length_mm is not None
+        and float(max_segment_length_mm) > 0.0
+    )
+    sampled_paths_xy = tuple(
+        subdivide_polyline_xy(xy, float(max_segment_length_mm)) if should_subdivide else np.asarray(xy, dtype=np.float64)
+        for xy in plan.paths_xy
+    )
     result: list[tuple[tuple[np.ndarray, np.ndarray], ...]] = []
     for value_alpha, value_base_z in zip(alpha, base_z):
         layer: list[tuple[np.ndarray, np.ndarray]] = []
-        for xy in plan.paths_xy:
+        for xy in sampled_paths_xy:
             height = np.asarray(surface.height(xy[:, 0], xy[:, 1]), dtype=np.float64)
             dz_dx, dz_dy = surface.gradient(xy[:, 0], xy[:, 1])
             xyz = np.column_stack((xy, value_base_z + value_alpha * (height - surface.z_reference_mm)))

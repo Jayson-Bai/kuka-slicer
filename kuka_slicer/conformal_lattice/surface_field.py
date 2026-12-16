@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Mapping, Protocol
 
 import numpy as np
 
@@ -42,14 +42,15 @@ class PlanarSurface:
         return np.zeros(x.shape, dtype=np.float64), np.zeros(y.shape, dtype=np.float64)
 
 
-def height_field_from_spec(spec: ConformalLatticeSpec) -> HeightField:
-    """Resolve a validated generated-source provider to one height field."""
+def height_field_from_source_surface(source_surface: Mapping[str, object]) -> HeightField:
+    """Resolve a serialized ``source_surface`` mapping to one height field."""
 
-    if spec.source_provider == "planar":
+    provider = str(source_surface.get("provider", ""))
+    if provider == "planar":
         return PlanarSurface()
-    if spec.source_provider == "double_sine":
-        values = spec.source_surface.get("double_sine")
-        if not isinstance(values, dict):
+    if provider == "double_sine":
+        values = source_surface.get("double_sine")
+        if not isinstance(values, Mapping):
             raise ValueError("double-sine source metadata is malformed")
         return DoubleSineSurface(
             amplitude_mm=float(values["amplitude_mm"]),
@@ -61,4 +62,24 @@ def height_field_from_spec(spec: ConformalLatticeSpec) -> HeightField:
             x_enabled=bool(values.get("curvature_x_enabled", True)),
             y_enabled=bool(values.get("curvature_y_enabled", True)),
         )
-    raise ValueError(f"source provider {spec.source_provider!r} is not a generated height field")
+    raise ValueError(f"source provider {provider!r} is not a generated height field")
+
+
+def height_field_from_spec(spec: ConformalLatticeSpec) -> HeightField:
+    """Resolve a validated generated-source provider to one height field."""
+
+    return height_field_from_source_surface(spec.source_surface)
+
+
+def has_nonzero_surface_curvature(source_surface: Mapping[str, object]) -> bool:
+    """Return True only when the serialized surface has non-zero out-of-plane amplitude."""
+
+    provider = str(source_surface.get("provider", ""))
+    if provider != "double_sine":
+        return False
+    values = source_surface.get("double_sine")
+    if not isinstance(values, Mapping):
+        return False
+    if not bool(values.get("curvature_x_enabled", True)) and not bool(values.get("curvature_y_enabled", True)):
+        return False
+    return abs(float(values.get("amplitude_mm", 0.0))) > 1e-12

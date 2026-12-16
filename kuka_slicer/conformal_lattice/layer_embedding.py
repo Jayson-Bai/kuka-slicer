@@ -14,6 +14,7 @@ from .orientation_field import OrientationField
 
 
 LayerEmbeddingMode = Literal["target_surface_normal_stack", "symmetric_shape_morphing", "planar_stack"]
+LayerTransitionMode = Literal["linear", "smoothstep"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +49,7 @@ def embed_lattice_layers(
     symmetric_layer_count: int | None = None,
     surface_start_layer: int = 0,
     transition_step_count: int | None = None,
+    transition: LayerTransitionMode = "smoothstep",
     flat_reference_nodes_xyz: np.ndarray | None = None,
     base_z_by_layer_mm: np.ndarray | tuple[float, ...] | None = None,
     symmetric_progress_z_mm: np.ndarray | tuple[float, ...] | None = None,
@@ -80,11 +82,13 @@ def embed_lattice_layers(
         flat = np.asarray(flat_reference_nodes_xyz, dtype=np.float64)
         if flat.shape != geometry.lattice_nodes_xyz.shape or not np.all(np.isfinite(flat)):
             raise ValueError("flat_reference_nodes_xyz must be finite and match lattice nodes")
+        _validate_transition(transition)
         alphas = (
             _symmetric_alphas(
                 symmetric_layer_count,
                 surface_start_layer=surface_start_layer,
                 transition_step_count=transition_step_count,
+                transition=transition,
             )
             if symmetric_progress_z_mm is None
             else _symmetric_alphas_at_physical_z(
@@ -92,6 +96,7 @@ def embed_lattice_layers(
                 surface_start_layer=surface_start_layer,
                 transition_step_count=transition_step_count,
                 positions_mm=symmetric_progress_z_mm,
+                transition=transition,
             )
         )
         positions = flat[None, :, :] + alphas[:, None, None] * (geometry.lattice_nodes_xyz[None, :, :] - flat[None, :, :])
@@ -103,8 +108,10 @@ def embed_lattice_layers(
         maximum_steps = _maximum_symmetric_transition_steps(
             symmetric_layer_count, surface_start_layer=surface_start_layer
         )
+        max_delta_alpha = float(np.max(np.abs(np.diff(alphas)))) if len(alphas) > 1 else 0.0
         report = {
             "mode": mode,
+            "transition": transition,
             "strict_conformal_claim": "not_claimed_for_intermediate_layers; this is a legacy-compatible morphology transition",
             "topology_shared_across_layers": True,
             "node_count_per_layer": int(len(geometry.lattice_nodes_xyz)),
@@ -112,6 +119,7 @@ def embed_lattice_layers(
             "surface_return_layer": return_layer,
             "transition_step_count": maximum_steps if transition_step_count is None else transition_step_count,
             "maximum_transition_step_count": maximum_steps,
+            "max_delta_alpha": max_delta_alpha,
             "peak_layer_indices": np.flatnonzero(np.isclose(alphas, 1.0)).tolist(),
             "alpha_range": {"min": float(np.min(alphas)), "max": float(np.max(alphas))},
             "alpha_by_layer": alphas.tolist(),
@@ -223,13 +231,27 @@ def _resolved_transition_steps(
     return transition_step_count, maximum_steps
 
 
+def _validate_transition(transition: str) -> LayerTransitionMode:
+    if transition not in ("linear", "smoothstep"):
+        raise ValueError("symmetric_shape_morphing transition must be linear or smoothstep")
+    return transition  # type: ignore[return-value]
+
+
+def _apply_transition_curve(raw: np.ndarray, transition: LayerTransitionMode) -> np.ndarray:
+    validated = _validate_transition(transition)
+    if validated == "linear":
+        return np.asarray(raw, dtype=np.float64)
+    return raw * raw * (3.0 - 2.0 * raw)
+
+
 def _symmetric_alphas(
     layer_count: int,
     *,
     surface_start_layer: int = 0,
     transition_step_count: int | None = None,
+    transition: LayerTransitionMode = "smoothstep",
 ) -> np.ndarray:
-    """Return the exact old ``LayerProgression`` alpha semantics without importing it.
+    """Return symmetric layer progression alphas for linear or smoothstep ramps.
 
     The independent conformal package deliberately does not take a runtime
     dependency on ``surface_mapper``.  The accompanying regression tests compare
@@ -239,6 +261,7 @@ def _symmetric_alphas(
     least one layer interval.
     """
 
+    validated_transition = _validate_transition(transition)
     transition_steps, _maximum_steps = _resolved_transition_steps(
         layer_count,
         surface_start_layer=surface_start_layer,
@@ -253,7 +276,7 @@ def _symmetric_alphas(
     indices = np.arange(surface_start_layer, return_layer + 1, dtype=np.float64)
     edge_distance = np.minimum(indices - surface_start_layer, return_layer - indices)
     raw = np.clip(edge_distance / transition_steps, 0.0, 1.0)
-    alphas[surface_start_layer : return_layer + 1] = raw * raw * (3.0 - 2.0 * raw)
+    alphas[surface_start_layer : return_layer + 1] = _apply_transition_curve(raw, validated_transition)
     return alphas
 
 
@@ -263,15 +286,17 @@ def _symmetric_alphas_at_physical_z(
     surface_start_layer: int,
     transition_step_count: int | None,
     positions_mm: np.ndarray | tuple[float, ...],
+    transition: LayerTransitionMode = "smoothstep",
 ) -> np.ndarray:
     """Map the symmetric morph onto actual resin-centre Z positions.
 
     Fiber interfaces occupy real height between resin layers.  This helper
     keeps the authored flat caps and peak-layer topology, while evaluating the
-    smoothstep ramps against those physical positions rather than treating
-    every resin index as equally spaced.
+    linear or smoothstep ramps against those physical positions rather than
+    treating every resin index as equally spaced.
     """
 
+    validated_transition = _validate_transition(transition)
     positions = _base_z_by_layer(positions_mm, layer_count)
     # Retain the existing validation and the exact start/return semantics.
     transition_steps, _maximum_steps = _resolved_transition_steps(
@@ -283,11 +308,13 @@ def _symmetric_alphas_at_physical_z(
         return _symmetric_alphas(
             layer_count,
             surface_start_layer=surface_start_layer,
+            transition=validated_transition,
         )
     ordinal = _symmetric_alphas(
         layer_count,
         surface_start_layer=surface_start_layer,
         transition_step_count=transition_steps,
+        transition=validated_transition,
     )
     active = np.flatnonzero(np.isclose(ordinal, 1.0) | (ordinal > 0.0))
     if active.size == 0:
@@ -308,8 +335,8 @@ def _symmetric_alphas_at_physical_z(
         raise ValueError("physical symmetric progression requires increasing peak distances")
     left_t = np.clip((positions[start : left_peak + 1] - positions[start]) / left_span, 0.0, 1.0)
     right_t = np.clip((positions[end] - positions[right_peak : end + 1]) / right_span, 0.0, 1.0)
-    alphas[start : left_peak + 1] = left_t * left_t * (3.0 - 2.0 * left_t)
-    alphas[right_peak : end + 1] = right_t * right_t * (3.0 - 2.0 * right_t)
+    alphas[start : left_peak + 1] = _apply_transition_curve(left_t, validated_transition)
+    alphas[right_peak : end + 1] = _apply_transition_curve(right_t, validated_transition)
     alphas[left_peak : right_peak + 1] = 1.0
     return alphas
 

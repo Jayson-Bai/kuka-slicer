@@ -10,7 +10,13 @@ from typing import Mapping
 import numpy as np
 
 from .contracts import ConformalLatticeSpec, load_conformal_lattice_spec
-from .continuous_course import ContinuousCoursePlan, build_continuous_course_plan, embed_continuous_course_plan
+from .continuous_course import (
+    ContinuousCoursePlan,
+    DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM,
+    build_continuous_course_plan,
+    embed_continuous_course_plan,
+    subdivide_polyline_xy,
+)
 from .fill_ratio_validation import FillRatioValidation, validate_realized_fill_ratio
 from .fiber_reinforcement import symmetric_curvature_fiber_schedule
 from ..fiber_interlayers import plan_flat_resin_interlayers
@@ -28,7 +34,7 @@ from .path_bridge import ConformalLatticePathGraph, ExtrusionVolumeModel, build_
 from .phase_coordinates import PhaseCoordinates, solve_phase_coordinates
 from .preview import conformal_lattice_preview_payload
 from .scalar_fields import DesignFieldResult, compose_design_fields_from_spec
-from .surface_field import HeightField, height_field_from_spec
+from .surface_field import HeightField, has_nonzero_surface_curvature, height_field_from_spec
 
 
 @dataclass(frozen=True, slots=True)
@@ -425,6 +431,11 @@ def _layered_partition_paths(
     points_per_separator = max(3, int(math.ceil(width / bead_width)) + 1)
     separator_left = np.column_stack((np.full(points_per_separator, grip), np.linspace(0.0, width, points_per_separator)))
     separator_right = np.column_stack((np.full(points_per_separator, length - grip), np.linspace(0.0, width, points_per_separator)))
+    if has_nonzero_surface_curvature(spec.source_surface):
+        left_zigzag = subdivide_polyline_xy(left_zigzag, DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM)
+        right_zigzag = subdivide_polyline_xy(right_zigzag, DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM)
+        separator_left = subdivide_polyline_xy(separator_left, DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM)
+        separator_right = subdivide_polyline_xy(separator_right, DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM)
     alpha = np.asarray(layer_embedding.report.get("alpha_by_layer"), dtype=np.float64)
     base_z = np.asarray(layer_embedding.report.get("base_z_by_layer_mm"), dtype=np.float64)
     if alpha.shape != base_z.shape or alpha.ndim != 1:
@@ -642,8 +653,9 @@ def _layer_embedding_for_spec(
         if physical_stack_plan is not None:
             result.report["physical_stack_plan"] = dict(physical_stack_plan)
         return result
-    if embedding.get("mode") != "symmetric_shape_morphing" or embedding.get("transition") != "smoothstep":
-        raise ValueError("first-version UI pipeline supports only symmetric_shape_morphing with smoothstep")
+    if embedding.get("mode") != "symmetric_shape_morphing" or embedding.get("transition") not in ("linear", "smoothstep"):
+        raise ValueError("UI pipeline supports symmetric_shape_morphing with transition=linear or smoothstep")
+    transition = str(embedding.get("transition", "linear"))
     transition_steps = (
         int(embedding["transition_step_count"])
         if embedding.get("transition_step_policy", "auto_to_midplane") == "manual"
@@ -662,12 +674,37 @@ def _layer_embedding_for_spec(
         symmetric_layer_count=logical_layer_count,
         surface_start_layer=int(embedding["surface_start_layer"]),
         transition_step_count=transition_steps,
+        transition=transition,  # type: ignore[arg-type]
         flat_reference_nodes_xyz=flat,
         base_z_by_layer_mm=base_z_by_layer,
         symmetric_progress_z_mm=base_z_by_layer,
     )
     if physical_stack_plan is not None:
         result.report["physical_stack_plan"] = dict(physical_stack_plan)
+    amplitude_mm = abs(float(surface["amplitude_mm"]))
+    alphas = np.asarray(result.report["alpha_by_layer"], dtype=np.float64)
+    base_zs = np.asarray(result.report["base_z_by_layer_mm"], dtype=np.float64)
+    if len(alphas) > 1:
+        delta_base = np.diff(base_zs)
+        delta_alpha = np.abs(np.diff(alphas))
+        min_dz = float(np.min(delta_base - delta_alpha * amplitude_mm))
+        max_dz = float(np.max(delta_base + delta_alpha * amplitude_mm))
+        fiber_h = float(physical_stack_plan.get("fiber_layer_height_mm", 0.0)) if (
+            physical_stack_plan is not None and physical_stack_plan.get("fiber_enabled")
+        ) else 0.0
+        fiber_indices = set(int(v) for v in (physical_stack_plan.get("fiber_layer_indices", []) if physical_stack_plan else []))
+        net_mins = [
+            float(delta_base[k - 1] - delta_alpha[k - 1] * amplitude_mm - (fiber_h if (k - 1) in fiber_indices else 0.0))
+            for k in range(1, len(alphas))
+        ]
+        result.report["local_layer_height_diagnostics"] = {
+            "transition": transition,
+            "amplitude_mm": amplitude_mm,
+            "max_delta_alpha": float(np.max(delta_alpha)),
+            "min_vertical_layer_height_mm": min_dz,
+            "max_vertical_layer_height_mm": max_dz,
+            "min_net_resin_height_after_fiber_mm": float(min(net_mins)),
+        }
     return result
 
 
@@ -704,6 +741,21 @@ def _layered_outer_boundary(
     if alpha.shape != (len(layer_embedding.node_positions_xyz),) or base_z.shape != alpha.shape:
         raise ValueError("symmetric layer embedding report is missing boundary-compatible layer data")
     boundary_surface = np.asarray(domain.vertices[domain.boundary_loops[0]], dtype=np.float64)
+    if has_nonzero_surface_curvature(spec.source_surface):
+        closed_xy = np.vstack((boundary_surface[:, :2], boundary_surface[:1, :2]))
+        sampled_xy = subdivide_polyline_xy(closed_xy, DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM)
+        heights = np.asarray(surface.height(sampled_xy[:, 0], sampled_xy[:, 1]), dtype=np.float64)
+        dz_dx, dz_dy = surface.gradient(sampled_xy[:, 0], sampled_xy[:, 1])
+        z_delta = heights - float(surface.z_reference_mm)
+        layer_paths = []
+        layer_normals = []
+        for layer_alpha, layer_base_z in zip(alpha, base_z):
+            xyz = np.column_stack((sampled_xy, layer_base_z + layer_alpha * z_delta))
+            norms = np.column_stack((-layer_alpha * dz_dx, -layer_alpha * dz_dy, np.ones(len(sampled_xy))))
+            norms /= np.linalg.norm(norms, axis=1, keepdims=True)
+            layer_paths.append(xyz)
+            layer_normals.append(norms)
+        return np.asarray(layer_paths, dtype=np.float64), np.asarray(layer_normals, dtype=np.float64)
     boundary_target_normals = np.asarray(orientation.vertex_normals_xyz[domain.boundary_loops[0]], dtype=np.float64)
     boundary_flat = np.array(boundary_surface, copy=True)
     boundary_flat[:, 2] = float(surface.z_reference_mm)
@@ -774,10 +826,12 @@ def _physical_layer_schedule(
         if spec.source_provider == "planar":
             selected_layers = plan_flat_resin_interlayers(range(count)).after_resin_layer_indices
         else:
+            transition = str(spec.layer_embedding.get("transition", "linear"))
             alpha = _symmetric_alphas(
                 count,
                 surface_start_layer=surface_start,
                 transition_step_count=transition_steps,
+                transition=transition,  # type: ignore[arg-type]
             )
             _first, _last, selected_layers = symmetric_curvature_fiber_schedule(alpha)
         if not selected_layers:

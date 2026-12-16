@@ -390,8 +390,20 @@ def build_conformal_lattice_path_graph(
         (np.zeros_like(volume), volume / float(extrusion.e_volume_per_unit_mm3)),
         axis=2,
     )
+    layer_embedding_schedule: dict[str, object] | None = None
+    if layer_embedding is not None:
+        alpha_vals = layer_embedding.report.get("alpha_by_layer")
+        base_z_vals = layer_embedding.report.get("base_z_by_layer_mm")
+        if isinstance(alpha_vals, list) and isinstance(base_z_vals, list):
+            layer_embedding_schedule = {
+                "mode": layer_embedding.mode,
+                "transition": layer_embedding.report.get("transition"),
+                "alpha_by_layer": list(alpha_vals),
+                "base_z_by_layer_mm": list(base_z_vals),
+            }
     config = {
         "layer_embedding_mode": embedding_mode,
+        "layer_embedding_schedule": layer_embedding_schedule,
         "extrusion": extrusion.metadata(),
         "additional": dict(config_metadata or {}),
     }

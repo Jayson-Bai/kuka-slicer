@@ -184,8 +184,8 @@ def load_conformal_lattice_spec(data: bytes | str | Mapping[str, object]) -> Con
     if embedding_mode not in ("target_surface_normal_stack", "symmetric_shape_morphing", "planar_stack"):
         raise ValueError("layer_embedding.mode is unsupported")
     if embedding_mode == "symmetric_shape_morphing":
-        if layer_embedding.get("transition") != "smoothstep":
-            raise ValueError("symmetric_shape_morphing requires transition=smoothstep")
+        if layer_embedding.get("transition") not in ("linear", "smoothstep"):
+            raise ValueError("symmetric_shape_morphing requires transition=linear or smoothstep")
         start_layer = layer_embedding.get("surface_start_layer")
         if not isinstance(start_layer, int) or isinstance(start_layer, bool) or start_layer < 0:
             raise ValueError("symmetric_shape_morphing requires a non-negative integer surface_start_layer")
