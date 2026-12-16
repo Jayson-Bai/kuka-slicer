@@ -275,7 +275,7 @@ def _resolve_surface_progression_start(
     semantics = params.get("surface_start_layer_semantics", ["legacy_zero_alpha_zero_based"])[0]
     if semantics == "first_nonzero_curvature_physical":
         first_curved_layer = _query_nonnegative_int(
-            params, "surface_start_layer", 3, minimum=2
+            params, "surface_start_layer", 2, minimum=2
         )
         legacy_start_layer = first_curved_layer - 2
     elif semantics == "legacy_zero_alpha_zero_based":
@@ -321,6 +321,13 @@ def _inspection_point(
     }
 
 
+def _resolve_layer_transition(params: dict[str, list[str]]) -> str:
+    value = params.get("layer_transition", ["linear"])[0].strip().lower()
+    if value not in {"linear", "smoothstep"}:
+        raise ValueError("layer_transition must be linear or smoothstep")
+    return value
+
+
 def _conformal_solid_stack_payload(
     params: dict[str, list[str]],
     surface: DoubleSineSurface,
@@ -349,6 +356,7 @@ def _conformal_solid_stack_payload(
     transition_policy = params.get("transition_step_policy", ["auto_to_midplane"])[0]
     if transition_policy not in {"auto_to_midplane", "manual"}:
         raise ValueError("transition_step_policy must be auto_to_midplane or manual")
+    transition = _resolve_layer_transition(params)
     maximum_transition_steps = _maximum_symmetric_transition_steps(
         layer_count, surface_start_layer=start_layer
     )
@@ -361,6 +369,7 @@ def _conformal_solid_stack_payload(
         layer_count,
         surface_start_layer=start_layer,
         transition_step_count=requested_transition_steps,
+        transition=transition,  # type: ignore[arg-type]
     )
     resolved_transition_steps = maximum_transition_steps if requested_transition_steps is None else requested_transition_steps
     layer_thicknesses = [CONFORMAL_MAPPING_REFERENCE_LAYER_HEIGHT_MM] * layer_count
@@ -388,12 +397,20 @@ def _conformal_solid_stack_payload(
                 ],
             }
         )
+    max_delta_alpha = float(np.max(np.abs(np.diff(alphas)))) if len(alphas) > 1 else 0.0
+    amplitude_mm = abs(float(surface.amplitude_mm))
+    min_vertical_dz = float(CONFORMAL_MAPPING_REFERENCE_LAYER_HEIGHT_MM - max_delta_alpha * amplitude_mm)
+    max_vertical_dz = float(CONFORMAL_MAPPING_REFERENCE_LAYER_HEIGHT_MM + max_delta_alpha * amplitude_mm)
     return {
         "format": "conformal_solid_stack_preview_v1",
         "reference_layer_height_mm": CONFORMAL_MAPPING_REFERENCE_LAYER_HEIGHT_MM,
         "final_height_mm": layer_count * CONFORMAL_MAPPING_REFERENCE_LAYER_HEIGHT_MM,
         "target_final_height_mm": final_height_mm,
         "section_y_mm": y_mm,
+        "transition": transition,
+        "max_delta_alpha": max_delta_alpha,
+        "min_vertical_layer_height_mm": min_vertical_dz,
+        "max_vertical_layer_height_mm": max_vertical_dz,
         "surface_start_layer": start_layer,
         "first_nonzero_curvature_layer_physical": first_curved_layer,
         "surface_start_layer_semantics": "first_nonzero_curvature_physical",
@@ -721,9 +738,10 @@ def _rectangular_lattice_config_payload(
             },
         }
         source_surface["sha256"] = double_sine_source_sha256(source_surface)
+        transition = _resolve_layer_transition(params)
         layer_embedding: dict[str, object] = {
             "mode": "symmetric_shape_morphing",
-            "transition": "smoothstep",
+            "transition": transition,
             "surface_start_layer": surface_start_layer,
             "surface_start_layer_semantics": "legacy_zero_alpha_zero_based",
             "first_nonzero_curvature_layer_physical": first_curved_layer,
@@ -1291,8 +1309,9 @@ def surface_preview_html() -> str:
             </div>
           </div>
         <div class="parameterGrid transitionParameterGrid">
-          <div class="field"><label for="surface_start_layer">起始曲率层</label><input id="surface_start_layer" type="number" min="2" step="1" value="3"></div>
+          <div class="field"><label for="surface_start_layer">起始曲率层</label><input id="surface_start_layer" type="number" min="2" step="1" value="2"></div>
           <div class="field"><label for="transition_step_count">完整曲率步数</label><input id="transition_step_count" type="number" min="1" step="1" value="6" aria-describedby="transitionStepHint"></div>
+          <div class="field"><label for="layer_transition">渐变曲线</label><select id="layer_transition"><option value="linear" selected>线性等步长（层高最均匀）</option><option value="smoothstep">Smoothstep 平滑（历史兼容）</option></select></div>
           <input id="transition_step_policy" type="hidden" value="auto_to_midplane">
           <button type="button" class="secondary compactAction" id="restoreAutomaticTransition">恢复自动步数</button>
           <details class="advanced">
@@ -1372,7 +1391,7 @@ def surface_preview_html() -> str:
   <script>
     const surfaceIds = ['curvature_x_enabled', 'curvature_y_enabled', 'surface_parameter_mode', 'amplitude_mm', 'wave_count_x', 'wave_count_y', 'wavelength_x_mm', 'wavelength_y_mm', 'phase_x_pi', 'phase_y_pi', 'z_reference_mm', 'inspection_enabled', 'check_x_mm', 'check_y_mm', 'samples'];
     const mappingReferenceLayerHeightMm = 0.5;
-    const conformalDesignIds = ['part_length_mm', 'part_width_mm', 'part_height_mm', 'specimen_variant', 'grip_end_length_mm', 'wall_width_mm', 'base_cell_size_mm', 'print_outer_contour_fiber', 'orientation_angle_deg', 'surface_start_layer', 'transition_step_count', 'transition_step_policy', 'samples_x', 'samples_y', 'boundary_mode', 'random_seed'];
+    const conformalDesignIds = ['part_length_mm', 'part_width_mm', 'part_height_mm', 'specimen_variant', 'grip_end_length_mm', 'wall_width_mm', 'base_cell_size_mm', 'print_outer_contour_fiber', 'orientation_angle_deg', 'surface_start_layer', 'transition_step_count', 'transition_step_policy', 'layer_transition', 'samples_x', 'samples_y', 'boundary_mode', 'random_seed'];
     const canvas = document.getElementById('canvas');
     const statusEl = document.getElementById('status');
     const statsEl = document.getElementById('stats');
@@ -1685,8 +1704,27 @@ def surface_preview_html() -> str:
           const firstPeakLayer = firstCurvedLayer - 1 + transitionSteps;
           const lastPeakLayer = returnLayerPhysical - transitionSteps;
           const peakLayers = firstPeakLayer === lastPeakLayer ? `第 ${firstPeakLayer} 层` : `第 ${firstPeakLayer}–${lastPeakLayer} 层`;
-          progressionSummary.className = 'designSummary';
-          progressionSummary.textContent = `映射参考层数：${layerCount}；首个非零曲率层：第 ${firstCurvedLayer} 层；过渡步数：${transitionSteps}（${document.getElementById('transition_step_policy').value === 'manual' ? '手动' : '自动'}）；对称回落至平面：第 ${returnLayerPhysical} 层；完整曲率保持：${peakLayers}；共形采样：${samplesX} × ${samplesY}。实际切片会按 Core 真实层栈重新核验。`;
+          const transitionEl = document.getElementById('layer_transition');
+          const transitionKind = transitionEl ? transitionEl.value : 'linear';
+          const ampVal = Math.abs(Number(document.getElementById('amplitude_mm').value) || 0);
+          let maxDeltaAlpha = transitionSteps > 0 ? 1 / transitionSteps : 0;
+          if (transitionKind === 'smoothstep' && transitionSteps > 0) {
+            let best = 0;
+            let prev = 0;
+            for (let s = 1; s <= transitionSteps; s++) {
+              const t = s / transitionSteps;
+              const cur = t * t * (3 - 2 * t);
+              best = Math.max(best, Math.abs(cur - prev));
+              prev = cur;
+            }
+            maxDeltaAlpha = best;
+          }
+          const minDz = mappingReferenceLayerHeightMm - maxDeltaAlpha * ampVal;
+          const maxDz = mappingReferenceLayerHeightMm + maxDeltaAlpha * ampVal;
+          const dzText = `；理论局部层高：${minDz.toFixed(3)}–${maxDz.toFixed(3)} mm`;
+          const warnMin = minDz <= 0.12;
+          progressionSummary.className = warnMin ? 'designSummary error' : 'designSummary';
+          progressionSummary.textContent = `映射参考层数：${layerCount}；首个非零曲率层：第 ${firstCurvedLayer} 层；过渡步数：${transitionSteps}（${document.getElementById('transition_step_policy').value === 'manual' ? '手动' : '自动'}，${transitionKind === 'linear' ? '线性等步长' : 'Smoothstep'}）；对称回落至平面：第 ${returnLayerPhysical} 层；完整曲率保持：${peakLayers}${dzText}；共形采样：${samplesX} × ${samplesY}。实际切片会按 Core 真实层栈重新核验。`;
         }
       }
     }
@@ -1702,6 +1740,7 @@ def surface_preview_html() -> str:
       query.set('part_height_mm', document.getElementById('part_height_mm').value);
       query.set('surface_start_layer', document.getElementById('surface_start_layer').value);
       query.set('surface_start_layer_semantics', 'first_nonzero_curvature_physical');
+      query.set('layer_transition', document.getElementById('layer_transition').value);
       return query;
     }
 
@@ -3194,16 +3233,21 @@ def surface_preview_html() -> str:
       saveDesignerState();
       scheduleRefresh();
     }));
-    ['part_length_mm', 'part_width_mm', 'part_height_mm', 'surface_start_layer'].forEach((id) => document.getElementById(id).addEventListener('input', () => {
-      syncInspectionPointControls();
-      updateTensileWaveHint();
-      syncTransitionStepInput();
-      saveDesignerState();
-      invalidateLatticePreview();
-      updateConformalDesignSummary();
-      updateBendingFixtureSummary();
-      scheduleRefresh();
-    }));
+    ['part_length_mm', 'part_width_mm', 'part_height_mm', 'surface_start_layer', 'layer_transition'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      const evt = el.tagName === 'SELECT' ? 'change' : 'input';
+      el.addEventListener(evt, () => {
+        syncInspectionPointControls();
+        updateTensileWaveHint();
+        syncTransitionStepInput();
+        saveDesignerState();
+        invalidateLatticePreview();
+        updateConformalDesignSummary();
+        updateBendingFixtureSummary();
+        scheduleRefresh();
+      });
+    });
     conformalDesignIds.forEach((id) => document.getElementById(id).addEventListener('input', () => {
       saveDesignerState();
       updateConformalDesignSummary();
@@ -3429,7 +3473,7 @@ def surface_preview_html() -> str:
       render();
     });
     document.getElementById('reset').addEventListener('click', () => {
-      const defaults = { part_length_mm: 150, part_width_mm: 60, part_height_mm: 8, specimen_variant: 'bending', grip_end_length_mm: 25, curvature_x_enabled: true, curvature_y_enabled: true, surface_parameter_mode: 'tensile_centered_wave_count', amplitude_mm: 1.5, wave_count_x: 2.5, wave_count_y: 0.5, wavelength_x_mm: 60, wavelength_y_mm: 120, phase_x_pi: 0, phase_y_pi: 0, z_reference_mm: 0, inspection_enabled: false, check_x_mm: 75, check_y_mm: 30, wall_width_mm: 2, base_cell_size_mm: 10, orientation_angle_deg: 0, continuous_course_phase: 'bending_zigzag_midline', bending_span_preview_mm: 3 * (30 + 4 / Math.sqrt(3)), honeycomb_align_x: false, honeycomb_align_x_mm: 75, honeycomb_align_y: false, honeycomb_align_y_mm: 30, surface_start_layer: 3, transition_step_count: 6, transition_step_policy: 'auto_to_midplane', samples_x: 49, samples_y: 49, boundary_mode: 'clip', random_seed: 0, samples: 49, resin_layer_count: 10, surfaceZScale: 5, sectionZScale: 3, previewMode: 'surface' };
+      const defaults = { part_length_mm: 150, part_width_mm: 60, part_height_mm: 8, specimen_variant: 'bending', grip_end_length_mm: 25, curvature_x_enabled: true, curvature_y_enabled: true, surface_parameter_mode: 'tensile_centered_wave_count', amplitude_mm: 1.5, wave_count_x: 2.5, wave_count_y: 0.5, wavelength_x_mm: 60, wavelength_y_mm: 120, phase_x_pi: 0, phase_y_pi: 0, z_reference_mm: 0, inspection_enabled: false, check_x_mm: 75, check_y_mm: 30, wall_width_mm: 2, base_cell_size_mm: 10, orientation_angle_deg: 0, continuous_course_phase: 'bending_zigzag_midline', bending_span_preview_mm: 3 * (30 + 4 / Math.sqrt(3)), honeycomb_align_x: false, honeycomb_align_x_mm: 75, honeycomb_align_y: false, honeycomb_align_y_mm: 30, surface_start_layer: 2, transition_step_count: 6, transition_step_policy: 'auto_to_midplane', layer_transition: 'linear', samples_x: 49, samples_y: 49, boundary_mode: 'clip', random_seed: 0, samples: 49, resin_layer_count: 10, surfaceZScale: 5, sectionZScale: 3, previewMode: 'surface' };
       Object.entries(defaults).forEach(([id, value]) => {
         const element = document.getElementById(id);
         if (element.type === 'checkbox') element.checked = value;

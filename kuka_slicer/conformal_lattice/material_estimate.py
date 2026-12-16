@@ -50,6 +50,7 @@ def _layer_schedule(spec, core):
     from .layer_embedding import _symmetric_alphas_at_physical_z
 
     embedding = spec.layer_embedding
+    transition = str(embedding.get("transition", "linear"))
     transition_steps = (
         int(embedding["transition_step_count"])
         if embedding.get("transition_step_policy", "auto_to_midplane") == "manual"
@@ -60,8 +61,23 @@ def _layer_schedule(spec, core):
         surface_start_layer=int(embedding["surface_start_layer"]),
         transition_step_count=transition_steps,
         positions_mm=base_z,
+        transition=transition,  # type: ignore[arg-type]
     )
     return alpha, base_z, count
+
+
+def _perimeter_xy(spec, should_subdivide: bool) -> np.ndarray:
+    length = float(spec.part["length_mm"])
+    width = float(spec.part["width_mm"])
+    rect = np.asarray(
+        [[0.0, 0.0], [length, 0.0], [length, width], [0.0, width], [0.0, 0.0]],
+        dtype=np.float64,
+    )
+    if not should_subdivide:
+        return rect
+    from .continuous_course import DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM, subdivide_polyline_xy
+
+    return subdivide_polyline_xy(rect, DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM)
 
 
 def _conformal_perimeter_length(surface, alpha, base_z, bounds, samples) -> float:
@@ -107,43 +123,50 @@ def _fiber_interface_indices(spec, alpha) -> tuple[int, ...]:
 def _compute_fast_estimate(config, *, fiber_enabled, core, core_explicit):
     from ..ui_server import _core_print_params_path
     from .contracts import load_conformal_lattice_spec
-    from .continuous_course import build_continuous_course_plan
-    from .surface_field import height_field_from_spec
+    from .continuous_course import (
+        DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM,
+        build_continuous_course_plan,
+        subdivide_polyline_xy,
+    )
+    from .dynamic_extrusion import DynamicResinExtrusionConfig, compute_dynamic_resin_profile
+    from .surface_field import has_nonzero_surface_curvature, height_field_from_spec
 
     spec = load_conformal_lattice_spec(json.dumps(config).encode("utf-8"))
     is_planar = spec.source_provider == "planar"
+    should_subdivide = has_nonzero_surface_curvature(spec.source_surface)
     surface = height_field_from_spec(spec)
     alpha, base_z, layer_count = _layer_schedule(spec, core)
     plan = build_continuous_course_plan(spec)
 
     fiber_indices = _fiber_interface_indices(spec, alpha)
-    conformal_bounds = None
-    conformal_samples = None
-    if not is_planar:
-        conformal_bounds = tuple(float(v) for v in spec.source_surface["double_sine"]["xy_bounds_mm"])
-        conformal_samples = tuple(int(v) for v in spec.source_surface["double_sine"]["samples"])
+    valid_fiber_layers = tuple(i for i in fiber_indices if 0 <= i < layer_count)
+    print_outer_fiber = bool(spec.lattice.get("print_outer_contour_fiber", False))
 
-    # Perimeter length is layer-invariant for a given alpha schedule; conformal
-    # alpha varies per layer so recompute per layer below.
-    course_lengths: list[float] = []
-    perimeters: list[float] = []
-    for index in range(layer_count):
-        a = float(alpha[index])
-        bz = float(base_z[index])
-        course_lengths.append(sum(_course_length(xy, surface, a, bz) for xy in plan.paths_xy))
-        if is_planar:
-            perimeters.append(_planar_perimeter_length(spec))
-        else:
-            perimeters.append(
-                _conformal_perimeter_length(
-                    surface, a, bz,
-                    conformal_bounds,
-                    conformal_samples,
-                )
-            )
+    resin = core.resin
+    fiber = core.fiber
+    resin_line_width = float(spec.manufacturing.get("nominal_bead_width_mm", RESIN_FIXED_BEAD_WIDTH_MM))
+    dyn_config = DynamicResinExtrusionConfig(
+        nominal_resin_layer_height_mm=float(resin.layer_height_mm),
+        nominal_resin_line_width_mm=resin_line_width,
+        previous_resin_line_width_mm=resin_line_width,
+        nominal_resin_e_per_mm=float(resin.e_per_mm()),
+        fiber_enabled=bool(fiber_enabled),
+        fiber_layer_indices=valid_fiber_layers if fiber_enabled else (),
+        fiber_line_width_mm=float(getattr(fiber, "line_width_mm", 2.0)),
+        fiber_layer_height_mm=float(fiber.layer_height_mm) if fiber_enabled else 0.0,
+        print_outer_contour_fiber=print_outer_fiber,
+    )
+
+    sampled_courses_xy = tuple(
+        subdivide_polyline_xy(xy, DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM)
+        if should_subdivide
+        else np.asarray(xy, dtype=np.float64)
+        for xy in plan.paths_xy
+    )
+    perim_xy = _perimeter_xy(spec, should_subdivide)
 
     # Grip partitions only exist for tensile specimens (bending has no grip).
-    auxiliaries = [0.0] * layer_count
+    layered_aux = None
     from .pipeline import _layered_partition_paths, _symmetric_grip_end_length
     if _symmetric_grip_end_length(spec) > 0.0:
         shim = type(
@@ -152,27 +175,75 @@ def _compute_fast_estimate(config, *, fiber_enabled, core, core_explicit):
                 "base_z_by_layer_mm": base_z.tolist(),
             }}
         )()
-        layered = _layered_partition_paths(spec, shim)
-        auxiliaries = [
-            sum(_polyline_length_mm(points) for _role, points, _normals in layer)
-            for layer in layered
-        ]
+        layered_aux = _layered_partition_paths(spec, shim)
 
-    resin_length_mm = float(sum(perimeters) + sum(auxiliaries) + sum(course_lengths))
+    resin_length_mm = 0.0
+    resin_feed_mm = 0.0
+    course_lengths: list[float] = []
+    perimeters: list[float] = []
+    for index in range(layer_count):
+        a = float(alpha[index])
+        bz = float(base_z[index])
 
-    valid_fiber_layers = tuple(i for i in fiber_indices if 0 <= i < layer_count)
+        # Outer perimeter
+        h_p = np.asarray(surface.height(perim_xy[:, 0], perim_xy[:, 1]), dtype=np.float64)
+        pts_p = np.column_stack((perim_xy, bz + a * (h_p - surface.z_reference_mm)))
+        prof_p, _ = compute_dynamic_resin_profile(
+            pts_p,
+            layer_index=index,
+            role="conformal_outer_boundary",
+            surface=surface,
+            alpha_by_layer=alpha,
+            base_z_by_layer_mm=base_z,
+            config=dyn_config,
+        )
+        p_len = _polyline_length_mm(pts_p)
+        perimeters.append(p_len)
+        resin_length_mm += p_len
+        resin_feed_mm += float(prof_p[-1] - prof_p[0])
+
+        # Auxiliary partition & grip paths
+        if layered_aux is not None:
+            for role, pts_aux, _normals in layered_aux[index]:
+                prof_a, _ = compute_dynamic_resin_profile(
+                    pts_aux,
+                    layer_index=index,
+                    role=role,
+                    surface=surface,
+                    alpha_by_layer=alpha,
+                    base_z_by_layer_mm=base_z,
+                    config=dyn_config,
+                )
+                resin_length_mm += _polyline_length_mm(pts_aux)
+                resin_feed_mm += float(prof_a[-1] - prof_a[0])
+
+        # Continuous honeycomb courses
+        layer_course_len = 0.0
+        for xy in sampled_courses_xy:
+            h_c = np.asarray(surface.height(xy[:, 0], xy[:, 1]), dtype=np.float64)
+            pts_c = np.column_stack((xy, bz + a * (h_c - surface.z_reference_mm)))
+            prof_c, _ = compute_dynamic_resin_profile(
+                pts_c,
+                layer_index=index,
+                role="conformal_continuous_course_fragment",
+                surface=surface,
+                alpha_by_layer=alpha,
+                base_z_by_layer_mm=base_z,
+                config=dyn_config,
+            )
+            c_len = _polyline_length_mm(pts_c)
+            layer_course_len += c_len
+            resin_feed_mm += float(prof_c[-1] - prof_c[0])
+        course_lengths.append(layer_course_len)
+        resin_length_mm += layer_course_len
+
     fiber_length_mm = 0.0
     if fiber_enabled and valid_fiber_layers:
         fiber_length_mm = float(sum(course_lengths[i] for i in valid_fiber_layers))
-        if spec.lattice.get("print_outer_contour_fiber", False):
+        if print_outer_fiber:
             fiber_length_mm += float(sum(perimeters[i] for i in valid_fiber_layers))
 
-    resin = core.resin
-    fiber = core.fiber
-    resin_volume_mm3 = (
-        resin_length_mm * RESIN_FIXED_BEAD_WIDTH_MM * float(resin.layer_height_mm) * float(resin.extrusion_scale)
-    )
-    resin_feed_mm = resin_volume_mm3 * RESIN_FILAMENT_LENGTH_PER_MM3
+    resin_volume_mm3 = resin_feed_mm * RESIN_FILAMENT_AREA_MM2
     fiber_feed_mm = fiber_length_mm * float(fiber.e_per_mm())
 
     return {
@@ -189,13 +260,14 @@ def _compute_fast_estimate(config, *, fiber_enabled, core, core_explicit):
             "layer_count": len(valid_fiber_layers) if fiber_enabled else 0,
             "path_count": 0,
         },
-        "basis": "path_theory_length_only",
+        "basis": "dynamic_local_layer_thickness_and_fiber_deduction_v2",
         "resin_e_per_mm": float(resin.e_per_mm()),
         "fiber_e_per_mm": float(fiber.e_per_mm()),
         "resin_layer_height_mm": float(resin.layer_height_mm),
         "fiber_layer_height_mm": float(fiber.layer_height_mm),
+        "fiber_line_width_mm": float(getattr(fiber, "line_width_mm", 2.0)),
         "resin_extrusion_scale": float(resin.extrusion_scale),
-        "bead_width_mm": RESIN_FIXED_BEAD_WIDTH_MM,
+        "bead_width_mm": resin_line_width,
         "filament_diameter_mm": RESIN_FILAMENT_DIAMETER_MM,
         "design_kind": "planar" if is_planar else "conformal",
         "design_label": "平面件" if is_planar else "曲面件",

@@ -1782,7 +1782,9 @@ def export_npz(
             moves: List[MoveCommand],
             candidate: MoveCommand,
             tolerance: float = 0.05,
-            min_cos: float = math.cos(math.radians(5.0))) -> bool:
+            min_cos: float = math.cos(math.radians(5.0)),
+            preserve_e_rate: bool = False,
+            e_rate_rel_tol: float = 1e-4) -> bool:
         if not moves:
             return False
         first = moves[0]
@@ -1811,6 +1813,12 @@ def export_npz(
         cand_len = math.sqrt(sum(v * v for v in cand_vec))
         if prev_len <= 1e-9 or cand_len <= 1e-9:
             return True
+        if preserve_e_rate and first.type == "PRINT":
+            prev_rate = prev.delta_e / prev_len
+            cand_rate = candidate.delta_e / cand_len
+            scale = max(abs(prev_rate), abs(cand_rate), 1e-9)
+            if abs(cand_rate - prev_rate) > e_rate_rel_tol * scale:
+                return False
         dot = sum(a * b for a, b in zip(prev_vec, cand_vec)) / (prev_len * cand_len)
         if dot < min_cos:
             return False
@@ -1837,7 +1845,10 @@ def export_npz(
                 return False
         return True
 
-    def _merge_collinear_wall_moves(moves: List[MoveCommand]) -> List[MoveCommand]:
+    def _merge_collinear_wall_moves(
+            moves: List[MoveCommand],
+            *,
+            preserve_e_rate: bool = False) -> List[MoveCommand]:
         if not moves or not _is_wall_outline_subtype(moves[0].subtype):
             return moves
         merged: List[MoveCommand] = []
@@ -1854,7 +1865,7 @@ def export_npz(
             if not group:
                 group = [move]
                 continue
-            if _can_merge_collinear_moves(group, move):
+            if _can_merge_collinear_moves(group, move, preserve_e_rate=preserve_e_rate):
                 group.append(move)
             else:
                 flush_group()
@@ -2024,7 +2035,8 @@ def export_npz(
             return curve
 
         work_buffer = _merge_collinear_wall_moves(
-            _rebuild_solid_infill_core(_sanitize_solid_infill_endpoints(buffer))
+            _rebuild_solid_infill_core(_sanitize_solid_infill_endpoints(buffer)),
+            preserve_e_rate=preserve_source_e_profile,
         )
         if work_buffer and work_buffer[0].type == "TRAVEL":
             # A travel route may deliberately turn around perimeters or holes.

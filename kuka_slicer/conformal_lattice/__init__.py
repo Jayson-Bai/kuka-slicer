@@ -6,7 +6,18 @@ generation are added by later gates.
 """
 
 from .contracts import ConformalLatticeSpec, load_conformal_lattice_spec
+from .continuous_course import DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM, subdivide_polyline_xy
 from .distortion import ConformalQuality, evaluate_conformal_quality, nonadjacent_triangle_overlap_pairs
+from .dynamic_extrusion import (
+    DEFAULT_FIBER_LINE_WIDTH_MM,
+    DEFAULT_FIBER_OCCUPANCY_FACTOR,
+    DEFAULT_MAX_EXTRUSION_RATIO,
+    DEFAULT_MIN_EXTRUSION_RATIO,
+    DynamicResinExtrusionConfig,
+    apply_dynamic_resin_extrusion_to_job,
+    compute_dynamic_resin_profile,
+    evaluate_segment_fiber_coverage_mask,
+)
 from .mesh_domain import (
     SurfaceMeshDomain,
     build_double_sine_surface_domain,
@@ -62,7 +73,13 @@ __all__ = [
     "ConformalLatticeGeometry",
     "ConformalLatticePathGraph",
     "ConformalQuality",
+    "DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM",
+    "DEFAULT_FIBER_LINE_WIDTH_MM",
+    "DEFAULT_FIBER_OCCUPANCY_FACTOR",
+    "DEFAULT_MAX_EXTRUSION_RATIO",
+    "DEFAULT_MIN_EXTRUSION_RATIO",
     "DesignFieldResult",
+    "DynamicResinExtrusionConfig",
     "ExternalScalarMetadata",
     "ExtrusionVolumeModel",
     "FieldComponent",
@@ -74,10 +91,12 @@ __all__ = [
     "PhaseCoordinates",
     "PhaseQuality",
     "SurfaceMeshDomain",
+    "apply_dynamic_resin_extrusion_to_job",
     "build_double_sine_surface_domain",
     "build_planar_surface_domain",
     "build_orientation_field",
     "build_conformal_lattice_path_graph",
+    "compute_dynamic_resin_profile",
     "compose_design_fields",
     "compose_design_fields_from_spec",
     "conformal_lattice_preview_payload",
@@ -88,6 +107,7 @@ __all__ = [
     "derive_fill_ratio_cell_size_override",
     "evaluate_conformal_quality",
     "evaluate_phase_quality",
+    "evaluate_segment_fiber_coverage_mask",
     "embed_lattice_layers",
     "external_scalar_driver",
     "farthest_boundary_anchors",
@@ -104,6 +124,7 @@ __all__ = [
     "run_conformal_lattice_pipeline",
     "roi_driver",
     "solve_phase_coordinates",
+    "subdivide_polyline_xy",
     "validate_realized_fill_ratio",
     "write_conformal_lattice_external_npz",
     "write_conformal_lattice_outputs",

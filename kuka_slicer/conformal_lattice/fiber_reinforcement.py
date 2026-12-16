@@ -14,8 +14,17 @@ import numpy as np
 
 from .contracts import ConformalLatticeSpec
 from .course_optimizer import BoundaryRouter, optimize_block
+from .dynamic_extrusion import (
+    DEFAULT_FIBER_LINE_WIDTH_MM,
+    DEFAULT_FIBER_OCCUPANCY_FACTOR,
+    DEFAULT_MAX_EXTRUSION_RATIO,
+    DEFAULT_MIN_EXTRUSION_RATIO,
+    DynamicResinExtrusionConfig,
+    apply_dynamic_resin_extrusion_to_job,
+)
 from .layer_embedding import LayerEmbedding
 from .path_bridge import ConformalLatticePathGraph, _with_kuka_surface_orientation
+from .surface_field import PlanarSurface, height_field_from_source_surface
 from ..external_npz import ExternalSourceJob, MaterialPaths, TravelPaths
 from ..fiber_interlayers import DEFAULT_INITIAL_RESIN_ONLY_LAYERS
 from ..honeycomb_pathing.planner import _Edge, _minimum_trail_cover
@@ -55,8 +64,17 @@ class ContinuousCourseFiberSettings:
     layer_interface_source: str = "design_json_symmetric_nonzero_curvature"
     resin_z_preplanned_for_fiber: bool = False
     planned_resin_layer_indices: tuple[int, ...] = ()
-    compensate_fiber_gap_extrusion: bool = True
+    # Retained only for backwards-compatible caller signatures; dynamic local
+    # thickness + fiber-occupancy deduction below replaces the retired 1.2x scale.
+    compensate_fiber_gap_extrusion: bool = False
     print_outer_contour_fiber: bool = False
+    dynamic_resin_extrusion: bool = True
+    fiber_line_width_mm: float = DEFAULT_FIBER_LINE_WIDTH_MM
+    fiber_occupancy_factor: float = DEFAULT_FIBER_OCCUPANCY_FACTOR
+    min_extrusion_ratio: float = DEFAULT_MIN_EXTRUSION_RATIO
+    max_extrusion_ratio: float = DEFAULT_MAX_EXTRUSION_RATIO
+    use_surface_normal_thickness: bool = True
+    strict_extrusion_bounds: bool = False
 
 
 def derive_symmetric_curvature_fiber_interfaces(
@@ -397,6 +415,14 @@ def apply_continuous_course_fiber_strategy(
         course_orders=course_orders,
     )
     if not settings.enabled:
+        dynamic_report = _apply_dynamic_resin_extrusion_for_graph(
+            source_job,
+            graph=graph,
+            selected_layers=(),
+            fiber_enabled=False,
+            fiber_layer_height_mm=0.0,
+            settings=settings,
+        )
         height = _height_guided_final_height(source_job)
         return FiberReinforcementResult(
             enabled=False,
@@ -417,6 +443,12 @@ def apply_continuous_course_fiber_strategy(
                 "paths_per_fiber_layer": 0,
                 "total_fiber_path_count": 0,
                 "automatic_resin_z_raise": False,
+                "dynamic_resin_extrusion": dynamic_report,
+                "post_fiber_resin_extrusion_height": {
+                    "enabled": False,
+                    "reason": "fiber_disabled",
+                    "policy": "dynamic_local_layer_thickness_and_fiber_deduction_v2",
+                },
                 "core_material_paths": "none",
                 "nominal_final_height_mm": height,
             },
@@ -496,12 +528,29 @@ def apply_continuous_course_fiber_strategy(
         fiber_groups.append(MaterialPaths(layer_index, "F", paths, profiles))
         total_length_mm += length_mm
 
-    post_fiber_resin_extrusion = _apply_post_fiber_resin_extrusion_height(
+    dynamic_resin_extrusion = _apply_dynamic_resin_extrusion_for_graph(
         source_job,
+        graph=graph,
         selected_layers=selected_layers,
+        fiber_enabled=True,
         fiber_layer_height_mm=float(fiber_layer_height_mm),
-        enabled=settings.resin_z_preplanned_for_fiber and settings.compensate_fiber_gap_extrusion,
+        settings=settings,
     )
+    post_fiber_resin_extrusion = {
+        "enabled": bool(dynamic_resin_extrusion.get("enabled", False)),
+        "policy": "dynamic_local_layer_thickness_and_fiber_deduction_v2",
+        "resin_layer_height_mm": dynamic_resin_extrusion.get("nominal_resin_layer_height_mm"),
+        "fiber_layer_height_mm": float(fiber_layer_height_mm),
+        "fiber_line_width_mm": float(settings.fiber_line_width_mm),
+        "fiber_occupancy_factor": float(settings.fiber_occupancy_factor),
+        "fiber_area_deduction_mm2": dynamic_resin_extrusion.get("fiber_area_deduction_mm2"),
+        "affected_resin_layer_indices": dynamic_resin_extrusion.get("affected_resin_layer_indices_above_fiber", []),
+        "min_local_h_eff_mm": dynamic_resin_extrusion.get("min_local_h_eff_mm"),
+        "max_local_h_eff_mm": dynamic_resin_extrusion.get("max_local_h_eff_mm"),
+        "min_net_resin_height_mm": dynamic_resin_extrusion.get("min_net_resin_height_mm"),
+        "max_net_resin_height_mm": dynamic_resin_extrusion.get("max_net_resin_height_mm"),
+        "clamped_segment_count": dynamic_resin_extrusion.get("clamped_segment_count", 0),
+    }
     resin_roles_root = source_job.meta.get("path_roles", {}).get("R", {})
     for layer_index, paths in fiber_route_specs:
         resin_group = next(
@@ -585,6 +634,7 @@ def apply_continuous_course_fiber_strategy(
         "fiber_layer_height_mm": float(fiber_layer_height_mm),
         "automatic_resin_z_raise": False,
         "resin_z_preplanned_for_fiber": bool(settings.resin_z_preplanned_for_fiber),
+        "dynamic_resin_extrusion": dynamic_resin_extrusion,
         "post_fiber_resin_extrusion_height": post_fiber_resin_extrusion,
         "nominal_resin_stack_height_mm": nominal_resin_height,
         "nominal_final_height_mm": final_height,
@@ -1511,54 +1561,111 @@ def _raise_resin_and_travel_z_after_fiber_interfaces(
             path[:, 2] += offset
 
 
-def _apply_post_fiber_resin_extrusion_height(
+def _apply_dynamic_resin_extrusion_for_graph(
     source_job: ExternalSourceJob,
     *,
+    graph: ConformalLatticePathGraph,
     selected_layers: tuple[int, ...],
+    fiber_enabled: bool,
     fiber_layer_height_mm: float,
-    enabled: bool,
+    settings: ContinuousCourseFiberSettings,
 ) -> dict[str, object]:
-    """Scale resin E only for layers immediately following a fiber interface.
+    """Recompute every resin path E profile using local layer thickness and fiber occupancy."""
 
-    A continuous-fiber interface increases the next resin centre-to-centre
-    spacing by the fiber thickness. For this dedicated conformal workflow the
-    requested process policy is to ignore that material distinction in the
-    resin volume calculation: a 0.5 mm resin layer following 0.1 mm fiber uses
-    the same base E as a 0.6 mm resin layer. Geometry and fiber E stay intact.
-    """
+    if not settings.dynamic_resin_extrusion:
+        return {
+            "enabled": False,
+            "reason": "disabled_by_settings",
+            "policy": "dynamic_local_layer_thickness_and_fiber_deduction_v2",
+        }
+    config_root = graph.metadata.get("config", {})
+    if not isinstance(config_root, Mapping):
+        raise ValueError("conformal path graph is missing config metadata for dynamic extrusion")
+    extrusion_config = config_root.get("extrusion")
+    if not isinstance(extrusion_config, Mapping):
+        raise ValueError("conformal path graph is missing extrusion metadata")
+    bead_area = float(extrusion_config["bead_cross_section_area_mm2"])
+    e_volume = float(extrusion_config["e_volume_per_unit_mm3"])
+    nominal_resin_e_per_mm = bead_area / e_volume
 
-    if not enabled:
-        return {"enabled": False, "reason": "no_height_guided_continuous_fiber_stack"}
+    additional = config_root.get("additional")
+    source_surface = additional.get("source_surface") if isinstance(additional, Mapping) else None
+    schedule = config_root.get("layer_embedding_schedule")
+
+    if isinstance(schedule, Mapping) and "alpha_by_layer" in schedule and "base_z_by_layer_mm" in schedule:
+        alpha_by_layer = np.asarray(schedule["alpha_by_layer"], dtype=np.float64)
+        base_z_by_layer = np.asarray(schedule["base_z_by_layer_mm"], dtype=np.float64)
+    else:
+        # Lightweight unit-test stubs may provide a minimal graph without
+        # serialized layer-embedding schedules. Infer planar Z levels from the
+        # resin paths so dynamic extrusion and fiber deduction remain exact.
+        z_by_layer: dict[int, list[float]] = {}
+        for group in source_job.material_paths:
+            if group.material != "R":
+                continue
+            layer_idx = int(group.layer_index)
+            for path in group.paths:
+                arr = np.asarray(path, dtype=np.float64)
+                if len(arr):
+                    z_by_layer.setdefault(layer_idx, []).append(float(np.median(arr[:, 2])))
+        if not z_by_layer:
+            raise ValueError("conformal path graph is missing layer_embedding_schedule metadata")
+        max_layer = max(z_by_layer)
+        sorted_layers = sorted(z_by_layer)
+        layer_medians = {idx: float(np.median(vals)) for idx, vals in z_by_layer.items()}
+        step = (
+            float(np.median(np.diff([layer_medians[i] for i in sorted_layers])))
+            if len(sorted_layers) > 1
+            else float(layer_medians[sorted_layers[0]] * 2.0)
+        )
+        first_z = layer_medians[sorted_layers[0]] - sorted_layers[0] * step
+        base_z_by_layer = np.asarray(
+            [layer_medians.get(i, first_z + i * step) for i in range(max_layer + 1)],
+            dtype=np.float64,
+        )
+        alpha_by_layer = np.zeros(max_layer + 1, dtype=np.float64)
+
     plan = source_job.meta.get("physical_stack_plan")
-    if not isinstance(plan, Mapping):
-        raise ValueError("height-guided continuous fiber requires a physical stack plan for resin extrusion")
-    resin_height = plan.get("resin_layer_height_mm")
-    if not isinstance(resin_height, (int, float)) or not np.isfinite(float(resin_height)) or float(resin_height) <= 0.0:
-        raise ValueError("physical stack plan is missing a positive resin_layer_height_mm")
-    if not np.isfinite(fiber_layer_height_mm) or fiber_layer_height_mm <= 0.0:
-        raise ValueError("fiber_layer_height_mm must be positive and finite for post-fiber resin extrusion")
-    scale = (float(resin_height) + fiber_layer_height_mm) / float(resin_height)
-    target_layers = {layer_index + 1 for layer_index in selected_layers}
-    affected: list[int] = []
-    for group in source_job.material_paths:
-        if group.material != "R" or int(group.layer_index) not in target_layers:
-            continue
-        if group.extrusion is None or len(group.extrusion) != len(group.paths):
-            raise ValueError("post-fiber resin extrusion requires a complete resin E profile per path")
-        group.extrusion = [np.asarray(profile, dtype=np.float64) * scale for profile in group.extrusion]
-        affected.append(int(group.layer_index))
-    expected = sorted(target_layers)
-    if affected != expected:
-        raise ValueError("post-fiber resin extrusion layers are missing from the conformal source job")
-    return {
-        "enabled": True,
-        "policy": "treat_fiber_gap_as_resin_layer_height",
-        "resin_layer_height_mm": float(resin_height),
-        "fiber_layer_height_mm": fiber_layer_height_mm,
-        "effective_resin_extrusion_height_mm": float(resin_height) + fiber_layer_height_mm,
-        "e_scale": scale,
-        "affected_resin_layer_indices": affected,
-    }
+    resin_height: float | None = None
+    if isinstance(plan, Mapping) and isinstance(plan.get("resin_layer_height_mm"), (int, float)):
+        resin_height = float(plan["resin_layer_height_mm"])
+    if resin_height is None and isinstance(additional, Mapping):
+        manufacturing = additional.get("manufacturing")
+        if isinstance(manufacturing, Mapping) and isinstance(manufacturing.get("layer_height_mm"), (int, float)):
+            resin_height = float(manufacturing["layer_height_mm"])
+    if resin_height is None:
+        resin_height = float(np.median(np.diff(base_z_by_layer))) if len(base_z_by_layer) > 1 else float(base_z_by_layer[0] * 2.0)
+
+    manufacturing = additional.get("manufacturing") if isinstance(additional, Mapping) else None
+    resin_line_width = (
+        float(manufacturing["nominal_bead_width_mm"])
+        if isinstance(manufacturing, Mapping) and isinstance(manufacturing.get("nominal_bead_width_mm"), (int, float))
+        else float(getattr(graph, "nominal_bead_width_mm", bead_area / max(resin_height, 1e-6)))
+    )
+    surface = height_field_from_source_surface(source_surface) if isinstance(source_surface, Mapping) else PlanarSurface()
+    dyn_config = DynamicResinExtrusionConfig(
+        nominal_resin_layer_height_mm=resin_height,
+        nominal_resin_line_width_mm=resin_line_width,
+        previous_resin_line_width_mm=resin_line_width,
+        nominal_resin_e_per_mm=nominal_resin_e_per_mm,
+        fiber_enabled=bool(fiber_enabled),
+        fiber_layer_indices=tuple(int(v) for v in selected_layers) if fiber_enabled else (),
+        fiber_line_width_mm=float(settings.fiber_line_width_mm),
+        fiber_layer_height_mm=float(fiber_layer_height_mm) if fiber_enabled else 0.0,
+        fiber_occupancy_factor=float(settings.fiber_occupancy_factor),
+        print_outer_contour_fiber=bool(settings.print_outer_contour_fiber),
+        use_surface_normal_thickness=bool(settings.use_surface_normal_thickness),
+        min_extrusion_ratio=float(settings.min_extrusion_ratio),
+        max_extrusion_ratio=float(settings.max_extrusion_ratio),
+        strict_bounds=bool(settings.strict_extrusion_bounds),
+    )
+    return apply_dynamic_resin_extrusion_to_job(
+        source_job,
+        surface=surface,
+        alpha_by_layer=alpha_by_layer,
+        base_z_by_layer_mm=base_z_by_layer,
+        config=dyn_config,
+    )
 
 
 def _height_guided_final_height(source_job: ExternalSourceJob) -> float:

@@ -1,8 +1,9 @@
 """Shared designer/export source preparation; no Core resampling or file writes."""
+import time
 from ..fiber_interlayers import plan_flat_resin_interlayers
 
 
-def prepare_material_source(spec, core_params, params=None):
+def prepare_material_source(spec, core_params, params=None, *, progress=None, phase_timings=None):
     # Local import avoids a module cycle with the HTTP export handler.
     from ..ui_server import _bool_param, _float_param
     params = params or {}
@@ -19,6 +20,14 @@ def prepare_material_source(spec, core_params, params=None):
     from .path_bridge import ExtrusionVolumeModel
     from .pipeline import run_conformal_lattice_pipeline
 
+    if progress is not None:
+        progress(
+            12,
+            "正在计算平面蜂窝结构与一笔画分区"
+            if is_planar
+            else "正在计算双正弦曲面、共形蜂窝结构与一笔画分区",
+        )
+    phase_started_at = time.perf_counter()
     run = run_conformal_lattice_pipeline(
         spec,
         physical_layer_height_mm=layer_height,
@@ -42,6 +51,10 @@ def prepare_material_source(spec, core_params, params=None):
     )
     if run.path_graph is None:
         raise RuntimeError("共形蜂窝路径桥接未生成一笔画路径")
+    if phase_timings is not None:
+        phase_timings["geometry_and_pathing_s"] = time.perf_counter() - phase_started_at
+    if progress is not None:
+        progress(55, "正在将连续路径适配为 Core SourceJob")
     # The legacy structural macro partitions are replaced unconditionally
     # by continuous courses below.  Start from the retained perimeter and
     # grip material instead of rendering/deleting that large temporary
@@ -93,6 +106,13 @@ def prepare_material_source(spec, core_params, params=None):
     conformal_source_job.meta["physical_stack_plan"] = dict(stack_plan)
     planned_fiber_layers = tuple(int(value) for value in stack_plan.get("fiber_layer_indices", []))
     resin_z_preplanned_for_fiber = bool(stack_plan.get("resin_z_preplanned_for_fiber", False))
+    from .dynamic_extrusion import DEFAULT_FIBER_LINE_WIDTH_MM
+
+    fiber_line_width_mm = _float_param(
+        params,
+        "conformal_fiber_line_width_mm",
+        float(getattr(core_params.fiber, "line_width_mm", DEFAULT_FIBER_LINE_WIDTH_MM)),
+    )
     fiber_reinforcement = apply_continuous_course_fiber_strategy(
         source_job=conformal_source_job,
         graph=run.path_graph,
@@ -104,9 +124,8 @@ def prepare_material_source(spec, core_params, params=None):
             layer_interface_source=fiber_interface_source,
             resin_z_preplanned_for_fiber=resin_z_preplanned_for_fiber,
             planned_resin_layer_indices=planned_fiber_layers,
-            # Preserve the existing extrusion policies while unifying
-            # height planning; planar resin E is not changed here.
-            compensate_fiber_gap_extrusion=not is_planar,
+            dynamic_resin_extrusion=True,
+            fiber_line_width_mm=fiber_line_width_mm,
             print_outer_contour_fiber=spec.lattice.get("print_outer_contour_fiber", False),
         ),
         fiber_layer_height_mm=float(core_params.fiber.layer_height_mm),
