@@ -47,6 +47,7 @@ def test_conformal_design_json_generates_core_output_without_source_npz_round_tr
             "part_width_mm": ["8"],
             "part_height_mm": ["1"],
             "layer_height_mm": ["0.5"],
+            "amplitude_mm": ["0.15"],
             "wall_width_mm": ["2"],
             "base_cell_size_mm": ["3"],
             "surface_start_layer": ["0"],
@@ -202,6 +203,7 @@ def test_main_ui_continuous_course_fiber_strategy_reaches_final_core_output(tmp_
             "part_length_mm": ["30"],
             "part_width_mm": ["20"],
             "part_height_mm": ["2"],
+            "amplitude_mm": ["0.25"],
             "grip_end_length_mm": ["5"],
             "wall_width_mm": ["2"],
             "base_cell_size_mm": ["6"],
@@ -381,25 +383,38 @@ def test_height_guided_conformal_stack_hits_designer_height_with_and_without_fib
     )
     assert result.nominal_final_height_mm == pytest.approx(7.0)
     assert result.report["automatic_resin_z_raise"] is False
-    extrusion_height = result.report["post_fiber_resin_extrusion_height"]
-    assert extrusion_height == {
-        "enabled": True,
-        "policy": "treat_fiber_gap_as_resin_layer_height",
-        "resin_layer_height_mm": 0.5,
-        "fiber_layer_height_mm": 0.1,
-        "effective_resin_extrusion_height_mm": 0.6,
-        "e_scale": pytest.approx(1.2),
-        "affected_resin_layer_indices": list(range(2, 14)),
-    }
-    for layer_index, expected_scale in ((1, 1.0), (2, 1.2), (11, 1.2)):
+    dynamic_report = result.report["dynamic_resin_extrusion"]
+    assert dynamic_report["enabled"] is True
+    assert dynamic_report["format"] == "conformal_dynamic_resin_fiber_aware_v2"
+    assert dynamic_report["fiber_enabled"] is True
+    assert dynamic_report["with_fiber_segment_count"] > 0
+    assert dynamic_report["min_net_resin_height_mm"] > 0.0
+    post_fiber = result.report["post_fiber_resin_extrusion_height"]
+    assert post_fiber["enabled"] is True
+    assert post_fiber["policy"] == "dynamic_local_layer_thickness_and_fiber_deduction_v2"
+    assert post_fiber["affected_resin_layer_indices"] == list(range(2, 14))
+    layer1_group = next(
+        group for group in source_job.material_paths
+        if group.material == "R" and group.layer_index == 1
+    )
+    assert layer1_group.extrusion is not None
+    for path, profile in zip(layer1_group.paths, layer1_group.extrusion):
+        length_mm = float(np.linalg.norm(np.diff(path[:, :3], axis=0), axis=1).sum())
+        assert float(profile[-1] - profile[0]) == pytest.approx(length_mm, rel=1e-6)
+    for layer_index in (2, 11):
         resin_group = next(
             group for group in source_job.material_paths
             if group.material == "R" and group.layer_index == layer_index
         )
+        roles = source_job.meta["path_roles"]["R"][str(layer_index)]
         assert resin_group.extrusion is not None
-        for path, profile in zip(resin_group.paths, resin_group.extrusion):
+        for path, profile, role in zip(resin_group.paths, resin_group.extrusion, roles):
             length_mm = float(np.linalg.norm(np.diff(path[:, :3], axis=0), axis=1).sum())
-            assert float(profile[-1] - profile[0]) == pytest.approx(length_mm * expected_scale)
+            total_e = float(profile[-1] - profile[0])
+            assert total_e > 0.0
+            if role == "conformal_continuous_course_fragment":
+                # Fiber deduction lowers net resin extrusion relative to the old broken 1.2x boost.
+                assert total_e < length_mm * 1.15
     # The job stores bead centre-lines; its last 0.5 mm resin bead is centred
     # at 6.75 mm and therefore has a 7.0 mm physical top extent.
     assert max(float(path[:, 2].max()) for group in source_job.material_paths for path in group.paths) == pytest.approx(6.75)
@@ -598,7 +613,12 @@ def test_main_ui_planar_fiber_enabled_keeps_resin_only_height_grid(tmp_path: Pat
     assert result["nominal_final_height_mm"] == pytest.approx(7.0)
     assert result["height_plan"]["fiber_layer_count"] == 12
     assert result["fiber_reinforcement"]["automatic_resin_z_raise"] is False
-    assert result["fiber_reinforcement"]["post_fiber_resin_extrusion_height"]["enabled"] is False
+    dyn = result["fiber_reinforcement"]["dynamic_resin_extrusion"]
+    assert dyn["enabled"] is True
+    assert dyn["format"] == "conformal_dynamic_resin_fiber_aware_v2"
+    assert dyn["with_fiber_segment_count"] > 0
+    assert dyn["min_applied_extrusion_ratio"] == pytest.approx(0.8)
+    assert dyn["max_applied_extrusion_ratio"] == pytest.approx(1.0)
 
 
 def test_bending_continuous_courses_and_fiber_use_the_full_rectangle_without_grips():
@@ -607,6 +627,7 @@ def test_bending_continuous_courses_and_fiber_use_the_full_rectangle_without_gri
             "part_length_mm": ["40"],
             "part_width_mm": ["20"],
             "part_height_mm": ["4"],
+            "amplitude_mm": ["0.6"],
             "specimen_variant": ["bending"],
             # The bending export must ignore any stale tensile control value.
             "grip_end_length_mm": ["8"],
@@ -796,6 +817,7 @@ def test_conformal_debug_export_is_opt_in_and_never_becomes_core_input(tmp_path:
             "part_width_mm": ["8"],
             "part_height_mm": ["1"],
             "layer_height_mm": ["0.5"],
+            "amplitude_mm": ["0.15"],
             "wall_width_mm": ["2"],
             "base_cell_size_mm": ["3"],
             "surface_start_layer": ["0"],

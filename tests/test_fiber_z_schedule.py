@@ -97,10 +97,18 @@ def test_honeycomb_fiber_keeps_all_resin_layers_and_uses_local_surface_z(planar,
     resin_after = [g for g in after.material_paths if g.material == 'R']
     for left, right in zip(resin_before, resin_after):
         assert len(left.paths) == len(right.paths)
+        roles = after.meta['path_roles']['R'][str(left.layer_index)]
+        has_fiber_below = (left.layer_index - 1) in selected
         for a, b in zip(left.paths, right.paths):
             np.testing.assert_array_equal(a, b)  # XYZ, ABC and path ordering.
-        for a, b in zip(left.extrusion, right.extrusion):
-            np.testing.assert_array_equal(a, b)
+        for path, a, b, role in zip(left.paths, left.extrusion, right.extrusion, roles):
+            if has_fiber_below and role == 'conformal_continuous_course_fragment':
+                seg_len = np.linalg.norm(np.diff(path[:, :3], axis=0), axis=1)
+                expected_deduction = (0.1 / 0.5) * seg_len
+                expected = np.maximum(np.diff(a) - expected_deduction, 0.25 * seg_len)
+                np.testing.assert_allclose(np.diff(b), expected, rtol=1e-10, atol=1e-10)
+            else:
+                np.testing.assert_array_equal(a, b)
     for group in before.travel_paths:
         current = next(g for g in after.travel_paths if g.layer_index == group.layer_index)
         for a, b in zip(group.paths, current.paths):

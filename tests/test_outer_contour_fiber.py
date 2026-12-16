@@ -121,8 +121,20 @@ def test_outline_adds_one_closed_path_per_existing_fiber_layer_without_changing_
         assert len(group.paths) == len(original.paths) + offset
         for old, new in zip(original.paths, group.paths[offset:]):
             np.testing.assert_array_equal(new, old)
-        for old, new in zip(original.extrusion, group.extrusion[offset:]):
-            np.testing.assert_array_equal(new, old)
+        if group.material == "R":
+            roles = after.meta["path_roles"]["R"][str(group.layer_index)]
+            has_fiber_below = (group.layer_index - 1) in selected
+            for path, old, new, role in zip(original.paths, original.extrusion, group.extrusion, roles):
+                if has_fiber_below and role == "conformal_outer_boundary":
+                    seg_len = np.linalg.norm(np.diff(path[:, :3], axis=0), axis=1)
+                    expected_deduction = (0.1 / 0.5) * seg_len
+                    expected = np.maximum(np.diff(old) - expected_deduction, 0.25 * seg_len)
+                    np.testing.assert_allclose(np.diff(new), expected, rtol=1e-10, atol=1e-10)
+                else:
+                    np.testing.assert_array_equal(new, old)
+        else:
+            for old, new in zip(original.extrusion, group.extrusion[offset:]):
+                np.testing.assert_array_equal(new, old)
         if not offset:
             continue
         layer = str(group.layer_index)
