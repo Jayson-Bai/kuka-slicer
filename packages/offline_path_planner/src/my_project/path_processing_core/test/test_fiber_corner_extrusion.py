@@ -1,0 +1,544 @@
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from path_processing_core.bspline_approximation import GlobalSplinePlanner
+from path_processing_core.fiber_corner_extrusion import (
+    FiberCornerCompensationConfig,
+    active_fiber_corner_config,
+    apply_corner_extrusion_profile,
+    compute_geodesic_window_curvature,
+    kuka_abc_tool_normals,
+    parse_fiber_corner_config,
+)
+from path_processing_core.npz_exporter import export_npz
+from path_processing_core.parallel_npz_exporter import export_npz_parallel_by_layer
+from path_processing_core.polynomial_interpolator import (
+    sample_global_curve,
+    sample_global_curve_columns,
+    sample_global_curve_iter,
+)
+from path_processing_core.types import (
+    GlobalCurveCommand,
+    MCommand,
+    MoveCommand,
+    Position,
+    ResetECommand,
+    ToolChangeCommand,
+)
+
+
+def _pos(x: float, y: float, z: float = 0.6, a: float = 0.0, b: float = 0.0, c: float = 0.0) -> Position:
+    return Position(x=x, y=y, z=z, a=a, b=b, c=c)
+
+
+def _u_turn_points(
+    straight_len: float = 40.0,
+    radius: float = 5.0,
+    arc_steps: int = 90,
+    z: float = 0.6,
+) -> list[Position]:
+    """Long straight -> 180 deg semicircular corner -> long return straight."""
+    pts = [_pos(0.0, 0.0, z), _pos(straight_len, 0.0, z)]
+    cx, cy = straight_len, radius
+    for i in range(1, arc_steps + 1):
+        theta = -0.5 * math.pi + math.pi * (i / arc_steps)
+        pts.append(_pos(cx + radius * math.cos(theta), cy + radius * math.sin(theta), z))
+    pts.append(_pos(0.0, 2.0 * radius, z))
+    return pts
+
+
+def _bubble_turn_points(
+    straight_len: float = 35.0,
+    radius: float = 5.0,
+    pitch: float = 4.0,
+    z: float = 0.6,
+) -> list[Position]:
+    """G1 tangent three-arc bubble turn matching the benchmark fiber JSON."""
+    half_p = 0.5 * pitch
+    # Entry/exit tangent fillet of radius R transitioning to main circle of radius R
+    # Center of entry fillet: (x_tan, +R), center of main bubble: (x_main, half_p)
+    # Distance between centers = 2R, vertical offset = R - half_p.
+    dy = radius - half_p
+    dx = math.sqrt(max(0.0, (2.0 * radius) ** 2 - dy * dy))
+    x_tan = straight_len
+    x_main = x_tan + dx
+    cy_main = half_p
+    alpha = math.atan2(dy, dx)
+
+    pts = [_pos(0.0, 0.0, z), _pos(x_tan, 0.0, z)]
+    # 1. Entry fillet: center (x_tan, -R), angle from +pi/2 down to alpha (Wait: bends downward first)
+    # Entry fillet bends away from midline (-Y), center at (x_tan, -R):
+    # Wait: dy from (x_tan, -R) to (x_main, half_p) is R + half_p.
+    dy_out = radius + half_p
+    dx_out = math.sqrt((2.0 * radius) ** 2 - dy_out * dy_out)
+    x_main = x_tan + dx_out
+    ang_contact = math.atan2(dy_out, dx_out)
+    # Entry arc (clockwise from pi/2 to ang_contact around (x_tan, -R))
+    for i in range(1, 25):
+        ang = 0.5 * math.pi + (ang_contact - 0.5 * math.pi) * (i / 24)
+        pts.append(_pos(x_tan + radius * math.cos(ang), -radius + radius * math.sin(ang), z))
+    # Main bubble arc (counter-clockwise from ang_contact - pi to pi - ang_contact around (x_main, half_p))
+    a_start = ang_contact - math.pi
+    a_end = math.pi - ang_contact
+    for i in range(1, 91):
+        ang = a_start + (a_end - a_start) * (i / 90)
+        pts.append(_pos(x_main + radius * math.cos(ang), cy_main + radius * math.sin(ang), z))
+    # Exit fillet (clockwise around (x_tan, pitch + R) from -ang_contact to -pi/2)
+    for i in range(1, 25):
+        ang = -ang_contact + (-0.5 * math.pi - (-ang_contact)) * (i / 24)
+        pts.append(_pos(x_tan + radius * math.cos(ang), pitch + radius + radius * math.sin(ang), z))
+    pts.append(_pos(0.0, pitch, z))
+    return pts
+
+
+def _polyline_curve(
+    points: list[Position],
+    *,
+    e_per_mm: float = 1.0,
+    start_e: float = 0.0,
+    feedrate_mm_min: float = 600.0,
+    e_profile: list[float] | None = None,
+) -> GlobalCurveCommand:
+    total_len = sum(
+        math.dist((a.x, a.y, a.z), (b.x, b.y, b.z))
+        for a, b in zip(points, points[1:])
+    )
+    delta_e = (e_profile[-1] - e_profile[0]) if e_profile is not None else total_len * e_per_mm
+    return GlobalCurveCommand(
+        type="PRINT",
+        cmd="POLYLINE",
+        start_pos=points[0],
+        control_points=points[1:],
+        e_val=start_e + delta_e,
+        delta_e=delta_e,
+        feedrate=feedrate_mm_min,
+        line=1,
+        raw="test_fiber | fiber_source_polyline",
+        e_profile=e_profile,
+    )
+
+
+def _moves_from_points(
+    points: list[Position],
+    *,
+    e_per_mm: float = 1.0,
+    feedrate_mm_min: float = 600.0,
+    layer: int = 0,
+    subtype: str = "FIBER_PRINT",
+    source_path_id: str | None = None,
+    start_e: float = 0.0,
+) -> list[MoveCommand]:
+    moves = []
+    curr_e = start_e
+    for idx, (p0, p1) in enumerate(zip(points, points[1:]), start=1):
+        dist = math.dist((p0.x, p0.y, p0.z), (p1.x, p1.y, p1.z))
+        de = dist * e_per_mm
+        curr_e += de
+        moves.append(
+            MoveCommand(
+                type="PRINT",
+                cmd="G1",
+                start_pos=p0,
+                pos=p1,
+                e_val=curr_e,
+                delta_e=de,
+                feedrate=feedrate_mm_min,
+                line=idx,
+                layer=layer,
+                subtype=subtype,
+                raw="external_npz_print_source",
+                source_path_id=source_path_id,
+            )
+        )
+    return moves
+
+
+def test_config_validation_and_coercion():
+    default_cfg = FiberCornerCompensationConfig()
+    assert default_cfg.enabled is False
+    assert default_cfg.is_active() is False
+    assert active_fiber_corner_config(default_cfg) is None
+    assert active_fiber_corner_config(None) is None
+
+    parsed = parse_fiber_corner_config(
+        {
+            "enabled": True,
+            "effective_half_width_mm": 0.6,
+            "straight_radius_mm": 18.0,
+            "corner_radius_mm": 6.0,
+            "max_extrusion_scale": 1.3,
+            "window_length_mm": 1.2,
+            "cap_extrusion_rate": False,
+        }
+    )
+    assert parsed is not None and parsed.is_active() is True
+    assert parsed.to_dict()["effective_half_width_mm"] == pytest.approx(0.6)
+
+    with pytest.raises(ValueError, match="effective_half_width_mm"):
+        FiberCornerCompensationConfig(enabled=True, effective_half_width_mm=-0.1)
+    with pytest.raises(ValueError, match="straight_radius_mm"):
+        FiberCornerCompensationConfig(enabled=True, straight_radius_mm=0.0)
+    with pytest.raises(ValueError, match="corner_radius_mm"):
+        FiberCornerCompensationConfig(
+            enabled=True, straight_radius_mm=10.0, corner_radius_mm=12.0
+        )
+    with pytest.raises(ValueError, match="max_extrusion_scale"):
+        FiberCornerCompensationConfig(enabled=True, max_extrusion_scale=0.95)
+    with pytest.raises(ValueError, match="window_length_mm"):
+        FiberCornerCompensationConfig(enabled=True, window_length_mm=0.0)
+
+
+def test_straight_and_near_straight_stay_exact_1x():
+    cfg = FiberCornerCompensationConfig(
+        enabled=True,
+        effective_half_width_mm=0.8,
+        straight_radius_mm=15.0,
+        corner_radius_mm=8.0,
+        max_extrusion_scale=1.4,
+        window_length_mm=1.5,
+        cap_extrusion_rate=True,
+    )
+
+    # 1. Pure straight polyline with uneven segment lengths
+    straight_pts = [_pos(0.0, 0.0), _pos(1.0, 0.0), _pos(51.0, 0.0), _pos(60.0, 0.0)]
+    straight_curve = _polyline_curve(straight_pts)
+    base_cols = sample_global_curve_columns(straight_curve, dt=0.004, target_velocity=10.0)
+    comp_cols = sample_global_curve_columns(
+        straight_curve, dt=0.004, target_velocity=10.0, fiber_corner_compensation=cfg
+    )
+    assert base_cols is not None and comp_cols is not None
+    assert len(base_cols[0]) == len(comp_cols[0])
+    np.testing.assert_allclose(comp_cols[6], base_cols[6], atol=1e-9)
+
+    # 2. Gentle arc (R = 25 mm > straight_radius_mm = 15 mm) -> near-straight, strictly 1.0x
+    gentle_pts = _u_turn_points(straight_len=20.0, radius=25.0, arc_steps=180)
+    gentle_curve = _polyline_curve(gentle_pts)
+    base_g = sample_global_curve_columns(gentle_curve, dt=0.004, target_velocity=10.0)
+    comp_g = sample_global_curve_columns(
+        gentle_curve, dt=0.004, target_velocity=10.0, fiber_corner_compensation=cfg
+    )
+    assert base_g is not None and comp_g is not None
+    assert len(base_g[0]) == len(comp_g[0])
+    np.testing.assert_allclose(comp_g[6], base_g[6], atol=1e-9)
+
+
+def test_semicircle_u_turn_matches_outer_arc_length_and_caps_extrusion_rate():
+    radius = 5.0
+    r_eff = 0.5
+    cfg = FiberCornerCompensationConfig(
+        enabled=True,
+        effective_half_width_mm=r_eff,
+        straight_radius_mm=15.0,
+        corner_radius_mm=8.0,
+        max_extrusion_scale=1.4,
+        window_length_mm=1.5,
+        cap_extrusion_rate=True,
+    )
+    pts = _u_turn_points(straight_len=40.0, radius=radius, arc_steps=120)
+    curve = _polyline_curve(pts, e_per_mm=1.0)
+
+    base = sample_global_curve_columns(curve, dt=0.004, target_velocity=10.0)
+    comp = sample_global_curve_columns(
+        curve, dt=0.004, target_velocity=10.0, fiber_corner_compensation=cfg
+    )
+    comp_iter = sample_global_curve(
+        curve, dt=0.004, target_velocity=10.0, fiber_corner_compensation=cfg
+    )
+    assert base is not None and comp is not None
+    xs, ys, zs, aa, bb, cc, es = comp
+    assert len(comp_iter) == len(xs)
+    np.testing.assert_allclose(xs, [p.pos.x for p in comp_iter], atol=1e-9)
+    np.testing.assert_allclose(ys, [p.pos.y for p in comp_iter], atol=1e-9)
+    np.testing.assert_allclose(es, [p.e for p in comp_iter], atol=1e-9)
+
+    ds = np.hypot(np.diff(xs), np.diff(ys))
+    de = np.diff(es)
+    mid_x = 0.5 * (xs[:-1] + xs[1:])
+    valid = ds > 1e-5
+    ratio = de[valid] / ds[valid]
+    mx = mid_x[valid]
+
+    # Interior straight section (x in [5, 35], far from tangent at x=40): strictly 1.0x
+    straight_mask = (mx > 5.0) & (mx < 35.0)
+    assert np.any(straight_mask)
+    np.testing.assert_allclose(ratio[straight_mask], 1.0, atol=1e-6)
+
+    # Interior semicircular arc (x > 42): exact outer-arc multiplier 1 + r_eff / R = 1.10
+    arc_mask = mx > 42.0
+    assert np.any(arc_mask)
+    expected_arc_ratio = 1.0 + r_eff / radius
+    np.testing.assert_allclose(ratio[arc_mask], expected_arc_ratio, atol=2e-3)
+
+    # Total extra extrusion matches outer arc minus centerline arc: r_eff * pi
+    extra_e = float(es[-1] - base[6][-1])
+    assert extra_e == pytest.approx(r_eff * math.pi, rel=0.04)
+
+    # Extrusion rate dE/dt stays capped at nominal cruise rate (10 mm/s)
+    de_dt = de / 0.004
+    assert float(np.max(de_dt)) <= 10.05
+    # Corner TCP speed slows down smoothly below 10 mm/s
+    v_tcp = ds[valid] / 0.004
+    assert float(np.median(v_tcp[arc_mask])) == pytest.approx(10.0 / expected_arc_ratio, rel=0.02)
+    assert float(np.median(v_tcp[straight_mask])) == pytest.approx(10.0, rel=0.02)
+    # Total duration increased slightly because corner slowed down
+    assert len(xs) > len(base[0])
+
+
+def test_bubble_turn_inflection_points_have_no_spike_and_clamp_holds():
+    pts = _bubble_turn_points(straight_len=35.0, radius=3.0, pitch=4.0)
+    curve = _polyline_curve(pts, e_per_mm=1.0)
+    cfg = FiberCornerCompensationConfig(
+        enabled=True,
+        effective_half_width_mm=1.1,
+        straight_radius_mm=15.0,
+        corner_radius_mm=8.0,
+        max_extrusion_scale=1.25,
+        window_length_mm=1.5,
+        cap_extrusion_rate=True,
+    )
+    cols = sample_global_curve_columns(
+        curve, dt=0.004, target_velocity=10.0, fiber_corner_compensation=cfg
+    )
+    assert cols is not None
+    xs, ys, _, _, _, _, es = cols
+    ds = np.hypot(np.diff(xs), np.diff(ys))
+    de = np.diff(es)
+    assert np.all(de >= -1e-12)
+    valid = ds > 1e-5
+    ratio = de[valid] / ds[valid]
+    assert float(np.min(ratio)) >= 1.0 - 1e-6
+    # Raw 1 + 1.1/3 = 1.367 must be clamped to 1.25 with no inflection jump spike
+    # (chord distance across a curved 4 ms step is ~0.04% shorter than polyline arc)
+    assert float(np.max(ratio)) <= 1.25 + 1e-3
+    assert float(np.max(de / 0.004)) <= 10.05
+
+
+def test_geodesic_curvature_ignores_out_of_plane_z_slope_and_detects_tilted_plane_turn():
+    # 1. Straight in XY with sinusoidal Z hills + matching KUKA B tilt normals:
+    #    bending is purely in the normal plane -> geodesic curvature == 0.
+    n = 300
+    xs = np.linspace(0.0, 60.0, n)
+    ys = np.zeros(n)
+    zs = 3.0 * np.sin(2.0 * math.pi * xs / 20.0)
+    dz_dx = 3.0 * (2.0 * math.pi / 20.0) * np.cos(2.0 * math.pi * xs / 20.0)
+    # Surface normal in XZ plane: (-dz_dx, 0, 1) normalized -> KUKA B = atan2(-dz_dx, 1)
+    b_deg = np.rad2deg(np.arctan2(-dz_dx, 1.0))
+    normals = kuka_abc_tool_normals(np.zeros(n), b_deg, np.zeros(n))
+    pts = np.column_stack((xs, ys, zs))
+    arc_s = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))))
+    kappa_g = compute_geodesic_window_curvature(pts, arc_s, normals, window_length_mm=1.5)
+    assert float(np.max(kappa_g)) < 1e-6
+
+    # 2. Circular turn of R = 5 mm lying on a 25 deg tilted plane (rotated around Y)
+    tilt = math.radians(25.0)
+    r = 5.0
+    ang = np.linspace(0.0, math.pi, 180)
+    lx = r * np.cos(ang)
+    ly = r * np.sin(ang)
+    tx = lx * math.cos(tilt)
+    ty = ly
+    tz = -lx * math.sin(tilt)
+    t_pts = np.column_stack((tx, ty, tz))
+    t_arc = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(t_pts, axis=0), axis=1))))
+    t_normals = kuka_abc_tool_normals(
+        np.zeros(len(ang)), np.full(len(ang), 25.0), np.zeros(len(ang))
+    )
+    t_kappa = compute_geodesic_window_curvature(t_pts, t_arc, t_normals, window_length_mm=1.5)
+    assert float(np.median(t_kappa)) == pytest.approx(1.0 / r, rel=5e-3)
+
+
+def test_bspline_branch_iter_columns_parity_and_zero_e_connector_preserved():
+    pts = [_pos(0.0, 0.0), _pos(5.0, 0.0), _pos(10.0, 0.0)] + _u_turn_points(
+        straight_len=30.0, radius=5.0, arc_steps=80
+    )[1:]
+    moves = _moves_from_points(pts, e_per_mm=1.0, subtype="CONTINUOUS_SOURCE_PRINT")
+    # Make first 10 mm a zero-E connector to verify zero-E segments stay zero
+    zero_len_moves = []
+    running_e = 0.0
+    for m in moves:
+        is_conn = m.pos.x <= 10.0 + 1e-6 and m.pos.y <= 1e-6
+        de = 0.0 if is_conn else m.delta_e
+        running_e += de
+        zero_len_moves.append(
+            MoveCommand(
+                type=m.type,
+                cmd=m.cmd,
+                start_pos=m.start_pos,
+                pos=m.pos,
+                e_val=running_e,
+                delta_e=de,
+                feedrate=m.feedrate,
+                line=m.line,
+                layer=m.layer,
+                subtype=m.subtype,
+                raw=m.raw,
+                source_path_id="spline-1",
+            )
+        )
+
+    planner = GlobalSplinePlanner()
+    gc = planner.fit_global_curve(
+        zero_len_moves,
+        corner_angle_deg=45.0,
+        corner_retreat_ratio=0.65,
+        density=0,
+        degree=3,
+        preserve_source_e=True,
+    )
+    assert gc is not None and gc.cmd == "SPLINE"
+
+    cfg = FiberCornerCompensationConfig(
+        enabled=True,
+        effective_half_width_mm=0.5,
+        straight_radius_mm=15.0,
+        corner_radius_mm=8.0,
+        max_extrusion_scale=1.35,
+        window_length_mm=1.5,
+        cap_extrusion_rate=True,
+    )
+    cols = sample_global_curve_columns(
+        gc, dt=0.004, target_velocity=10.0, fiber_corner_compensation=cfg
+    )
+    iter_pts = list(
+        sample_global_curve_iter(
+            gc, dt=0.004, target_velocity=10.0, fiber_corner_compensation=cfg
+        )
+    )
+    assert cols is not None
+    xs, ys, zs, aa, bb, cc, es = cols
+    assert len(iter_pts) == len(xs)
+    np.testing.assert_allclose(xs, [p.pos.x for p in iter_pts], atol=1e-9)
+    np.testing.assert_allclose(ys, [p.pos.y for p in iter_pts], atol=1e-9)
+    np.testing.assert_allclose(es, [p.e for p in iter_pts], atol=1e-9)
+
+    # Zero-E connector (x < 9.0, y < 1.0) remains strictly zero E
+    conn_mask = (xs < 9.0) & (ys < 1.0)
+    assert np.any(conn_mask)
+    assert float(np.max(es[conn_mask])) <= 1e-6
+
+    # Corner region got amplified outer-arc extrusion
+    assert float(es[-1]) > float(gc.e_val) + 1.0
+
+
+def test_export_npz_isolates_fiber_from_resin_cut_and_matches_parallel(tmp_path: Path):
+    def _build_two_layer_commands():
+        cmds = []
+        line = 1
+        for layer in (0, 1):
+            z_r = 0.5 * (layer + 1)
+            z_f = z_r + 0.1
+            resin_pts = _u_turn_points(straight_len=25.0, radius=4.0, arc_steps=60, z=z_r)
+            fiber_pts = _u_turn_points(straight_len=30.0, radius=5.0, arc_steps=80, z=z_f)
+
+            # Resin (tool 2 -> gcode T1)
+            cmds.append(ToolChangeCommand(type="TOOL_CHANGE", tool=1, line=line, layer=layer, subtype="RESIN_PRINT", raw="T1"))
+            line += 1
+            cmds.append(ResetECommand(type="RESET_E", val=0.0, line=line, layer=layer, subtype="RESIN_PRINT", raw="G92 E0", pose=resin_pts[0]))
+            line += 1
+            r_moves = _moves_from_points(resin_pts, e_per_mm=0.4, layer=layer, subtype="RESIN_PRINT", source_path_id=f"r:{layer}")
+            for m in r_moves:
+                m.line = line
+                line += 1
+            cmds.extend(r_moves)
+            cmds.append(ResetECommand(type="RESET_E", val=0.0, line=line, layer=layer, subtype="RESIN_PRINT", raw="external_npz_path_reset", pose=resin_pts[-1]))
+            line += 1
+
+            # Fiber (tool 1 -> gcode T0) + CUT
+            cmds.append(ToolChangeCommand(type="TOOL_CHANGE", tool=0, line=line, layer=layer, subtype="FIBER_PRINT", raw="T0"))
+            line += 1
+            cmds.append(ResetECommand(type="RESET_E", val=0.0, line=line, layer=layer, subtype="FIBER_PRINT", raw="G92 E0", pose=resin_pts[-1]))
+            line += 1
+            cmds.append(MoveCommand(type="TRAVEL", cmd="G0", start_pos=resin_pts[-1], pos=fiber_pts[0], e_val=0.0, delta_e=0.0, feedrate=1200.0, line=line, layer=layer, subtype="TRAVEL", raw="external_npz_travel"))
+            line += 1
+            f_moves = _moves_from_points(fiber_pts, e_per_mm=1.0, layer=layer, subtype="FIBER_PRINT", source_path_id=f"f:{layer}")
+            for m in f_moves:
+                m.line = line
+                line += 1
+            cmds.extend(f_moves)
+            cmds.append(MCommand(type="M_COMMAND", code="CUT", params={"P": 1.0}, line=line, layer=layer, subtype="FIBER_PRINT", raw="external_npz_cut", tool=0))
+            line += 1
+            cmds.append(ResetECommand(type="RESET_E", val=0.0, line=line, layer=layer, subtype="FIBER_PRINT", raw="external_npz_path_reset", pose=fiber_pts[-1]))
+            line += 1
+        return cmds
+
+    cfg = FiberCornerCompensationConfig(
+        enabled=True,
+        effective_half_width_mm=0.5,
+        straight_radius_mm=15.0,
+        corner_radius_mm=8.0,
+        max_extrusion_scale=1.3,
+        window_length_mm=1.5,
+        cap_extrusion_rate=True,
+    )
+
+    off_path = tmp_path / "off.npz"
+    on_path = tmp_path / "on.npz"
+    par_path = tmp_path / "par.npz"
+    common = dict(
+        dt=0.004,
+        default_feed_mm_s=15.0,
+        enable_extrude_wait=True,
+        external_npz_cut_absolute_e=True,
+        cut_lift_mm=20.0,
+        cut_retract_ratio=0.5,
+    )
+    export_npz(_build_two_layer_commands(), str(off_path), **common)
+    export_npz(_build_two_layer_commands(), str(on_path), fiber_corner_compensation=cfg, **common)
+    export_npz_parallel_by_layer(
+        _build_two_layer_commands(),
+        str(par_path),
+        max_workers=2,
+        fiber_corner_compensation=cfg,
+        **common,
+    )
+
+    with (
+        np.load(off_path, allow_pickle=False) as off_d,
+        np.load(on_path, allow_pickle=False) as on_d,
+        np.load(par_path, allow_pickle=False) as par_d,
+    ):
+        # 1. Manifest records config only when active
+        m_off = json.loads(str(off_d["core_injection_manifest"].item()))
+        m_on = json.loads(str(on_d["core_injection_manifest"].item()))
+        assert "fiber_corner_compensation" not in m_off["base_parameters"]
+        assert m_on["base_parameters"]["fiber_corner_compensation"] == cfg.to_dict()
+
+        # 2. Resin trajectories (tool_id == 2) are unchanged
+        r_off = off_d["tool_id"] == 2
+        r_on = on_d["tool_id"] == 2
+        np.testing.assert_allclose(off_d["x"][r_off], on_d["x"][r_on], atol=1e-6)
+        np.testing.assert_allclose(off_d["y"][r_off], on_d["y"][r_on], atol=1e-6)
+        np.testing.assert_array_equal(off_d["e"][r_off], on_d["e"][r_on])
+
+        # 3. Fiber print E increased at corners while CUT sync payloads stayed identical
+        mt_vocab = {
+            int(v): k.decode()
+            for k, v in zip(on_d["move_type_vocab_keys"].tolist(), on_d["move_type_vocab_vals"].tolist())
+        }
+        ev_vocab = {
+            int(v): k.decode()
+            for k, v in zip(on_d["event_type_vocab_keys"].tolist(), on_d["event_type_vocab_vals"].tolist())
+        }
+        f_print_off = (off_d["tool_id"] == 1) & (off_d["move_type"] == 1) & (off_d["z"] < 5.0)
+        f_print_on = (on_d["tool_id"] == 1) & (on_d["move_type"] == 1) & (on_d["z"] < 5.0)
+        assert float(on_d["e"][f_print_on].max()) > float(off_d["e"][f_print_off].max()) + 1.0
+
+        sync_off = [
+            str(on_p)
+            for et, on_p in zip(off_d["event_type"].tolist(), off_d["payload"].tolist())
+            if ev_vocab.get(int(et)) == "extrude_sync"
+        ]
+        sync_on = [
+            str(on_p)
+            for et, on_p in zip(on_d["event_type"].tolist(), on_d["payload"].tolist())
+            if ev_vocab.get(int(et)) == "extrude_sync"
+        ]
+        assert sync_off == sync_on and len(sync_on) == 4
+
+        # 4. Serial and parallel exports match identically
+        for field in ("x", "y", "z", "a", "b", "c", "e", "tool_id", "move_type", "event_flag"):
+            np.testing.assert_allclose(on_d[field], par_d[field], atol=1e-6)

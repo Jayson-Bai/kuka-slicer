@@ -40,6 +40,10 @@ from .polynomial_interpolator import (
 _DEFAULT_SAMPLE_GLOBAL_CURVE_ITER = sample_global_curve_iter
 from .rsi_timing import RsiTimingAccumulator
 from .resin_coasting import ResinCoasting, validate_coasting_distance
+from .fiber_corner_extrusion import (
+    active_fiber_corner_config,
+    parse_fiber_corner_config,
+)
 from .z_safety import validate_z_safety_arrays, validate_z_safety_npz
 
 
@@ -445,6 +449,7 @@ def export_npz(
     print_job_manifest: Mapping[str, object] | None = None,
     resin_coast_distance_mm: float = 0.0,
     resin_layer_last_coast_distance_mm: float | None = None,
+    fiber_corner_compensation=None,
     _compress_npz: bool = True,
     _timing_target_layer: int | None = None,
     _initial_printed_max_z: float | None = None,
@@ -468,6 +473,8 @@ def export_npz(
         if resin_layer_last_coast_distance_mm is None
         else validate_coasting_distance(resin_layer_last_coast_distance_mm)
     )
+    parsed_fiber_corner_comp = parse_fiber_corner_config(fiber_corner_compensation)
+    active_fiber_corner_comp = active_fiber_corner_config(parsed_fiber_corner_comp)
     coasting_e_offsets: dict[int, float] = {}
     tool_offset = _validated_direct_tool_offset(
         parsed_commands,
@@ -724,6 +731,11 @@ def export_npz(
             "resin_coast_distance_mm": float(resin_coast_distance_mm),
             "resin_layer_last_coast_distance_mm": float(resin_layer_last_coast_distance_mm),
             "default_feed_mm_s": float(default_feed_mm_s),
+            **(
+                {"fiber_corner_compensation": active_fiber_corner_comp.to_dict()}
+                if active_fiber_corner_comp is not None
+                else {}
+            ),
         },
         "overrideable_parameters": [
             "tool_offset",
@@ -1363,6 +1375,14 @@ def export_npz(
         }
         if sample_profile is not None:
             sample_kwargs["profile"] = sample_profile
+        if (
+            active_fiber_corner_comp is not None
+            and current_tool == 1
+            and not in_cut_sequence
+            and gc.type in ("PRINT", "PRINT_FIT")
+            and float(gc.delta_e) > 0.0
+        ):
+            sample_kwargs["fiber_corner_compensation"] = active_fiber_corner_comp
         time_acc_s = getattr(gc, "time_acc_s", None)
         if is_waypoint_preserving_travel:
             points = [gc.start_pos, *gc.control_points]
