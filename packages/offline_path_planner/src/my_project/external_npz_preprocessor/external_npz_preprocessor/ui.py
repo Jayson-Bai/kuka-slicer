@@ -77,6 +77,15 @@ class ExternalNpzPreprocessorWindow(QtWidgets.QWidget):
         self.cut_retract_ratio = self._spin(0.5, minimum=0.0, maximum=10.0)
         self.fiber_fan = QtWidgets.QCheckBox()
         self.fiber_fan.setChecked(True)
+        self.fiber_corner_comp_enabled = QtWidgets.QCheckBox()
+        self.fiber_corner_comp_enabled.setChecked(False)
+        self.fiber_corner_effective_half_width = self._spin(0.5, minimum=0.0, maximum=50.0)
+        self.fiber_corner_straight_radius = self._spin(15.0, minimum=0.1, maximum=1000.0)
+        self.fiber_corner_full_radius = self._spin(8.0, minimum=0.1, maximum=1000.0)
+        self.fiber_corner_max_extrusion_scale = self._spin(1.25, minimum=1.0, maximum=5.0)
+        self.fiber_corner_curvature_window = self._spin(1.5, minimum=0.1, maximum=50.0)
+        self.fiber_corner_cap_extrusion_rate = QtWidgets.QCheckBox()
+        self.fiber_corner_cap_extrusion_rate.setChecked(True)
         self.travel_feed = self._spin(10.0)
         self.first_layer_travel_feed = self._spin(10.0, minimum=0.001)
         self.prime_settle_s = self._spin(0.5)
@@ -111,15 +120,16 @@ class ExternalNpzPreprocessorWindow(QtWidgets.QWidget):
             ),
             ("树脂温度 C", self.resin_temp, "纤维温度 C", self.fiber_temp),
             ("树脂预挤出长度 mm", self.resin_prime_length, "CUT 回抽比例", self.cut_retract_ratio),
-            ("树脂预挤出速度 mm/s", self.resin_prime_speed, "", QtWidgets.QLabel("")),
-            ("树脂回抽长度 mm", self.resin_retract_length, "", QtWidgets.QLabel("")),
-            ("树脂回抽速度 mm/s", self.resin_retract_speed, "", QtWidgets.QLabel("")),
+            ("树脂预挤出速度 mm/s", self.resin_prime_speed, "纤维拐角外圈补偿", self.fiber_corner_comp_enabled),
+            ("树脂回抽长度 mm", self.resin_retract_length, "拐角有效半宽 mm", self.fiber_corner_effective_half_width),
+            ("树脂回抽速度 mm/s", self.resin_retract_speed, "直道判定半径 mm", self.fiber_corner_straight_radius),
             ("树脂风扇", self.resin_fan, "纤维风扇", self.fiber_fan),
             ("预挤出稳定等待 s", self.prime_settle_s, "非首层空走速度 mm/s", self.travel_feed),
             ("左下角 X mm", self.start_x, "左下角 Y mm", self.start_y),
-            ("", QtWidgets.QLabel(""), "默认 A", self.default_a),
-            ("", QtWidgets.QLabel(""), "默认 B", self.default_b),
-            ("", QtWidgets.QLabel(""), "默认 C", self.default_c),
+            ("满补偿半径 mm", self.fiber_corner_full_radius, "默认 A", self.default_a),
+            ("拐角最大挤出倍率", self.fiber_corner_max_extrusion_scale, "默认 B", self.default_b),
+            ("曲率滑窗长度 mm", self.fiber_corner_curvature_window, "默认 C", self.default_c),
+            ("外圈送丝速率封顶", self.fiber_corner_cap_extrusion_rate, "", QtWidgets.QLabel("")),
         ]
         for row, (left_label, left_widget, right_label, right_widget) in enumerate(rows, start=1):
             if left_label:
@@ -244,6 +254,13 @@ class ExternalNpzPreprocessorWindow(QtWidgets.QWidget):
         self.fiber_temp.setValue(params.fiber.temperature_c)
         self.cut_retract_ratio.setValue(params.export.cut_retract_ratio)
         self.fiber_fan.setChecked(params.fiber.fan_enabled)
+        self.fiber_corner_comp_enabled.setChecked(params.fiber.corner_outer_arc_compensation_enabled)
+        self.fiber_corner_effective_half_width.setValue(params.fiber.corner_effective_half_width_mm)
+        self.fiber_corner_straight_radius.setValue(params.fiber.corner_straight_radius_mm)
+        self.fiber_corner_full_radius.setValue(params.fiber.corner_full_radius_mm)
+        self.fiber_corner_max_extrusion_scale.setValue(params.fiber.corner_max_extrusion_scale)
+        self.fiber_corner_curvature_window.setValue(params.fiber.corner_curvature_window_mm)
+        self.fiber_corner_cap_extrusion_rate.setChecked(params.fiber.corner_cap_extrusion_rate)
         self.travel_feed.setValue(params.travel_feed_mm_s)
         self.first_layer_travel_feed.setValue(params.first_layer_travel_feed_mm_s)
         self.prime_settle_s.setValue(params.prime_settle_s)
@@ -275,6 +292,13 @@ class ExternalNpzPreprocessorWindow(QtWidgets.QWidget):
                 start_accel_s=self.fiber_start_accel.value(),
                 temperature_c=self.fiber_temp.value(),
                 fan_enabled=self.fiber_fan.isChecked(),
+                corner_outer_arc_compensation_enabled=self.fiber_corner_comp_enabled.isChecked(),
+                corner_effective_half_width_mm=self.fiber_corner_effective_half_width.value(),
+                corner_straight_radius_mm=self.fiber_corner_straight_radius.value(),
+                corner_full_radius_mm=self.fiber_corner_full_radius.value(),
+                corner_max_extrusion_scale=self.fiber_corner_max_extrusion_scale.value(),
+                corner_curvature_window_mm=self.fiber_corner_curvature_window.value(),
+                corner_cap_extrusion_rate=self.fiber_corner_cap_extrusion_rate.isChecked(),
             ),
             travel_feed_mm_s=self.travel_feed.value(),
             first_layer_travel_feed_mm_s=self.first_layer_travel_feed.value(),

@@ -186,3 +186,33 @@ def test_negative_prime_settle_s_in_json_is_rejected(tmp_path):
 
     with pytest.raises(ValueError, match=r"^prime_settle_s must be >= 0$"):
         load_print_params(path)
+
+
+
+def test_fiber_corner_compensation_round_trip_and_legacy_defaults(tmp_path):
+    from external_npz_preprocessor.process_params import FiberProcessParams, ProcessParams
+    from external_npz_preprocessor.param_config import save_print_params
+
+    legacy = tmp_path / "legacy_no_corner.json"
+    legacy.write_text('{"params":{"fiber":{"extrusion_scale":1.05}}}', encoding="utf-8")
+    loaded_legacy = load_print_params(legacy)
+    assert loaded_legacy.fiber.extrusion_scale == pytest.approx(1.05)
+    assert loaded_legacy.fiber.corner_outer_arc_compensation_enabled is False
+    assert loaded_legacy.fiber.corner_effective_half_width_mm == pytest.approx(0.5)
+    assert loaded_legacy.fiber.corner_cap_extrusion_rate is True
+
+    saved_path = tmp_path / "with_corner.json"
+    custom = ProcessParams(
+        fiber=FiberProcessParams(
+            corner_outer_arc_compensation_enabled=True,
+            corner_effective_half_width_mm=0.65,
+            corner_straight_radius_mm=16.0,
+            corner_full_radius_mm=7.0,
+            corner_max_extrusion_scale=1.35,
+            corner_curvature_window_mm=1.2,
+            corner_cap_extrusion_rate=False,
+        )
+    )
+    save_print_params(custom, saved_path)
+    reloaded = load_print_params(saved_path)
+    assert reloaded.fiber == custom.fiber

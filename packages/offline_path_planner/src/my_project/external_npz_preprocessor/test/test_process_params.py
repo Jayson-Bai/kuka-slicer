@@ -160,3 +160,39 @@ def test_process_params_preserves_pre_prime_settle_positional_dt_slot():
 def test_prime_settle_s_rejects_non_finite_values(value):
     with pytest.raises(ValueError, match=r"^prime_settle_s must be >= 0$"):
         ProcessParams(prime_settle_s=value)
+
+
+
+def test_fiber_corner_outer_arc_compensation_defaults_and_validation():
+    params = ProcessParams()
+    assert params.fiber.corner_outer_arc_compensation_enabled is False
+    assert params.fiber.corner_effective_half_width_mm == pytest.approx(0.5)
+    assert params.fiber.corner_straight_radius_mm == pytest.approx(15.0)
+    assert params.fiber.corner_full_radius_mm == pytest.approx(8.0)
+    assert params.fiber.corner_max_extrusion_scale == pytest.approx(1.25)
+    assert params.fiber.corner_curvature_window_mm == pytest.approx(1.5)
+    assert params.fiber.corner_cap_extrusion_rate is True
+    assert params.fiber.corner_compensation_config().is_active() is False
+
+    enabled = FiberProcessParams(
+        corner_outer_arc_compensation_enabled=True,
+        corner_effective_half_width_mm=0.6,
+        corner_straight_radius_mm=18.0,
+        corner_full_radius_mm=6.0,
+        corner_max_extrusion_scale=1.3,
+        corner_curvature_window_mm=1.2,
+        corner_cap_extrusion_rate=False,
+    )
+    cfg = enabled.corner_compensation_config()
+    assert cfg.is_active() is True
+    assert cfg.effective_half_width_mm == pytest.approx(0.6)
+    assert cfg.cap_extrusion_rate is False
+
+    with pytest.raises(ValueError, match="corner_radius_mm"):
+        FiberProcessParams(
+            corner_outer_arc_compensation_enabled=True,
+            corner_straight_radius_mm=6.0,
+            corner_full_radius_mm=10.0,
+        )
+    with pytest.raises(ValueError, match="max_extrusion_scale"):
+        FiberProcessParams(corner_max_extrusion_scale=0.9)

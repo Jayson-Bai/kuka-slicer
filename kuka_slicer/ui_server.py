@@ -3985,6 +3985,41 @@ def _parse_core_process_params(
         retract_length_mm=_float_param(params, "core_fiber_retract_length", fiber_defaults.retract_length_mm),
         retract_speed_mm_s=_float_param(params, "core_fiber_retract_speed", fiber_defaults.retract_speed_mm_s),
         start_accel_s=_float_param(params, "core_fiber_start_accel", fiber_defaults.start_accel_s),
+        corner_outer_arc_compensation_enabled=_bool_param(
+            params,
+            "core_fiber_corner_outer_arc_compensation",
+            fiber_defaults.corner_outer_arc_compensation_enabled,
+        ),
+        corner_effective_half_width_mm=_float_param(
+            params,
+            "core_fiber_corner_effective_half_width",
+            fiber_defaults.corner_effective_half_width_mm,
+        ),
+        corner_straight_radius_mm=_float_param(
+            params,
+            "core_fiber_corner_straight_radius",
+            fiber_defaults.corner_straight_radius_mm,
+        ),
+        corner_full_radius_mm=_float_param(
+            params,
+            "core_fiber_corner_full_radius",
+            fiber_defaults.corner_full_radius_mm,
+        ),
+        corner_max_extrusion_scale=_float_param(
+            params,
+            "core_fiber_corner_max_extrusion_scale",
+            fiber_defaults.corner_max_extrusion_scale,
+        ),
+        corner_curvature_window_mm=_float_param(
+            params,
+            "core_fiber_corner_curvature_window",
+            fiber_defaults.corner_curvature_window_mm,
+        ),
+        corner_cap_extrusion_rate=_bool_param(
+            params,
+            "core_fiber_corner_cap_extrusion_rate",
+            fiber_defaults.corner_cap_extrusion_rate,
+        ),
     )
     export = module.CoreExportParams(
         # Machine calibration is injected only by the live upper computer.
@@ -10062,6 +10097,18 @@ def _index_html() -> str:
                 <div class="fieldGroup"><label for="coreFiberFirstLayerFeed">首层速度 mm/s</label><input id="coreFiberFirstLayerFeed" type="number" min="0.001" step="0.001" value="10"></div>
               </div>
             </div>
+            <div class="coreParameterSubgroup">
+              <h5 title="仅在弯曲半径小于直道判定半径的拐角平滑提升至外圈弧长挤出，直线/近似直线保持原挤出倍率。">拐角外圈挤出补偿</h5>
+              <div class="prusaSettingsGrid">
+                <div class="fieldGroup compactOptions"><label class="checkboxLabel" for="coreFiberCornerOuterArcCompensation"><input id="coreFiberCornerOuterArcCompensation" type="checkbox"> 启用拐角外圈补偿</label></div>
+                <div class="fieldGroup compactOptions"><label class="checkboxLabel" for="coreFiberCornerCapExtrusionRate"><input id="coreFiberCornerCapExtrusionRate" type="checkbox" checked> 拐角送丝速率封顶</label></div>
+                <div class="fieldGroup"><label for="coreFiberCornerEffectiveHalfWidth">有效半宽 mm</label><input id="coreFiberCornerEffectiveHalfWidth" type="number" min="0" max="50" step="0.05" value="0.5"></div>
+                <div class="fieldGroup"><label for="coreFiberCornerStraightRadius">直道判定半径 mm</label><input id="coreFiberCornerStraightRadius" type="number" min="0.1" max="1000" step="0.5" value="15"></div>
+                <div class="fieldGroup"><label for="coreFiberCornerFullRadius">满补偿半径 mm</label><input id="coreFiberCornerFullRadius" type="number" min="0.1" max="1000" step="0.5" value="8"></div>
+                <div class="fieldGroup"><label for="coreFiberCornerMaxExtrusionScale">最大挤出倍率</label><input id="coreFiberCornerMaxExtrusionScale" type="number" min="1" max="5" step="0.05" value="1.25"></div>
+                <div class="fieldGroup"><label for="coreFiberCornerCurvatureWindow">曲率滑窗 mm</label><input id="coreFiberCornerCurvatureWindow" type="number" min="0.1" max="50" step="0.1" value="1.5"></div>
+              </div>
+            </div>
           </section>
           </div>
 
@@ -10801,7 +10848,10 @@ def _index_html() -> str:
         'coreResinLayerLastCoastDistance',
         'coreResinEOverride', 'coreFiberLayerHeight', 'coreFiberExtrusionScale',
         'coreFiberFeed', 'coreFiberFirstLayerFeed', 'coreFiberTemp',
-        'coreFiberStartAccel', 'coreTravelFeed',
+        'coreFiberStartAccel',
+        'coreFiberCornerEffectiveHalfWidth', 'coreFiberCornerStraightRadius',
+        'coreFiberCornerFullRadius', 'coreFiberCornerMaxExtrusionScale',
+        'coreFiberCornerCurvatureWindow', 'coreTravelFeed',
         'coreFirstLayerTravelFeed', 'corePrimeSettle', 'coreDefaultA',
         'coreDefaultB', 'coreDefaultC', 'coreBuildPlateX', 'coreBuildPlateY',
         'corePartPositionX', 'corePartPositionY',
@@ -10823,7 +10873,9 @@ def _index_html() -> str:
       for (const [id, name] of [
         ['coreEnableExtrudeWait', 'core_enable_extrude_wait'],
         ['coreTravelExtrudeOverlap', 'core_enable_travel_extrude_overlap'],
-        ['coreCutAbsoluteE', 'core_external_npz_cut_absolute_e']
+        ['coreCutAbsoluteE', 'core_external_npz_cut_absolute_e'],
+        ['coreFiberCornerOuterArcCompensation', 'core_fiber_corner_outer_arc_compensation'],
+        ['coreFiberCornerCapExtrusionRate', 'core_fiber_corner_cap_extrusion_rate']
       ]) {{
         formData.append(name, document.getElementById(id).checked ? 'true' : 'false');
       }}
@@ -11156,6 +11208,11 @@ def _index_html() -> str:
       ['coreFiberFirstLayerFeed', 'core_fiber_first_layer_feed', 'fiber', 'first_layer_feed_mm_s'],
       ['coreFiberTemp', 'core_fiber_temp', 'fiber', 'temperature_c'],
       ['coreFiberStartAccel', 'core_fiber_start_accel', 'fiber', 'start_accel_s'],
+      ['coreFiberCornerEffectiveHalfWidth', 'core_fiber_corner_effective_half_width', 'fiber', 'corner_effective_half_width_mm'],
+      ['coreFiberCornerStraightRadius', 'core_fiber_corner_straight_radius', 'fiber', 'corner_straight_radius_mm'],
+      ['coreFiberCornerFullRadius', 'core_fiber_corner_full_radius', 'fiber', 'corner_full_radius_mm'],
+      ['coreFiberCornerMaxExtrusionScale', 'core_fiber_corner_max_extrusion_scale', 'fiber', 'corner_max_extrusion_scale'],
+      ['coreFiberCornerCurvatureWindow', 'core_fiber_corner_curvature_window', 'fiber', 'corner_curvature_window_mm'],
       ['coreTravelFeed', 'core_travel_feed', 'root', 'travel_feed_mm_s'],
       ['coreFirstLayerTravelFeed', 'core_first_layer_travel_feed', 'root', 'first_layer_travel_feed_mm_s'],
       ['corePrimeSettle', 'core_prime_settle', 'root', 'prime_settle_s'],
@@ -11192,7 +11249,9 @@ def _index_html() -> str:
       ['corePrimelineEnabled', 'core_primeline_enabled', 'root', 'primeline_enabled'],
       ['coreEnableExtrudeWait', 'core_enable_extrude_wait', 'export', 'enable_extrude_wait'],
       ['coreTravelExtrudeOverlap', 'core_enable_travel_extrude_overlap', 'export', 'enable_travel_extrude_overlap'],
-      ['coreCutAbsoluteE', 'core_external_npz_cut_absolute_e', 'export', 'external_npz_cut_absolute_e']
+      ['coreCutAbsoluteE', 'core_external_npz_cut_absolute_e', 'export', 'external_npz_cut_absolute_e'],
+      ['coreFiberCornerOuterArcCompensation', 'core_fiber_corner_outer_arc_compensation', 'fiber', 'corner_outer_arc_compensation_enabled'],
+      ['coreFiberCornerCapExtrusionRate', 'core_fiber_corner_cap_extrusion_rate', 'fiber', 'corner_cap_extrusion_rate']
     ];
     const prusaNumberSettings = [
       ['layerHeight', 'layer_height'], ['firstLayerHeight', 'first_layer_height'],
@@ -11983,7 +12042,10 @@ def _index_html() -> str:
          'coreResinLayerLastCoastDistance',
          'coreResinEOverride', 'coreFiberLayerHeight', 'coreFiberExtrusionScale',
          'coreFiberFeed', 'coreFiberFirstLayerFeed', 'coreFiberTemp',
-         'coreFiberStartAccel', 'coreTravelFeed',
+         'coreFiberStartAccel',
+         'coreFiberCornerEffectiveHalfWidth', 'coreFiberCornerStraightRadius',
+         'coreFiberCornerFullRadius', 'coreFiberCornerMaxExtrusionScale',
+         'coreFiberCornerCurvatureWindow', 'coreTravelFeed',
          'coreFirstLayerTravelFeed', 'corePrimeSettle', 'coreDefaultA',
          'coreDefaultB', 'coreDefaultC', 'coreBuildPlateX', 'coreBuildPlateY',
          'corePartPositionX', 'corePartPositionY',
@@ -12005,7 +12067,9 @@ def _index_html() -> str:
        for (const [id, name] of [
          ['coreEnableExtrudeWait', 'core_enable_extrude_wait'],
          ['coreTravelExtrudeOverlap', 'core_enable_travel_extrude_overlap'],
-         ['coreCutAbsoluteE', 'core_external_npz_cut_absolute_e']
+         ['coreCutAbsoluteE', 'core_external_npz_cut_absolute_e'],
+         ['coreFiberCornerOuterArcCompensation', 'core_fiber_corner_outer_arc_compensation'],
+         ['coreFiberCornerCapExtrusionRate', 'core_fiber_corner_cap_extrusion_rate']
        ]) {{
          formData.append(name, document.getElementById(id).checked ? 'true' : 'false');
        }}

@@ -1445,3 +1445,116 @@ def test_piecewise_preserve_v1_allows_external_fiber_without_e_for_surface_mappi
             params=ProcessParams(),
             calibration_path=calibration,
         )
+
+
+def test_export_runner_and_cli_propagate_fiber_corner_outer_arc_compensation(tmp_path):
+    import json
+    import math
+    import numpy as np
+
+    import external_npz_preprocessor.cli as cli
+    import external_npz_preprocessor.export_runner as runner
+    from external_npz_preprocessor.process_params import CoreExportParams, FiberProcessParams, ProcessParams
+    from external_npz_preprocessor.source_npz import LayerPaths, MaterialPath, SourceJob
+
+    args = cli.build_parser().parse_args(
+        [
+            "--source",
+            "in.npz",
+            "--fiber-corner-outer-arc-compensation",
+            "--fiber-corner-effective-half-width-mm",
+            "0.6",
+            "--fiber-corner-straight-radius-mm",
+            "16.0",
+            "--fiber-corner-full-radius-mm",
+            "7.0",
+            "--fiber-corner-max-extrusion-scale",
+            "1.3",
+            "--fiber-corner-curvature-window-mm",
+            "1.2",
+            "--no-fiber-corner-cap-extrusion-rate",
+        ]
+    )
+    cli_params = cli.params_from_args(args)
+    assert cli_params.fiber.corner_outer_arc_compensation_enabled is True
+    assert cli_params.fiber.corner_effective_half_width_mm == pytest.approx(0.6)
+    assert cli_params.fiber.corner_straight_radius_mm == pytest.approx(16.0)
+    assert cli_params.fiber.corner_full_radius_mm == pytest.approx(7.0)
+    assert cli_params.fiber.corner_max_extrusion_scale == pytest.approx(1.3)
+    assert cli_params.fiber.corner_curvature_window_mm == pytest.approx(1.2)
+    assert cli_params.fiber.corner_cap_extrusion_rate is False
+
+    # End-to-end convert_source_job with a straight -> R=5 mm semicircle -> straight fiber path
+    arc_pts = [[0.0, 0.0, 0.6, 0.0, 0.0, 0.0], [35.0, 0.0, 0.6, 0.0, 0.0, 0.0]]
+    for i in range(1, 91):
+        th = -0.5 * math.pi + math.pi * (i / 90)
+        arc_pts.append([35.0 + 5.0 * math.cos(th), 5.0 + 5.0 * math.sin(th), 0.6, 0.0, 0.0, 0.0])
+    arc_pts.append([0.0, 10.0, 0.6, 0.0, 0.0, 0.0])
+
+    job = SourceJob(
+        meta={"format": "external_layer_paths_v1"},
+        layers=[
+            LayerPaths(
+                index=0,
+                resin_paths=[
+                    MaterialPath(
+                        "R",
+                        0,
+                        np.asarray([[0, 0, 0.5, 0, 0, 0], [35, 0, 0.5, 0, 0, 0]], dtype=np.float64),
+                    )
+                ],
+                fiber_paths=[
+                    MaterialPath("F", 0, np.asarray(arc_pts, dtype=np.float64))
+                ],
+            )
+        ],
+    )
+    calibration = tmp_path / "head_offsets.json"
+    calibration.write_text('{"resin": {}, "fiber": {}}', encoding="utf-8")
+
+    common_export = CoreExportParams(
+        fiber_x_print_compensation_mm=0.0,
+        fiber_y_print_compensation_mm=0.0,
+        fiber_z_print_compensation_mm=0.0,
+        resin_z_print_compensation_mm=0.0,
+    )
+    base_out = tmp_path / "base.npz"
+    comp_out = tmp_path / "comp.npz"
+    runner.convert_source_job(
+        job,
+        source_path=tmp_path / "src.npz",
+        output_path=base_out,
+        params=ProcessParams(
+            fiber=FiberProcessParams(feed_mm_s=10.0, first_layer_feed_mm_s=10.0),
+            primeline_enabled=False,
+            export=common_export,
+        ),
+        calibration_path=calibration,
+    )
+    runner.convert_source_job(
+        job,
+        source_path=tmp_path / "src.npz",
+        output_path=comp_out,
+        params=ProcessParams(
+            fiber=FiberProcessParams(
+                feed_mm_s=10.0,
+                first_layer_feed_mm_s=10.0,
+                corner_outer_arc_compensation_enabled=True,
+                corner_effective_half_width_mm=0.5,
+                corner_straight_radius_mm=15.0,
+                corner_full_radius_mm=8.0,
+                corner_max_extrusion_scale=1.25,
+                corner_curvature_window_mm=1.5,
+                corner_cap_extrusion_rate=True,
+            ),
+            primeline_enabled=False,
+            export=common_export,
+        ),
+        calibration_path=calibration,
+    )
+    with np.load(base_out, allow_pickle=False) as b, np.load(comp_out, allow_pickle=False) as c:
+        f_b = (b["tool_id"] == 1) & (b["move_type"] == 1) & (b["z"] < 5.0)
+        f_c = (c["tool_id"] == 1) & (c["move_type"] == 1) & (c["z"] < 5.0)
+        assert float(c["e"][f_c].max()) > float(b["e"][f_b].max()) + 1.0
+        manifest = json.loads(str(c["core_injection_manifest"].item()))
+        assert manifest["base_parameters"]["fiber_corner_compensation"]["enabled"] is True

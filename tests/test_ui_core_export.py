@@ -1732,3 +1732,58 @@ def test_header_compact_status_single_preview_download_and_endpoints():
     assert "--header-title-size" in html
     assert "function drawPathEndpoints(" in html
     assert html.index('id="coreWarmup"') < html.index('id="coreNpzPreviewButton"')
+
+
+def test_core_ui_exposes_and_parses_fiber_corner_outer_arc_compensation():
+    html = _index_html()
+    for field_id in (
+        "coreFiberCornerOuterArcCompensation",
+        "coreFiberCornerCapExtrusionRate",
+        "coreFiberCornerEffectiveHalfWidth",
+        "coreFiberCornerStraightRadius",
+        "coreFiberCornerFullRadius",
+        "coreFiberCornerMaxExtrusionScale",
+        "coreFiberCornerCurvatureWindow",
+    ):
+        assert f'id="{field_id}"' in html
+
+    _ensure_offline_planner_import_paths()
+    process_params_mod = importlib.import_module("external_npz_preprocessor.process_params")
+    default_params = _parse_core_process_params({}, process_params_mod)
+    assert default_params.fiber.corner_outer_arc_compensation_enabled is False
+    assert default_params.fiber.corner_effective_half_width_mm == pytest.approx(0.5)
+    assert default_params.fiber.corner_straight_radius_mm == pytest.approx(15.0)
+    assert default_params.fiber.corner_full_radius_mm == pytest.approx(8.0)
+    assert default_params.fiber.corner_max_extrusion_scale == pytest.approx(1.25)
+    assert default_params.fiber.corner_curvature_window_mm == pytest.approx(1.5)
+    assert default_params.fiber.corner_cap_extrusion_rate is True
+
+    custom_params = _parse_core_process_params(
+        {
+            "core_fiber_corner_outer_arc_compensation": ["true"],
+            "core_fiber_corner_effective_half_width": ["0.75"],
+            "core_fiber_corner_straight_radius": ["18"],
+            "core_fiber_corner_full_radius": ["7"],
+            "core_fiber_corner_max_extrusion_scale": ["1.3"],
+            "core_fiber_corner_curvature_window": ["1.4"],
+            "core_fiber_corner_cap_extrusion_rate": ["false"],
+        },
+        process_params_mod,
+    )
+    assert custom_params.fiber.corner_outer_arc_compensation_enabled is True
+    assert custom_params.fiber.corner_effective_half_width_mm == pytest.approx(0.75)
+    assert custom_params.fiber.corner_straight_radius_mm == pytest.approx(18.0)
+    assert custom_params.fiber.corner_full_radius_mm == pytest.approx(7.0)
+    assert custom_params.fiber.corner_max_extrusion_scale == pytest.approx(1.3)
+    assert custom_params.fiber.corner_curvature_window_mm == pytest.approx(1.4)
+    assert custom_params.fiber.corner_cap_extrusion_rate is False
+
+    with pytest.raises(ValueError, match="corner_radius_mm"):
+        _parse_core_process_params(
+            {
+                "core_fiber_corner_outer_arc_compensation": ["true"],
+                "core_fiber_corner_straight_radius": ["5"],
+                "core_fiber_corner_full_radius": ["10"],
+            },
+            process_params_mod,
+        )

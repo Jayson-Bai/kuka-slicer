@@ -34,6 +34,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fiber-retract-length-mm", type=float, default=0.0)
     parser.add_argument("--fiber-retract-speed-mm-s", type=float, default=5.0)
     parser.add_argument("--no-fiber-fan", action="store_false", dest="fiber_fan")
+    parser.add_argument(
+        "--fiber-corner-outer-arc-compensation",
+        action="store_true",
+        dest="fiber_corner_outer_arc_compensation",
+    )
+    parser.add_argument("--fiber-corner-effective-half-width-mm", type=float, default=0.5)
+    parser.add_argument("--fiber-corner-straight-radius-mm", type=float, default=15.0)
+    parser.add_argument("--fiber-corner-full-radius-mm", type=float, default=8.0)
+    parser.add_argument("--fiber-corner-max-extrusion-scale", type=float, default=1.25)
+    parser.add_argument("--fiber-corner-curvature-window-mm", type=float, default=1.5)
+    parser.add_argument(
+        "--no-fiber-corner-cap-extrusion-rate",
+        action="store_false",
+        dest="fiber_corner_cap_extrusion_rate",
+    )
     parser.add_argument("--travel-feed-mm-s", type=float, default=10.0)
     parser.add_argument("--first-layer-travel-feed-mm-s", type=float, default=10.0)
     parser.add_argument("--default-a", type=float, default=0.0)
@@ -45,7 +60,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cut-retract-ratio", type=float, default=0.5)
     parser.add_argument("--cut-retract-delay-s", type=float, default=0.5)
     parser.add_argument("--cut-travel-delay-s", type=float, default=1.0)
-    parser.set_defaults(resin_fan=True, fiber_fan=True)
+    parser.set_defaults(
+        resin_fan=True,
+        fiber_fan=True,
+        fiber_corner_outer_arc_compensation=False,
+        fiber_corner_cap_extrusion_rate=True,
+    )
     return parser
 
 
@@ -75,6 +95,13 @@ def params_from_args(args) -> ProcessParams:
             prime_speed_mm_s=args.fiber_prime_speed_mm_s,
             retract_length_mm=args.fiber_retract_length_mm,
             retract_speed_mm_s=args.fiber_retract_speed_mm_s,
+            corner_outer_arc_compensation_enabled=args.fiber_corner_outer_arc_compensation,
+            corner_effective_half_width_mm=args.fiber_corner_effective_half_width_mm,
+            corner_straight_radius_mm=args.fiber_corner_straight_radius_mm,
+            corner_full_radius_mm=args.fiber_corner_full_radius_mm,
+            corner_max_extrusion_scale=args.fiber_corner_max_extrusion_scale,
+            corner_curvature_window_mm=args.fiber_corner_curvature_window_mm,
+            corner_cap_extrusion_rate=args.fiber_corner_cap_extrusion_rate,
         ),
         travel_feed_mm_s=args.travel_feed_mm_s,
         first_layer_travel_feed_mm_s=args.first_layer_travel_feed_mm_s,

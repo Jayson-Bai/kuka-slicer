@@ -5,6 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 
+from path_processing_core.fiber_corner_extrusion import (
+    FiberCornerCompensationConfig,
+)
+
 
 RESIN_FIXED_BEAD_WIDTH_MM = 2.0
 RESIN_FILAMENT_DIAMETER_MM = 1.75
@@ -65,10 +69,31 @@ class FiberProcessParams:
     retract_length_mm: float = 0.0
     retract_speed_mm_s: float = 5.0
     start_accel_s: float = 2.0
+    corner_outer_arc_compensation_enabled: bool = field(default=False, kw_only=True)
+    corner_effective_half_width_mm: float = field(default=0.5, kw_only=True)
+    corner_straight_radius_mm: float = field(default=15.0, kw_only=True)
+    corner_full_radius_mm: float = field(default=8.0, kw_only=True)
+    corner_max_extrusion_scale: float = field(default=1.25, kw_only=True)
+    corner_curvature_window_mm: float = field(default=1.5, kw_only=True)
+    corner_cap_extrusion_rate: bool = field(default=True, kw_only=True)
+
+    def __post_init__(self) -> None:
+        self.corner_compensation_config()
 
     def e_per_mm(self) -> float:
         # Base 1.0 means fiber feed speed equals TCP movement speed.
         return float(self.extrusion_scale)
+
+    def corner_compensation_config(self) -> FiberCornerCompensationConfig:
+        return FiberCornerCompensationConfig(
+            enabled=bool(self.corner_outer_arc_compensation_enabled),
+            effective_half_width_mm=float(self.corner_effective_half_width_mm),
+            straight_radius_mm=float(self.corner_straight_radius_mm),
+            corner_radius_mm=float(self.corner_full_radius_mm),
+            max_extrusion_scale=float(self.corner_max_extrusion_scale),
+            window_length_mm=float(self.corner_curvature_window_mm),
+            cap_extrusion_rate=bool(self.corner_cap_extrusion_rate),
+        )
 
 
 @dataclass(frozen=True)
