@@ -66,6 +66,67 @@ def _banded_to_dense(lower_band):
     return dense
 
 
+def _add_smoothness_regularization(M_band, Q_all, p0, pend, reg_lambda):
+    """Add geometric difference smoothness to the banded normal system.
+
+    Penalizes second differences ``P_{i-1} - 2 P_i + P_{i+1} = 0`` (or first
+    differences when ``band_width < 2`` or ``n_unknown < 2``) with fixed
+    endpoints ``p0`` and ``pend``.  Unlike L2 identity regularization around
+    the origin, under-constrained control points interpolate linearly between
+    their constrained neighbors instead of collapsing toward the start point.
+    """
+    n_unknown = Q_all.shape[0]
+    M_reg = M_band.copy()
+    Q_reg = Q_all.copy()
+    if n_unknown <= 0 or reg_lambda <= 0.0:
+        return M_reg, Q_reg
+
+    band_width = M_reg.shape[0] - 1
+    if band_width >= 2 and n_unknown >= 2:
+        for r in range(n_unknown):
+            cols = []
+            vals = []
+            b_row = np.zeros_like(p0)
+            if r == 0:
+                b_row -= p0
+            else:
+                cols.append(r - 1)
+                vals.append(1.0)
+            cols.append(r)
+            vals.append(-2.0)
+            if r == n_unknown - 1:
+                b_row -= pend
+            else:
+                cols.append(r + 1)
+                vals.append(1.0)
+            for ci, vi in zip(cols, vals):
+                Q_reg[ci] += reg_lambda * vi * b_row
+                for cj, vj in zip(cols, vals):
+                    if cj >= ci:
+                        M_reg[cj - ci, ci] += reg_lambda * vi * vj
+    else:
+        for r in range(n_unknown + 1):
+            cols = []
+            vals = []
+            b_row = np.zeros_like(p0)
+            if r == 0:
+                b_row += p0
+            else:
+                cols.append(r - 1)
+                vals.append(-1.0)
+            if r == n_unknown:
+                b_row -= pend
+            else:
+                cols.append(r)
+                vals.append(1.0)
+            for ci, vi in zip(cols, vals):
+                Q_reg[ci] += reg_lambda * vi * b_row
+                for cj, vj in zip(cols, vals):
+                    if cj >= ci:
+                        M_reg[cj - ci, ci] += reg_lambda * vi * vj
+    return M_reg, Q_reg
+
+
 def curve_interpolation(D, N, k, param, knot):
     """
     Given a set of N data points, D0, D1, ..., Dn and a degree k.
@@ -239,12 +300,53 @@ def curve_approximation(D, N, H, k, param, knot, profile=None):
         solved = False
 
     if not solved:
+        # Stable geometric smoothness fallback for singular/ill-conditioned
+        # normal matrices (e.g. empty knot spans).  Stays O(H) banded and
+        # interpolates unconstrained control points linearly rather than
+        # pulling them toward the start-point origin.
+        for reg_lambda in (1e-6, 1e-4, 1e-2):
+            try:
+                M_reg, Q_reg = _add_smoothness_regularization(
+                    M_band, Q_all, P_all[:, 0], P_all[:, H - 1], reg_lambda
+                )
+                if cholesky_banded is not None and cho_solve_banded is not None:
+                    chol_band = cholesky_banded(M_reg, lower=True, check_finite=False)
+                    P_all[:, 1:H - 1] = cho_solve_banded(
+                        (chol_band, True), Q_reg, check_finite=False
+                    ).transpose()
+                else:
+                    M_dense = _banded_to_dense(M_reg)
+                    P_all[:, 1:H - 1] = np.linalg.solve(M_dense, Q_reg).transpose()
+                solved = True
+                break
+            except Exception:
+                solved = False
+
+    if not solved:
         try:
-            # Stable fallback for ill-conditioned segments only.
             reg_lambda = 1e-6
             if reg_lambda > 0.0 and n_unknown > 0:
-                A_solve = np.vstack((A, np.sqrt(reg_lambda) * np.eye(n_unknown)))
-                B_solve = np.vstack((B, np.zeros((n_unknown, n_dim), dtype=float)))
+                sqrt_reg = np.sqrt(reg_lambda)
+                if n_unknown >= 2:
+                    R_mat = np.zeros((n_unknown, n_unknown), dtype=float)
+                    R_rhs = np.zeros((n_unknown, n_dim), dtype=float)
+                    for r in range(n_unknown):
+                        if r == 0:
+                            R_rhs[r] -= P_all[:, 0]
+                        else:
+                            R_mat[r, r - 1] = 1.0
+                        R_mat[r, r] = -2.0
+                        if r == n_unknown - 1:
+                            R_rhs[r] -= P_all[:, H - 1]
+                        else:
+                            R_mat[r, r + 1] = 1.0
+                    A_solve = np.vstack((A, sqrt_reg * R_mat))
+                    B_solve = np.vstack((B, sqrt_reg * R_rhs))
+                else:
+                    R_mat = np.array([[1.0], [-1.0]], dtype=float)
+                    R_rhs = np.vstack((P_all[:, 0], -P_all[:, H - 1]))
+                    A_solve = np.vstack((A, sqrt_reg * R_mat))
+                    B_solve = np.vstack((B, sqrt_reg * R_rhs))
             else:
                 A_solve = A
                 B_solve = B

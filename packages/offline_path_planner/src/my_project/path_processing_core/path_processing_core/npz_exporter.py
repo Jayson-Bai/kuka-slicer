@@ -1992,7 +1992,38 @@ def export_npz(
         ctrl_len = 0.0
         for a, b in zip(ctrl, ctrl[1:]):
             ctrl_len += math.sqrt((b.x - a.x) ** 2 + (b.y - a.y) ** 2 + (b.z - a.z) ** 2)
-        return ctrl_len > orig_len * 4.0
+        if ctrl_len > orig_len * 4.0:
+            return True
+
+        # Guard against spurious local foldback oscillation in the fitted
+        # control polygon (e.g. near-180 deg zig-zags introduced by a singular
+        # B-spline solve on a smooth input path).
+        if len(ctrl) >= 4 and orig_len > 10.0:
+            def _count_reversals(points, cos_thresh: float, min_seg_len: float) -> int:
+                count = 0
+                prev_v = None
+                prev_l = 0.0
+                for p0, p1 in zip(points, points[1:]):
+                    vx = p1.x - p0.x
+                    vy = p1.y - p0.y
+                    vz = p1.z - p0.z
+                    seg_l = math.sqrt(vx * vx + vy * vy + vz * vz)
+                    if seg_l <= 1e-9:
+                        continue
+                    if prev_v is not None and prev_l >= min_seg_len and seg_l >= min_seg_len:
+                        dot = (prev_v[0] * vx + prev_v[1] * vy + prev_v[2] * vz) / (prev_l * seg_l)
+                        if dot < cos_thresh:
+                            count += 1
+                    prev_v = (vx, vy, vz)
+                    prev_l = seg_l
+                return count
+
+            ctrl_reversals = _count_reversals(ctrl, -0.9, 0.5)
+            if ctrl_reversals >= 3:
+                orig_reversals = _count_reversals(orig_pts, -0.7, 1e-4)
+                if ctrl_reversals > orig_reversals + 2:
+                    return True
+        return False
 
     def flush_moves():
         nonlocal buffer, current_type, current_layer, current_subtype, current_source_path_id, current_occ

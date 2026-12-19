@@ -11,6 +11,8 @@ import time
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
+import numpy as np
+
 from .bspline import parameter_selection as ps
 from .bspline import bspline_curve as bc
 
@@ -287,6 +289,184 @@ def _subdivide_samples(samples: List[_FitSample]) -> List[_FitSample]:
     return densified
 
 
+def _subdivide_long_positions(
+    points: List[Position],
+    max_chord: float,
+) -> List[Position]:
+    """Subdivide only segments longer than ``max_chord`` with collinear interpolation."""
+    if len(points) < 2 or max_chord <= 0.0:
+        return points
+    out: List[Position] = [points[0]]
+    for first, second in zip(points, points[1:]):
+        dist = _distance_xyz(first, second)
+        if dist > max_chord:
+            n_sub = int(math.ceil(dist / max_chord))
+            for step_i in range(1, n_sub):
+                t = step_i / n_sub
+                a, b, c = _interpolate_kuka_abc(first, second, t)
+                out.append(Position(
+                    x=first.x + (second.x - first.x) * t,
+                    y=first.y + (second.y - first.y) * t,
+                    z=first.z + (second.z - first.z) * t,
+                    a=a,
+                    b=b,
+                    c=c,
+                ))
+        out.append(second)
+    return out
+
+
+def _subdivide_long_samples(
+    samples: List[_FitSample],
+    max_chord: float,
+) -> List[_FitSample]:
+    """Subdivide long segments while preserving XYZ, KUKA ABC SLERP, and source E."""
+    if len(samples) < 2 or max_chord <= 0.0:
+        return samples
+    out: List[_FitSample] = [samples[0]]
+    for first, second in zip(samples, samples[1:]):
+        dist = _distance_xyz(first.position, second.position)
+        if dist > max_chord:
+            n_sub = int(math.ceil(dist / max_chord))
+            for step_i in range(1, n_sub):
+                t = step_i / n_sub
+                a, b, c = _interpolate_kuka_abc(first.position, second.position, t)
+                out.append(_FitSample(
+                    Position(
+                        x=first.position.x + (second.position.x - first.position.x) * t,
+                        y=first.position.y + (second.position.y - first.position.y) * t,
+                        z=first.position.z + (second.position.z - first.position.z) * t,
+                        a=a,
+                        b=b,
+                        c=c,
+                    ),
+                    first.absolute_e + (second.absolute_e - first.absolute_e) * t,
+                ))
+        out.append(second)
+    return out
+
+
+def _calc_ctrl_count(n_points: int, degree: int) -> int:
+    calc_n_ctrl = math.ceil(n_points / 5)
+    calc_n_ctrl = max(degree + 1, calc_n_ctrl)
+    if calc_n_ctrl >= n_points:
+        calc_n_ctrl = n_points - 1
+    return calc_n_ctrl
+
+
+def _uniform_knot_span_stats(
+    param,
+    n_ctrl: int,
+    degree: int,
+) -> Tuple[int, int, float]:
+    """Return ``(empty_spans, min_span_count, max_du_ratio)`` on uniform knots."""
+    num_spans = n_ctrl - degree
+    if num_spans <= 1:
+        return 0, len(param), 0.0
+    p_arr = np.asarray(param, dtype=np.float64)
+    step = 1.0 / num_spans
+    idx = np.clip(np.floor(p_arr / step).astype(np.int64), 0, num_spans - 1)
+    counts = np.bincount(idx, minlength=num_spans)
+    max_du_ratio = (
+        float(np.max(np.diff(p_arr)) / step) if p_arr.size >= 2 else 0.0
+    )
+    return int(np.count_nonzero(counts == 0)), int(counts.min()), max_du_ratio
+
+
+def _find_balanced_max_chord(
+    base_points: List[Position],
+    *,
+    density: int,
+    degree: int,
+    max_fit_points: int,
+    current_empty: int,
+    current_min_count: int,
+    current_du_ratio: float,
+) -> Optional[float]:
+    """Find a long-chord cap that eliminates empty uniform-knot spans.
+
+    Uses exact 1-D centripetal arithmetic on segment lengths so searching takes
+    <1 ms before materializing any subdivided ``Position``/``_FitSample`` list.
+    """
+    n_base = len(base_points)
+    if n_base < 2 or n_base >= max_fit_points:
+        return None
+    seg_lens = np.fromiter(
+        (_distance_xyz(a, b) for a, b in zip(base_points, base_points[1:])),
+        dtype=np.float64,
+        count=n_base - 1,
+    )
+    max_len = float(seg_lens.max())
+    total_len = float(seg_lens.sum())
+    if max_len <= 1e-9 or total_len <= 1e-9:
+        return None
+
+    max_extra = max_fit_points - n_base
+    if max_extra <= 0:
+        return None
+
+    def _evaluate(max_chord: float) -> Optional[Tuple[int, int, float, int]]:
+        n_sub = np.maximum(1, np.ceil(seg_lens / max_chord).astype(np.int64))
+        bal_n = 1 + int(n_sub.sum())
+        if bal_n > max_fit_points:
+            return None
+        cand_n = bal_n
+        mult = 1
+        for _ in range(max(0, int(density))):
+            if cand_n * 2 - 1 > max_fit_points:
+                break
+            cand_n = cand_n * 2 - 1
+            mult *= 2
+        c_ctrl = _calc_ctrl_count(cand_n, degree)
+        if c_ctrl <= degree:
+            return None
+        counts_per_seg = n_sub * mult
+        sub_sqrt = np.sqrt(seg_lens / counts_per_seg)
+        total_sqrt = float(np.dot(counts_per_seg, sub_sqrt))
+        if total_sqrt <= 1e-12:
+            return None
+        du_all = np.repeat(sub_sqrt / total_sqrt, counts_per_seg)
+        u_vals = np.empty(cand_n, dtype=np.float64)
+        u_vals[0] = 0.0
+        np.cumsum(du_all, out=u_vals[1:])
+        u_vals[-1] = 1.0
+        e_cnt, min_c, du_r = _uniform_knot_span_stats(u_vals, c_ctrl, degree)
+        return e_cnt, min_c, du_r, bal_n
+
+    best_score = (current_empty, -current_min_count, current_du_ratio)
+    best_chord: Optional[float] = None
+    chord = max_len * 0.5
+    min_feasible = total_len / max_extra
+    for _ in range(24):
+        eff_chord = max(chord, min_feasible)
+        res = _evaluate(eff_chord)
+        if res is None:
+            n_sub_over = np.maximum(1, np.ceil(seg_lens / eff_chord).astype(np.int64))
+            over_extra = max(1, int(n_sub_over.sum()) - (n_base - 1))
+            tightened = eff_chord * (over_extra / max_extra) * 1.05
+            res = _evaluate(tightened)
+            if res is not None:
+                e_cnt, min_c, du_r, _ = res
+                score = (e_cnt, -min_c, du_r)
+                if score < best_score:
+                    best_score = score
+                    best_chord = tightened
+            break
+
+        e_cnt, min_c, du_r, _ = res
+        score = (e_cnt, -min_c, du_r)
+        if score < best_score:
+            best_score = score
+            best_chord = eff_chord
+        if e_cnt == 0 and min_c >= 3 and du_r <= 0.5:
+            break
+        if eff_chord <= min_feasible * 1.01:
+            break
+        chord *= 0.5
+
+    return best_chord
+
+
 def _build_kuka_orientation_samples(
     points: List[Position], param
 ) -> Optional[Tuple[List[float], List[Tuple[float, float, float, float]]]]:
@@ -368,6 +548,8 @@ class GlobalSplinePlanner:
                 angle_threshold_deg=corner_angle_deg,
                 corner_retreat_ratio=corner_retreat_ratio,
             )
+        base_samples = fit_samples
+        base_points = fit_points
         profile["fit_gen_points_s"] += time.perf_counter() - t0
 
         # 2. 根据密度参数递归加密数据点
@@ -416,6 +598,54 @@ class GlobalSplinePlanner:
             t0 = time.perf_counter()
             param = ps.centripetal(D_N, D)
             profile["fit_param_s"] += time.perf_counter() - t0
+
+            # Guard uniform-knot least-squares fitting against empty knot spans
+            # caused by extreme chord-length ratios (e.g. long straight Brim
+            # edges mixed with dense rounded-corner chords).  Well-conditioned
+            # curves with zero empty spans bypass this completely and stay
+            # bit-exact.
+            empty_spans, min_span_count, max_du_ratio = _uniform_knot_span_stats(
+                param, calc_n_ctrl, degree
+            )
+            if empty_spans > 0:
+                t_rebal = time.perf_counter()
+                balanced_chord = _find_balanced_max_chord(
+                    base_points,
+                    density=density,
+                    degree=degree,
+                    max_fit_points=max_fit_points,
+                    current_empty=empty_spans,
+                    current_min_count=min_span_count,
+                    current_du_ratio=max_du_ratio,
+                )
+                if balanced_chord is not None:
+                    if base_samples is not None:
+                        fit_samples = _subdivide_long_samples(base_samples, balanced_chord)
+                        fit_points = [sample.position for sample in fit_samples]
+                    else:
+                        fit_samples = None
+                        fit_points = _subdivide_long_positions(base_points, balanced_chord)
+                    for _ in range(max(0, int(density))):
+                        projected_points = len(fit_points) * 2 - 1
+                        if projected_points > max_fit_points:
+                            break
+                        if fit_samples is not None:
+                            fit_samples = _subdivide_samples(fit_samples)
+                            fit_points = [sample.position for sample in fit_samples]
+                        else:
+                            fit_points = _subdivide_points(fit_points)
+                    n_points = len(fit_points)
+                    calc_n_ctrl = _calc_ctrl_count(n_points, degree)
+                    if calc_n_ctrl <= degree:
+                        return None
+                    D = [
+                        [p.x for p in fit_points],
+                        [p.y for p in fit_points],
+                        [p.z for p in fit_points],
+                    ]
+                    D_N = n_points
+                    param = ps.centripetal(D_N, D)
+                profile["fit_density_s"] += time.perf_counter() - t_rebal
 
             # 逼近模式（不再退化到插值）
             # 生成适合控制点数量的均匀节点向量：节点数量 = H + k + 1
