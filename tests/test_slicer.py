@@ -4704,7 +4704,7 @@ def test_ui_preview_reuses_canvas_for_surface_3d_tool_direction():
 
     assert "safety_clearance_mm" not in html
     assert "drawPrintHeadModel(ctx, point, viewport)" in html
-    assert 'id="surfaceNpzCollisionButton"' in html
+    assert 'id="surfaceNpzCollisionButton"' not in html
     assert 'id="surfaceNpzCollisionResult"' in html
     assert "/check-surface-npz-collision" in html
     assert "minimum_sampled_clearance_mm" in html
@@ -4795,7 +4795,7 @@ def test_main_ui_recognizes_rectangular_conformal_design_json_before_slicing():
         "after_resin_physical_layers": [],
     }
     html = _index_html()
-    assert 'id="conformalSpecButton"' in html
+    assert 'id="conformalSpecButton"' not in html
     assert 'id="conformalSpecInput"' in html
     assert 'id="conformalSliceButton"' in html
     assert "fetch('/inspect-conformal-spec'" in html

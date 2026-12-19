@@ -122,7 +122,7 @@ def test_main_ui_html_exposes_stl_surface_mapping_and_curved_npz_core_export():
 
     assert 'id="surfaceJsonFile" name="surfaceJsonFile" type="file" accept=".json,application/json"' in html
     assert 'id="surfaceStartLayer" name="surfaceStartLayer" type="number"' in html
-    assert 'id="surfaceNpzExportCoreButton"' in html
+    assert 'id="surfaceNpzExportCoreButton"' not in html
     assert "fetch('/export-surface-npz-core'" in html
     assert "formData.append('surface_json', surfaceFile, surfaceFile.name)" in html
 

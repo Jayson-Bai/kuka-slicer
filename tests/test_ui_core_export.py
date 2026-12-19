@@ -972,7 +972,13 @@ def test_ui_uses_final_core_preview_and_exposes_core_export_progress():
     assert "String(job.message || '等待处理任务')" in html
     assert "阶段进度不等同于剩余时间估算" in html
     assert "exportElapsedEl.textContent = '总用时 '" in html
-    assert 'Core：仓库源码 · 三次样条优化已启用' in html
+    assert 'Core：仓库源码' not in html
+    assert 'id="surfacePreviewButton"' not in html
+    assert (
+        html.index('id="coreProcessSettingsTopButton"')
+        < html.index('id="sliceButton"')
+        < html.index('id="conformalSliceButton"')
+    )
     assert "slice-status?job_id=" in html
     assert 'id="coreDt" type="number" min="0.0001" step="0.0001" value="0.004"' in html
     assert 'id="coreMaxTcpOrientationSpeed"' in html
@@ -1698,3 +1704,31 @@ def test_core_ui_exposes_cut_retract_ratio_and_hides_non_cut_fiber_prime_retract
     assert custom_params.export.cut_retract_ratio == pytest.approx(0.35)
     with pytest.raises(ValueError):
         _parse_core_process_params({"core_cut_retract_ratio": ["-0.1"]}, process_params_mod)
+
+
+def test_preview_npz_rejects_non_core_npz_with_chinese_prompt(tmp_path: Path, monkeypatch):
+    bad_npz = tmp_path / "source_only.npz"
+    np.savez_compressed(
+        bad_npz,
+        points=np.asarray([[0.0, 0.0, 0.0], [1.0, 1.0, 0.0]]),
+    )
+    monkeypatch.setattr("kuka_slicer.ui_server._choose_final_core_npz_file", lambda _: bad_npz)
+    handler = object.__new__(_SlicerUiHandler)
+    _SlicerUiHandler.core_preview_last_directory = None
+    _SlicerUiHandler.core_preview_picker_state_path = None
+    with pytest.raises(ValueError, match="请导入core处理后的npz"):
+        handler._choose_core_npz_preview()
+
+
+def test_header_compact_status_single_preview_download_and_endpoints():
+    html = _index_html()
+    assert 'id="surfaceNpzPreviewButton"' not in html
+    assert 'id="coreNpzPreviewButton" class="surfaceToolButton" type="button"' in html
+    assert ">导入NPZ进行预览</button>" in html
+    assert "文件与检查" not in html
+    assert 'id="download" class="download downloadTopBtn" aria-disabled="true" tabindex="-1"' in html
+    assert html.index('id="coreProcessSettingsTopButton"') < html.index('id="download"')
+    assert 'id="showPathEndpoints" type="checkbox" checked' in html
+    assert "--header-title-size" in html
+    assert "function drawPathEndpoints(" in html
+    assert html.index('id="coreWarmup"') < html.index('id="coreNpzPreviewButton"')

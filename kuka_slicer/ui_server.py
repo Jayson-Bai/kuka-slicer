@@ -48,6 +48,7 @@ from .fiber_interlayers import (
 )
 from .fiber_travel import (
     make_fiber_after_resin_layer_hook,
+    make_fiber_entry_candidates_hook,
     order_fiber_paths_min_travel,
     plan_fiber_interpath_travels,
     predict_resin_layer_end_wipe_xy,
@@ -137,7 +138,7 @@ def _conformal_spec_ui_summary(payload: bytes, filename: str) -> dict[str, objec
     if isinstance(raw_header, dict) and raw_header.get("format") == "graded_surface_v1":
         raise ValueError(
             "该 JSON 是 STL 共形曲面映射配置（graded_surface_v1），不属于矩形蜂窝/双正弦实体设计文件。"
-            "请展开下方「Prusa 平面切片与导出」，在「共形曲面 JSON（可选）」中与对应 STL 一同上传并导出 Core NPZ。"
+            "请查看右侧「Prusa 平面切片与导出」，在「共形曲面 JSON（可选）」中与对应 STL 一同上传并导出 Core NPZ。"
         )
 
     spec = load_conformal_lattice_spec(payload)
@@ -899,6 +900,11 @@ def _preview_payload_from_final_core_npz(
     }
     has_curved_deposition = False
     has_tool_orientation = False
+    has_extrusion_e = False
+    resin_feed_mm = 0.0
+    resin_path_length_mm = 0.0
+    fiber_feed_mm = 0.0
+    fiber_path_length_mm = 0.0
     source_npz_rows = 0
     source_preview_points = 0
     display_preview_points = 0
@@ -1072,12 +1078,44 @@ def _preview_payload_from_final_core_npz(
                 sx = x[first:last]
                 sy = y[first:last]
                 sz = z[first:last]
+                seg_resin_feed = 0.0
+                seg_resin_len = 0.0
+                seg_fiber_feed = 0.0
+                seg_fiber_len = 0.0
+                seg_has_e = False
+                if not is_travel and (last - first) >= 2:
+                    seg_ds = np.linalg.norm(
+                        np.diff(np.column_stack((sx, sy, sz)), axis=0), axis=1
+                    )
+                    seg_e_raw = extrusion[first:last] if extrusion is not None else None
+                    if seg_e_raw is not None:
+                        seg_has_e = True
+                        seg_de = np.diff(seg_e_raw)
+                        pos = seg_de > 1e-12
+                        if is_fiber:
+                            seg_fiber_feed = float(seg_de[pos].sum())
+                            seg_fiber_len = float(seg_ds[pos].sum())
+                        else:
+                            seg_resin_feed = float(seg_de[pos].sum())
+                            seg_resin_len = float(seg_ds[pos].sum())
+                    else:
+                        if is_fiber:
+                            seg_fiber_len = float(seg_ds.sum())
+                        else:
+                            seg_resin_len = float(seg_ds.sum())
                 if not is_travel and (
                     float(sx.max() - sx.min()) <= 1e-9
                     and float(sy.max() - sy.min()) <= 1e-9
                     and float(sz.max() - sz.min()) <= 1e-9
                 ):
-                    return None
+                    return (
+                        None,
+                        seg_has_e,
+                        seg_resin_feed,
+                        seg_resin_len,
+                        seg_fiber_feed,
+                        seg_fiber_len,
+                    )
                 seg_curved = bool(not is_travel and float(sz.max() - sz.min()) > 1e-7)
                 segment_extrusion = (
                     extrusion[first:last]
@@ -1127,15 +1165,22 @@ def _preview_payload_from_final_core_npz(
                     else None
                 )
                 return (
-                    lay_idx,
-                    role,
-                    is_travel,
-                    int(path_id[first]),
-                    len(point_array),
-                    seg_curved,
-                    seg_z_bounds,
-                    points,
-                    source_extrusion,
+                    (
+                        lay_idx,
+                        role,
+                        is_travel,
+                        int(path_id[first]),
+                        len(point_array),
+                        seg_curved,
+                        seg_z_bounds,
+                        points,
+                        source_extrusion,
+                    ),
+                    seg_has_e,
+                    seg_resin_feed,
+                    seg_resin_len,
+                    seg_fiber_feed,
+                    seg_fiber_len,
                 )
 
             if count >= 50_000 and len(seg_specs) >= 4:
@@ -1146,7 +1191,14 @@ def _preview_payload_from_final_core_npz(
             else:
                 decimated_segments = [_decimate_segment(spec) for spec in seg_specs]
 
-            for seg_result in decimated_segments:
+            for item in decimated_segments:
+                seg_result, seg_has_e, s_rf, s_rl, s_ff, s_fl = item
+                if seg_has_e:
+                    has_extrusion_e = True
+                resin_feed_mm += s_rf
+                resin_path_length_mm += s_rl
+                fiber_feed_mm += s_ff
+                fiber_path_length_mm += s_fl
                 if seg_result is None:
                     continue
                 (
@@ -1260,8 +1312,34 @@ def _preview_payload_from_final_core_npz(
                 build_plate_payload["depth_mm"],
                 min_z,
             )
+    from .conformal_lattice.material_estimate import (
+        RESIN_FILAMENT_AREA_MM2,
+        RESIN_FILAMENT_DIAMETER_MM,
+    )
+
+    material_usage = {
+        "source": "final",
+        "basis": (
+            "final_core_npz_print_positive_delta_e"
+            if has_extrusion_e
+            else "final_core_npz_path_length_only"
+        ),
+        "filament_diameter_mm": float(RESIN_FILAMENT_DIAMETER_MM),
+        "resin": {
+            "feed_mm": float(resin_feed_mm) if has_extrusion_e else None,
+            "volume_mm3": (
+                float(resin_feed_mm * RESIN_FILAMENT_AREA_MM2) if has_extrusion_e else None
+            ),
+            "path_length_mm": float(resin_path_length_mm),
+        },
+        "fiber": {
+            "feed_mm": float(fiber_feed_mm) if has_extrusion_e else None,
+            "path_length_mm": float(fiber_path_length_mm),
+        },
+    }
     return {
         "bounds": bounds,
+        "material_usage": material_usage,
         "origin": [0.0, 0.0],
         "part_origin": part_origin,
         "build_plate": build_plate_payload,
@@ -1707,6 +1785,173 @@ def run_ui_server(host: str, port: int, output_dir: Path) -> None:
             pass
 
 
+def _build_conformal_design_preview_payload(
+    params: dict[str, list[str]],
+    *,
+    core_params=None,
+    fiber_enabled: bool = True,
+) -> dict[str, object]:
+    """Build a main-UI-compatible 3D/2D preview payload directly from designer params."""
+    from .conformal_lattice.contracts import load_conformal_lattice_spec
+    from .conformal_lattice.continuous_course import (
+        build_continuous_course_plan,
+        subdivide_polyline_xy,
+    )
+    from .conformal_lattice.material_estimate import (
+        _fiber_interface_indices,
+        _layer_schedule,
+        _perimeter_xy,
+        estimate_material,
+    )
+    from .conformal_lattice.pipeline import _layered_partition_paths, _symmetric_grip_end_length
+    from .conformal_lattice.surface_field import has_nonzero_surface_curvature, height_field_from_spec
+    from .surface_preview.server import conformal_lattice_config_payload
+
+    core = core_params if core_params is not None else _load_core_print_params()
+    config = conformal_lattice_config_payload(params)
+    spec = load_conformal_lattice_spec(json.dumps(config).encode("utf-8"))
+    is_curved = has_nonzero_surface_curvature(spec.source_surface)
+    surface = height_field_from_spec(spec)
+    alpha, base_z, layer_count = _layer_schedule(spec, core)
+    plan = build_continuous_course_plan(spec)
+    fiber_indices = set(_fiber_interface_indices(spec, alpha)) if fiber_enabled else set()
+    print_outer_fiber = bool(spec.lattice.get("print_outer_contour_fiber", False))
+
+    max_seg = 4.0 if is_curved else 50.0
+    perim_xy = _perimeter_xy(spec, is_curved)
+    if is_curved:
+        perim_xy = subdivide_polyline_xy(perim_xy, max_seg)
+    courses_xy = [
+        subdivide_polyline_xy(xy, max_seg) if is_curved else np.asarray(xy, dtype=np.float64)
+        for xy in plan.paths_xy
+    ]
+    layered_aux = None
+    if _symmetric_grip_end_length(spec) > 0.0:
+        shim = type(
+            "LayerEmbeddingShim",
+            (),
+            {"report": {"alpha_by_layer": alpha.tolist(), "base_z_by_layer_mm": base_z.tolist()}},
+        )()
+        layered_aux = _layered_partition_paths(spec, shim)
+
+    def _lift_xyz(xy: np.ndarray, a_val: float, bz_val: float) -> list[list[float]]:
+        h = np.asarray(surface.height(xy[:, 0], xy[:, 1]), dtype=np.float64)
+        z = bz_val + a_val * (h - surface.z_reference_mm)
+        return np.column_stack((xy[:, 0], xy[:, 1], z)).tolist()
+
+    layers: list[dict[str, object]] = []
+    min_z = float("inf")
+    max_z = float("-inf")
+    for idx in range(layer_count):
+        a_val = float(alpha[idx])
+        bz_val = float(base_z[idx])
+        resin_paths: list[dict[str, object]] = []
+        fiber_paths: list[list[list[float]]] = []
+        perim_xyz = _lift_xyz(perim_xy, a_val, bz_val)
+        resin_paths.append({"role": "outer_contour", "points": perim_xyz})
+        if layered_aux is not None:
+            for role, pts_aux, _normals in layered_aux[idx]:
+                resin_paths.append({"role": "inner_contour", "points": np.asarray(pts_aux)[:, :3].tolist()})
+        has_fiber = idx in fiber_indices
+        if has_fiber and print_outer_fiber:
+            fiber_paths.append(perim_xyz)
+        for xy in courses_xy:
+            pts_xyz = _lift_xyz(xy, a_val, bz_val)
+            resin_paths.append({"role": "infill", "points": pts_xyz})
+            if has_fiber:
+                fiber_paths.append(pts_xyz)
+        layer_resin_min_z = float("inf")
+        layer_resin_max_z = float("-inf")
+        for rp in resin_paths:
+            for pt in rp["points"]:
+                z_val = float(pt[2])
+                if z_val < layer_resin_min_z:
+                    layer_resin_min_z = z_val
+                if z_val > layer_resin_max_z:
+                    layer_resin_max_z = z_val
+                if z_val < min_z:
+                    min_z = z_val
+                if z_val > max_z:
+                    max_z = z_val
+        material_z_bounds_mm: dict[str, list[float]] = {}
+        if math.isfinite(layer_resin_min_z) and math.isfinite(layer_resin_max_z):
+            material_z_bounds_mm["resin"] = [layer_resin_min_z, layer_resin_max_z]
+        if fiber_paths:
+            layer_fiber_min_z = min(float(pt[2]) for fp in fiber_paths for pt in fp)
+            layer_fiber_max_z = max(float(pt[2]) for fp in fiber_paths for pt in fp)
+            material_z_bounds_mm["fiber"] = [layer_fiber_min_z, layer_fiber_max_z]
+        layers.append(
+            {
+                "index": idx,
+                "alpha": a_val,
+                "resin_paths": resin_paths,
+                "fiber_paths": fiber_paths,
+                "travel_paths": [],
+                "material_z_bounds_mm": material_z_bounds_mm,
+            }
+        )
+
+    length_mm = float(spec.part["length_mm"])
+    width_mm = float(spec.part["width_mm"])
+    if not math.isfinite(min_z):
+        min_z = 0.0
+        max_z = float(spec.part.get("final_height_mm", 0.0))
+
+    estimate = estimate_material(config, fiber_enabled=fiber_enabled, core_params=core)
+    material_usage = {
+        "source": "estimate",
+        "basis": estimate.get("basis", "dynamic_local_layer_thickness_and_fiber_deduction_v2"),
+        "filament_diameter_mm": float(estimate["filament_diameter_mm"]),
+        "resin": {
+            "feed_mm": float(estimate["R"]["feed_mm"]),
+            "volume_mm3": float(estimate["R"]["volume_mm3"]),
+            "path_length_mm": float(estimate["R"]["path_length_mm"]),
+        },
+        "fiber": {
+            "feed_mm": float(estimate["F"]["feed_mm"]),
+            "path_length_mm": float(estimate["F"]["path_length_mm"]),
+        },
+    }
+    preview = {
+        "bounds": {
+            "min_x": 0.0,
+            "max_x": length_mm,
+            "min_y": 0.0,
+            "max_y": width_mm,
+            "min_z": min_z,
+            "max_z": max_z,
+        },
+        "origin": [0.0, 0.0],
+        "part_origin": [length_mm * 0.5, width_mm * 0.5],
+        "build_plate": None,
+        "primeline_origin": None,
+        "geometry_mode": "surface_3d" if is_curved else "planar_2d",
+        "tool_orientation": {"available": False, "fallback": "calibrated_flat_downward"},
+        "line_widths": {
+            "resin": float(spec.manufacturing.get("nominal_bead_width_mm", 2.0)),
+            "resin_nominal": float(spec.manufacturing.get("nominal_bead_width_mm", 2.0)),
+            "fiber": DEFAULT_FIBER_LINE_WIDTH_MM,
+        },
+        "preview_source": "conformal_design_live_preview",
+        "material_usage": material_usage,
+        "layers": layers,
+    }
+    return {
+        "preview": preview,
+        "material_estimate": estimate,
+        "summary": {
+            "design_kind": estimate.get("design_kind"),
+            "design_label": estimate.get("design_label"),
+            "layer_count": layer_count,
+            "fiber_layer_count": len(fiber_indices),
+            "course_count": len(courses_xy),
+            "length_mm": length_mm,
+            "width_mm": width_mm,
+            "final_height_mm": float(spec.part["final_height_mm"]),
+        },
+    }
+
+
 class _SlicerUiHandler(BaseHTTPRequestHandler):
     server_output_dir: Path
     slice_jobs: dict[str, dict[str, object]] = {}
@@ -1738,6 +1983,73 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
         if parsed.path == "/core-warmup-status":
             self._send_core_warmup_status()
             return
+        if parsed.path == "/api/designer-state":
+            from .surface_preview.server import _designer_state_path, _load_designer_state
+
+            self._send_json({"ok": True, "state": _load_designer_state(_designer_state_path())})
+            return
+        if parsed.path == "/api/material-estimate":
+            try:
+                from .conformal_lattice.material_estimate import estimate_material
+                from .surface_preview.server import _query_bool, conformal_lattice_config_payload
+
+                params = parse_qs(parsed.query)
+                config = conformal_lattice_config_payload(params)
+                result = estimate_material(
+                    config,
+                    fiber_enabled=_query_bool(params, "material_fiber_enabled", True),
+                )
+            except (ValueError, TypeError, RuntimeError, OSError) as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json({"ok": True, **result})
+            return
+        if parsed.path == "/api/export-conformal-lattice-config":
+            try:
+                from .surface_preview.server import conformal_lattice_config_payload
+
+                config = conformal_lattice_config_payload(parse_qs(parsed.query))
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json(
+                config,
+                attachment_name=honeycomb_download_filename(
+                    config["source_surface"],
+                    config["lattice"],
+                    extension=".json",
+                    include_outer_contour=bool(config["lattice"].get("print_outer_contour_fiber", False)),
+                ),
+            )
+            return
+        if parsed.path == "/api/export-planar-lattice-config":
+            try:
+                from .surface_preview.server import planar_lattice_config_payload
+
+                config = planar_lattice_config_payload(parse_qs(parsed.query))
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json(
+                config,
+                attachment_name=honeycomb_download_filename(
+                    config["source_surface"],
+                    config["lattice"],
+                    extension=".json",
+                    include_outer_contour=bool(config["lattice"].get("print_outer_contour_fiber", False)),
+                ),
+            )
+            return
+        if parsed.path == "/api/export-solid-double-sine-config":
+            try:
+                from .surface_preview.server import solid_double_sine_config_payload
+
+                config = solid_double_sine_config_payload(parse_qs(parsed.query, keep_blank_values=True))
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json(config, attachment_name="solid_double_sine_experiment.json")
+            return
         if parsed.path.startswith("/outputs/"):
             self._send_output_file(parsed.path.removeprefix("/outputs/"))
             return
@@ -1750,6 +2062,54 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path == "/launch-tool":
             self._launch_tool(parse_qs(parsed.query))
+            return
+        if parsed.path == "/api/designer-state":
+            try:
+                from .surface_preview.server import (
+                    MAX_DESIGNER_STATE_BYTES,
+                    _designer_state_path,
+                    _save_designer_state,
+                )
+
+                raw_length = self.headers.get("Content-Length")
+                if raw_length is None:
+                    raise ValueError("designer state requires Content-Length")
+                content_length = int(raw_length)
+                if not 0 < content_length <= MAX_DESIGNER_STATE_BYTES:
+                    raise ValueError("designer state must be between 1 byte and 32 KB")
+                raw_state = json.loads(self.rfile.read(content_length).decode("utf-8"))
+                if not isinstance(raw_state, dict):
+                    raise ValueError("designer state must be an object")
+                _save_designer_state(_designer_state_path(), dict(raw_state))
+            except (UnicodeDecodeError, OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json({"ok": True})
+            return
+        if parsed.path == "/api/conformal-design-preview":
+            try:
+                content_length = int(self.headers.get("Content-Length", "0"))
+                if content_length <= 0 or content_length > 1024 * 1024:
+                    raise ValueError("invalid conformal preview request body")
+                raw = json.loads(self.rfile.read(content_length).decode("utf-8"))
+                if not isinstance(raw, dict):
+                    raise ValueError("conformal preview request must be a JSON object")
+                raw_params = raw.get("params", {})
+                if not isinstance(raw_params, dict):
+                    raise ValueError("params must be an object")
+                params = {
+                    str(k): [str(v)] if not isinstance(v, list) else [str(item) for item in v]
+                    for k, v in raw_params.items()
+                }
+                fiber_enabled = bool(raw.get("fiber_enabled", True))
+                result = _build_conformal_design_preview_payload(
+                    params,
+                    fiber_enabled=fiber_enabled,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json({"ok": True, **result})
             return
         if parsed.path == "/ui-settings":
             try:
@@ -1823,7 +2183,32 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
         if parsed.path == "/conformal-slice":
             try:
                 request_data = self._read_slice_request(parsed.query)
-                uploaded = request_data[1].get("conformal_spec")
+                params, files = request_data
+                uploaded = files.get("conformal_spec")
+                if uploaded is None and _bool_param(params, "use_designer_params", False):
+                    from .surface_preview.server import (
+                        conformal_lattice_config_payload,
+                        solid_double_sine_config_payload,
+                    )
+
+                    design_kind = str(params.get("design_export_kind", ["conformal"])[0]).strip()
+                    if design_kind == "solid":
+                        config = solid_double_sine_config_payload(params)
+                        spec_name = "solid_double_sine_experiment.json"
+                    else:
+                        config = conformal_lattice_config_payload(params)
+                        spec_name = honeycomb_download_filename(
+                            config["source_surface"],
+                            config["lattice"],
+                            extension=".json",
+                            include_outer_contour=bool(
+                                config["lattice"].get("print_outer_contour_fiber", False)
+                            ),
+                        )
+                    encoded_spec = json.dumps(config, ensure_ascii=False).encode("utf-8")
+                    files = {**files, "conformal_spec": (spec_name, encoded_spec)}
+                    request_data = (params, files)
+                    uploaded = files["conformal_spec"]
                 is_solid = uploaded is not None and _solid_experiment_payload(uploaded[1])
                 job_id = self._start_conformal_slice_job(parsed.query, request_data, is_solid=is_solid)
             except Exception as exc:  # noqa: BLE001
@@ -1914,7 +2299,7 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
         )
 
     def _choose_core_npz_preview(self) -> None:
-        """Choose a final Core NPZ and render its exported trajectory directly."""
+        """Choose any final Core NPZ (Prusa, honeycomb, planar, or solid) and preview it."""
 
         handler_type = type(self)
         with handler_type.surface_preview_picker_lock:
@@ -1923,14 +2308,40 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "cancelled": True})
             return
         selected = selected.resolve()
-        if selected.suffix.lower() != ".npz":
-            raise ValueError("请选择 .npz Core 导出文件")
-        if not selected.is_file():
-            raise ValueError("所选 Core NPZ 不存在")
-        core_parts = _final_core_npz_parts(selected)
+        invalid_msg = "请导入core处理后的npz"
+        if selected.suffix.lower() != ".npz" or not selected.is_file():
+            raise ValueError(invalid_msg)
+        try:
+            core_parts = _final_core_npz_parts(selected)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(invalid_msg) from exc
         total_size = sum(part.stat().st_size for part in core_parts)
         if total_size > MAX_SURFACE_PREVIEW_NPZ_BYTES:
             raise ValueError("Core NPZ exceeds the 256 MB preview limit")
+        required_core_fields = {
+            "x",
+            "y",
+            "z",
+            "tool_id",
+            "move_type",
+            "move_type_vocab_keys",
+            "move_type_vocab_vals",
+        }
+        try:
+            for part in core_parts:
+                with np.load(part, allow_pickle=False) as data:
+                    if not required_core_fields.issubset(data.files):
+                        raise ValueError(invalid_msg)
+            preview = _preview_payload_from_final_core_npz(
+                selected,
+                SliceConfig(line_width=2.0),
+            )
+        except ValueError as exc:
+            if "exceeds" in str(exc):
+                raise
+            raise ValueError(invalid_msg) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(invalid_msg) from exc
         handler_type.core_preview_last_directory = selected.parent
         state_path = handler_type.core_preview_picker_state_path
         if state_path is not None:
@@ -1939,10 +2350,7 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
             {
                 "ok": True,
                 "file_name": selected.name,
-                "preview": _preview_payload_from_final_core_npz(
-                    selected,
-                    SliceConfig(line_width=2.0),
-                ),
+                "preview": preview,
             }
         )
 
@@ -2338,30 +2746,49 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
         ):
             skip_initial_fiber_interfaces = 0
         after_resin_layer_end_xy = None
-        if (
-            slicing_kernel == "prusa"
-            and fiber_template_paths
-            and config.prusa_geometry.min_travel
-        ):
-            coord_sys = getattr(fiber_template_paths, "coordinate_system", None)
-            if coord_sys == "part_center_xy":
-                tx, ty = map(float, part_center_xy)
-                planning_fiber_paths = [
-                    [[float(x) + tx, float(y) + ty, float(z)] for x, y, z in path]
-                    for path in fiber_template_paths
-                ]
-            else:
-                planning_fiber_paths = fiber_template_paths
-            after_resin_layer_end_xy = make_fiber_after_resin_layer_hook(
-                planning_fiber_paths,
-                skip_initial_interfaces=skip_initial_fiber_interfaces,
-                layer_placement=getattr(fiber_template_paths, "layer_placement", None),
-                tolerance=float(config.tolerance),
-            )
+        next_layer_exit_candidates = None
+        initial_start_xy = None
+        primeline_enabled_req = _bool_param(params, "core_primeline_enabled", True)
+        if slicing_kernel == "prusa" and config.prusa_geometry.min_travel:
+            if surface_target is None and primeline_enabled_req:
+                # Transform the Primeline exit pose back into the pre-normalized
+                # slicing frame so Layer 0 starts nearest the actual nozzle pose.
+                pl_x = _core_xy_param(params, "core_primeline_position_x", 0.0)
+                pl_y = _core_xy_param(params, "core_primeline_position_y", -10.0)
+                pl_len = _float_param(params, "core_primeline_length", 80.0)
+                pl_end_x = pl_x + pl_len
+                pl_end_y = pl_y
+                shift_x = float(config.start_x_mm) - float(part_center_xy[0])
+                shift_y = float(config.start_y_mm) - float(part_center_xy[1])
+                initial_start_xy = (pl_end_x - shift_x, pl_end_y - shift_y)
+            if fiber_template_paths:
+                coord_sys = getattr(fiber_template_paths, "coordinate_system", None)
+                if coord_sys == "part_center_xy":
+                    tx, ty = map(float, part_center_xy)
+                    planning_fiber_paths = [
+                        [[float(x) + tx, float(y) + ty, float(z)] for x, y, z in path]
+                        for path in fiber_template_paths
+                    ]
+                else:
+                    planning_fiber_paths = fiber_template_paths
+                after_resin_layer_end_xy = make_fiber_after_resin_layer_hook(
+                    planning_fiber_paths,
+                    skip_initial_interfaces=skip_initial_fiber_interfaces,
+                    layer_placement=getattr(fiber_template_paths, "layer_placement", None),
+                    tolerance=float(config.tolerance),
+                )
+                next_layer_exit_candidates = make_fiber_entry_candidates_hook(
+                    planning_fiber_paths,
+                    skip_initial_interfaces=skip_initial_fiber_interfaces,
+                    layer_placement=getattr(fiber_template_paths, "layer_placement", None),
+                    tolerance=float(config.tolerance),
+                )
         job = slice_mesh_to_job(
             mesh,
             config,
+            initial_start_xy=initial_start_xy,
             after_resin_layer_end_xy=after_resin_layer_end_xy,
+            next_layer_exit_candidates=next_layer_exit_candidates,
         )
         core_source_job = None
         native_gcode_path = None
@@ -2389,7 +2816,9 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
                 gcode_z_translation_mm=float(
                     (job.native_gcode_translation_mm or (0.0, 0.0, 0.0))[2]
                 ),
+                initial_start_xy=initial_start_xy,
                 after_resin_layer_end_xy=after_resin_layer_end_xy,
+                next_layer_exit_candidates=next_layer_exit_candidates,
             )
         progress(35, "Prusa 路径生成完成，正在保留原始预览")
         resolved_config = _resolved_slice_config(config)
@@ -2417,6 +2846,7 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
                     if slicing_kernel == "prusa"
                     else None
                 ),
+                anchor_source_job=core_source_job,
             )
             fiber_travel_paths = plan_fiber_interpath_travels(
                 mesh,
@@ -3226,10 +3656,23 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(encoded)
 
-    def _send_json(self, payload: dict[str, object], status: HTTPStatus = HTTPStatus.OK) -> None:
+    def _send_json(
+        self,
+        payload: dict[str, object],
+        status: HTTPStatus = HTTPStatus.OK,
+        *,
+        attachment_name: str | None = None,
+    ) -> None:
         encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if attachment_name:
+            encoded_name = quote(attachment_name, safe="")
+            fallback_name = attachment_name if attachment_name.isascii() else "honeycomb.json"
+            self.send_header(
+                "Content-Disposition",
+                f'attachment; filename="{fallback_name}"; filename*=UTF-8\'\'{encoded_name}',
+            )
         self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
         self.wfile.write(encoded)
@@ -4289,6 +4732,7 @@ def expand_fiber_template_for_resin_layers(
     *,
     skip_initial_interfaces: int = DEFAULT_INITIAL_RESIN_ONLY_LAYERS,
     min_travel: bool | None = None,
+    anchor_source_job=None,
 ) -> dict[int, list[list[list[float]]]]:
     resin_groups = [group for group in job.material_paths if group.material == "R"]
     resin_groups.sort(key=lambda group: group.layer_index)
@@ -4360,14 +4804,48 @@ def expand_fiber_template_for_resin_layers(
         if min_travel is True:
             resin_end_xy = None
             layer_y_bounds = None
-            if group.paths:
-                last_resin = np.asarray(group.paths[-1], dtype=np.float64)
+            # Anchor fiber sorting to the actual Core SourceJob resin end when
+            # present so planar G-code export and preview share the exact pose;
+            # always resolve the final deposit using motion_order.
+            anchor_paths: list[np.ndarray] = []
+            anchor_motions = None
+            if anchor_source_job is not None:
+                src_layer = next(
+                    (lyr for lyr in anchor_source_job.layers if lyr.index == group.layer_index),
+                    None,
+                )
+                if src_layer is not None and src_layer.resin_paths:
+                    anchor_paths = [
+                        np.asarray(mp.points, dtype=np.float64)
+                        for mp in src_layer.resin_paths
+                    ]
+                    mo_root = anchor_source_job.meta.get("motion_order")
+                    if isinstance(mo_root, dict):
+                        anchor_motions = mo_root.get(str(group.layer_index))
+            if not anchor_paths and group.paths:
+                anchor_paths = [np.asarray(p, dtype=np.float64) for p in group.paths]
+                mo_root = job.meta.get("motion_order")
+                if isinstance(mo_root, dict):
+                    anchor_motions = mo_root.get(str(group.layer_index))
+            if anchor_paths:
+                last_dep_idx = len(anchor_paths) - 1
+                if isinstance(anchor_motions, list):
+                    for m in reversed(anchor_motions):
+                        if (
+                            isinstance(m, dict)
+                            and m.get("kind") == "deposit"
+                            and isinstance(m.get("index"), int)
+                            and 0 <= m["index"] < len(anchor_paths)
+                        ):
+                            last_dep_idx = m["index"]
+                            break
+                last_resin = anchor_paths[last_dep_idx]
                 if last_resin.ndim == 2 and last_resin.shape[0] > 0:
                     resin_end_xy = (float(last_resin[-1, 0]), float(last_resin[-1, 1]))
                 y_parts = [
-                    np.asarray(path, dtype=np.float64)[:, 1]
-                    for path in group.paths
-                    if len(path) > 0
+                    arr[:, 1]
+                    for arr in anchor_paths
+                    if arr.ndim == 2 and arr.shape[0] > 0
                 ]
                 if y_parts:
                     layer_y_bounds = (
@@ -6472,6 +6950,9 @@ def _index_html() -> str:
       .appHeaderInner {{
         grid-template-columns: 1fr;
       }}
+      .appHeader .surfaceToolGroups {{
+        grid-template-columns: 1fr;
+      }}
     }}
     @media (max-width: 820px) {{
       main {{ padding: 24px 18px 32px; }}
@@ -6564,87 +7045,2389 @@ def _index_html() -> str:
       h1 {{ font-size: 18px; }}
       .preview {{ height: 380px; min-height: 340px; }}
     }}
+
+    /* ===== 主工作站现代布局优化层 ===== */
+    html, body {{
+      overflow-x: clip;
+      background: #f1f5f9;
+    }}
+    .appHeader {{
+      box-shadow: 0 1px 4px rgba(15, 23, 42, 0.05);
+    }}
+    .appHeaderInner {{
+      width: min(1540px, calc(100% - 40px));
+      padding: 12px 0 10px;
+      grid-template-columns: minmax(215px, 260px) minmax(0, 1fr);
+      gap: 16px;
+      align-items: center;
+    }}
+    .brandBlock {{
+      padding-top: 0;
+    }}
+    h1 {{
+      font-size: 18px;
+      letter-spacing: -0.01em;
+    }}
+    .coreRuntime {{
+      margin-top: 4px;
+      font-size: 11.5px;
+    }}
+    .downloadActions {{
+      display: inline-flex;
+      flex-wrap: wrap;
+      margin-top: 0;
+      gap: 6px;
+    }}
+    .brandActions {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      margin-top: 8px;
+    }}
+    .download {{
+      margin-top: 0;
+      min-height: 31px;
+      padding: 4px 10px;
+      font-size: 12px;
+    }}
+    .appHeader .surfaceWorkspace {{
+      gap: 8px;
+    }}
+    .appHeader .surfaceToolGroups {{
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      align-items: stretch;
+      gap: 8px 10px;
+    }}
+    .appHeader .surfaceToolGroup {{
+      min-width: 0;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 10px;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      background: #f8fafc;
+    }}
+    .appHeader .surfaceToolGroup[aria-label="文件预览与检查"] {{
+      min-width: 0;
+    }}
+    .appHeader .surfaceToolGroupLabel {{
+      margin-bottom: 1px;
+      font-size: 11px;
+      color: #475569;
+    }}
+    .appHeader .surfaceToolButton {{
+      min-height: 31px;
+      height: 31px;
+      padding: 4px 10px;
+      font-size: 12.5px;
+      line-height: 21px;
+      transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+    }}
+    .coreWarmup {{
+      padding: 5px 10px;
+      border-radius: 6px;
+      border-color: #e2e8f0;
+      background: #f8fafc;
+      font-size: 12px;
+    }}
+    .coreWarmup[data-state="ready"] {{
+      color: var(--ok);
+      border-color: #cbe7d7;
+      background: #f2fbf6;
+    }}
+    .coreWarmup[data-state="error"] {{
+      color: var(--error);
+      border-color: #f4c7c3;
+      background: #fef3f2;
+    }}
+    .surfaceContext {{
+      width: min(1540px, calc(100% - 40px));
+      margin: 0 auto 10px;
+      padding: 7px 12px;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      background: #f8fafc;
+      grid-template-columns: minmax(200px, 1fr) auto;
+      gap: 8px 14px;
+    }}
+    .honeycombStrategyControls {{
+      flex-wrap: wrap;
+      gap: 8px 12px;
+      justify-content: flex-end;
+    }}
+    .honeycombBrimControl {{
+      flex-wrap: wrap;
+      gap: 6px 10px;
+    }}
+    .honeycombBrimSettings {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px 10px;
+    }}
+    .honeycombBrimSettings input:not([type="checkbox"]),
+    .honeycombBrimSettings select {{
+      width: 60px;
+      min-height: 28px;
+      height: 28px;
+      padding: 2px 6px;
+      font-size: 12px;
+    }}
+    .honeycombBrimSettings .fieldGroup:nth-child(2) select {{
+      width: 92px;
+    }}
+    main {{
+      width: min(1540px, calc(100% - 40px));
+      max-width: none;
+      margin: 0 auto;
+      padding: 14px 0 28px;
+      gap: 14px;
+    }}
+    .resultsColumn {{
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: #ffffff;
+      padding: 14px 16px 16px;
+      box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
+    }}
+    .resultsColumn .summary {{
+      gap: 10px;
+    }}
+    .resultsColumn .metric {{
+      padding: 9px 14px;
+      border-color: #e2e8f0;
+      border-radius: 8px;
+      background: #f8fafc;
+    }}
+    .resultsColumn .metric span {{
+      font-size: 11.5px;
+      font-weight: 600;
+    }}
+    .resultsColumn .metric strong {{
+      margin-top: 4px;
+      font-size: 18px;
+      line-height: 1.25;
+    }}
+    .resultsColumn .viewerControls {{
+      margin-top: 10px;
+      padding: 10px 14px;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      background: #f8fafc;
+      grid-template-columns: minmax(0, 1fr) minmax(300px, 370px);
+      gap: 14px;
+      align-items: center;
+    }}
+    .resultsColumn .viewerStack {{
+      grid-template-rows: auto;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+      align-items: center;
+    }}
+    .resultsColumn .viewerStack > div {{
+      min-height: 0;
+    }}
+    .resultsColumn .viewerControls label {{
+      margin: 0 0 3px;
+      font-size: 12px;
+      font-weight: 600;
+      color: #475569;
+    }}
+    .resultsColumn .rangeRow {{
+      gap: 8px;
+    }}
+    .resultsColumn .rangeRow output {{
+      min-width: 42px;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }}
+    .resultsColumn .pathPlaybackControls {{
+      min-height: 44px;
+      height: auto;
+      padding: 7px 10px;
+      border-color: #dce3ea;
+      background: #ffffff;
+    }}
+    .resultsColumn .legend {{
+      margin-top: 10px;
+      padding: 7px 10px;
+      border: 1px solid #e8edf3;
+      border-radius: 8px;
+      background: #fbfcfd;
+      gap: 5px 10px;
+      font-size: 12px;
+    }}
+    .resultsColumn .legendItem {{
+      padding: 2px 6px;
+      border-radius: 5px;
+      transition: background-color 120ms ease;
+    }}
+    .resultsColumn .legendItem:hover {{
+      background: #eef4fa;
+    }}
+    .resultsColumn .viewOptions {{
+      margin-top: 8px;
+      padding-top: 8px;
+      border-top: 1px solid #e8edf3;
+      gap: 6px 14px;
+      font-size: 12px;
+    }}
+    #printSizeLabel {{
+      margin-left: auto;
+      padding: 2px 10px;
+      border: 1px solid #e2e8f0;
+      border-radius: 999px;
+      background: #f8fafc;
+      color: var(--ink);
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }}
+    .resultsColumn .preview {{
+      margin-top: 10px;
+      height: min(44vh, 395px);
+      min-height: 310px;
+      border-color: #dce3ea;
+      border-radius: 8px;
+      background-color: #fafcfe;
+      background-image: radial-gradient(#dbe3ec 1px, transparent 1px);
+      background-size: 20px 20px;
+      box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.03);
+    }}
+    .resultsColumn .preview.hasPreview {{
+      background-color: #ffffff;
+      background-image: none;
+    }}
+    .previewEmptyHint {{
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 24px;
+      text-align: center;
+      color: #64748b;
+      font-size: 13px;
+      pointer-events: none;
+    }}
+    .previewEmptyHint strong {{
+      color: #334155;
+      font-size: 14px;
+      font-weight: 650;
+    }}
+    .preview.hasPreview .previewEmptyHint {{
+      display: none;
+    }}
+    .panel {{
+      padding: 14px 18px;
+      border-radius: 10px;
+      box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
+    }}
+    .slicerDisclosure {{
+      margin-top: 0;
+      padding-top: 0;
+      border-top: 0;
+    }}
+    .slicerDisclosure > summary {{
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 2px;
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--ink);
+      list-style: none;
+    }}
+    .slicerDisclosure > summary::-webkit-details-marker {{
+      display: none;
+    }}
+    .slicerDisclosure > summary::before {{
+      content: "▸";
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 20px;
+      height: 20px;
+      border-radius: 5px;
+      background: #eef4fa;
+      color: var(--accent-dark);
+      font-size: 12px;
+      transition: transform 140ms ease;
+    }}
+    .slicerDisclosure[open] > summary::before {{
+      transform: rotate(90deg);
+    }}
+    .slicerDisclosure[open] > summary {{
+      margin-bottom: 12px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid #e8edf3;
+    }}
+    .slicerKernelBadge {{
+      margin-left: auto;
+      padding: 2px 9px;
+      border: 1px solid #d4e3f3;
+      border-radius: 999px;
+      background: #f0f7ff;
+      color: var(--accent-dark);
+      font-size: 11.5px;
+      font-weight: 600;
+    }}
+    .slicerDisclosure > h2 {{
+      display: none;
+    }}
+    #sliceForm {{
+      gap: 12px;
+    }}
+    .formSection {{
+      padding: 12px 14px;
+      border-color: #e2e8f0;
+      background: #f8fafc;
+    }}
+    .formSection h3 {{
+      margin: 0 0 8px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid #e8edf3;
+      font-size: 13px;
+      color: #1e293b;
+    }}
+    .sectionTitleRow {{
+      margin-bottom: 8px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid #e8edf3;
+    }}
+    .sectionTitleRow h3 {{
+      margin: 0;
+      padding: 0;
+      border: 0;
+    }}
+    select {{
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      overflow: hidden;
+    }}
+    .inputBand .surfaceMappingRow {{
+      grid-template-columns: minmax(260px, 1.5fr) 160px;
+      gap: 10px;
+      align-items: end;
+    }}
+    .prusaToggleStrip {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 18px;
+      margin-top: 10px;
+      padding: 8px 12px;
+      border: 1px solid #e2e8f0;
+      border-radius: 6px;
+      background: #ffffff;
+    }}
+    .prusaToggleStrip .prusaFeatureToggle {{
+      min-height: 26px;
+      margin-top: 0;
+    }}
+    .prusaToggleStrip > .checkboxLabel {{
+      margin: 0;
+    }}
+    .prusaFeatureToggle {{
+      min-height: 30px;
+      margin-top: 8px;
+    }}
+    .prusaSubSettings {{
+      margin-top: 6px;
+      padding: 10px 12px;
+      border-color: #dfe6ed;
+      background: #ffffff;
+    }}
+    .prusaSubSettings .fieldGroupWide {{
+      grid-column: 1 / -1;
+    }}
+    #prusaRaftSettings {{
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px 12px;
+    }}
+    #prusaNativeSettings > .prusaSettingsGrid,
+    #prusaStlBrimSettings,
+    #prusaSkirtSettings {{
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px 12px;
+    }}
+    #pyslmNativeSettings:not([hidden]) {{
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px 14px;
+      align-items: end;
+    }}
+    #pyslmNativeSettings > h3,
+    #pyslmNativeSettings > details,
+    #pyslmNativeSettings > .prusaToggleStrip {{
+      grid-column: 1 / -1;
+    }}
+    #pyslmNativeSettings > .grid {{
+      margin-top: 0;
+      align-items: end;
+    }}
+    #pyslmPatternSettings .grid {{
+      margin-top: 6px;
+    }}
+    /* 弹窗统一治理：零横向滚动、均匀分栏、无裁切 */
+    .advancedPopup {{
+      border-color: #cbd5e1;
+      border-radius: 10px;
+      box-shadow: 0 18px 44px rgba(15, 23, 42, 0.22);
+    }}
+    .advancedPopup:not(.coreAdvancedPopup) {{
+      height: auto !important;
+      max-height: min(84vh, 720px);
+    }}
+    .advancedPopupHeader {{
+      padding: 10px 16px;
+      border-bottom-color: #e2e8f0;
+      background: #f8fafc;
+    }}
+    .advancedPopupBody {{
+      overflow-x: hidden;
+      overflow-y: auto;
+      padding: 14px 16px;
+    }}
+    .advancedPopup:not(.coreAdvancedPopup) .prusaSettingsGrid {{
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px 14px;
+      align-items: end;
+    }}
+    .advancedPopup:not(.coreAdvancedPopup) .compactOptions {{
+      height: var(--control-height);
+      min-height: var(--control-height);
+      align-self: end;
+    }}
+    .advancedPopup.coreAdvancedPopup {{
+      max-height: calc(100vh - 28px);
+      overflow: hidden;
+    }}
+    .coreAdvancedPopup .advancedPopupBody {{
+      max-height: calc(100vh - 88px);
+      overflow-x: hidden;
+      overflow-y: auto;
+      padding: 12px 16px 16px;
+    }}
+    .coreAdvancedPopup .notice {{
+      margin: 0 0 8px;
+      font-size: 12px;
+      line-height: 1.45;
+    }}
+    .coreAdvancedPopup .prusaSettingsGrid {{
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px 12px;
+      align-items: end;
+    }}
+    .coreAdvancedPopup .coreMaterialColumns {{
+      grid-template-columns: 1fr;
+      gap: 10px;
+      align-items: start;
+    }}
+    .coreAdvancedPopup .coreMaterialColumns > .prusaAdvancedGroup {{
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      padding: 10px 12px;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      background: #f8fafc;
+      column-gap: 12px;
+      row-gap: 8px;
+    }}
+    .coreAdvancedPopup .coreMaterialColumns > .prusaAdvancedGroup + .prusaAdvancedGroup {{
+      padding-left: 12px;
+      border-left: 1px solid #e2e8f0;
+    }}
+    .coreAdvancedPopup .coreMaterialColumns > .prusaAdvancedGroup > .coreParameterSubgroup:nth-of-type(1) .prusaSettingsGrid,
+    .coreAdvancedPopup .coreMaterialColumns > .prusaAdvancedGroup > .coreParameterSubgroup:nth-of-type(4) .prusaSettingsGrid {{
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }}
+    .coreAdvancedPopup .coreMaterialColumns > .prusaAdvancedGroup > .coreParameterSubgroup:nth-of-type(2) .prusaSettingsGrid,
+    .coreAdvancedPopup .coreMaterialColumns > .prusaAdvancedGroup > .coreParameterSubgroup:nth-of-type(3) .prusaSettingsGrid {{
+      grid-template-columns: 1fr;
+    }}
+    .coreAdvancedPopup .advancedPopupBody > .prusaAdvancedGroup {{
+      margin-top: 10px;
+      padding: 10px 12px;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      background: #fbfcfd;
+    }}
+    .coreAdvancedPopup .prusaAdvancedGroup h4 {{
+      margin: 0 0 6px;
+      font-size: 13px;
+      color: #0f172a;
+    }}
+    .coreAdvancedPopup .coreTravelPanel {{
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px 12px;
+    }}
+    .coreAdvancedPopup .coreTravelPanel > .coreParameterSubgroup:nth-of-type(3) .prusaSettingsGrid {{
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }}
+    .coreAdvancedPopup .fieldGroup label {{
+      font-size: 12px;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      line-height: 1.3;
+    }}
+    .coreAdvancedPopup .compactOptions {{
+      height: auto;
+      min-height: 34px;
+      align-self: end;
+      padding: 4px 0;
+    }}
+    .fieldHint {{
+      display: flex;
+      align-items: center;
+      height: 34px;
+      padding: 0 10px;
+      border: 1px dashed #cbd5e1;
+      border-radius: var(--radius-sm);
+      background: #f1f5f9;
+      color: var(--muted);
+      font-size: 12px;
+      white-space: nowrap;
+    }}
+    @media (max-width: 1180px) {{
+      .appHeaderInner {{
+        grid-template-columns: 1fr;
+      }}
+      .appHeader .surfaceToolGroups {{
+        grid-template-columns: 1fr;
+      }}
+      .resultsColumn .viewerControls {{
+        grid-template-columns: 1fr;
+      }}
+      #pyslmNativeSettings:not([hidden]) {{
+        grid-template-columns: 1fr;
+      }}
+      .coreAdvancedPopup .prusaSettingsGrid,
+      .coreAdvancedPopup .coreTravelPanel > .coreParameterSubgroup:nth-of-type(3) .prusaSettingsGrid {{
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }}
+    }}
+    @media (max-width: 820px) {{
+      main {{
+        width: calc(100% - 28px);
+        padding: 12px 0 24px;
+      }}
+      .resultsColumn .viewerStack {{
+        grid-template-columns: 1fr;
+      }}
+      #prusaRaftSettings,
+      #prusaNativeSettings > .prusaSettingsGrid,
+      #prusaStlBrimSettings,
+      #prusaSkirtSettings,
+      .advancedPopup:not(.coreAdvancedPopup) .prusaSettingsGrid {{
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }}
+      .coreAdvancedPopup .coreMaterialColumns {{
+        grid-template-columns: 1fr;
+      }}
+      .coreAdvancedPopup .coreTravelPanel {{
+        grid-template-columns: 1fr;
+      }}
+    }}
+
+    /* ===== 主界面双栏方形预览与强迫症对齐精修层 ===== */
+    [hidden],
+    [data-raft-hidden="true"],
+    #prusaRaftSettings,
+    #coreProcessSettings {{
+      display: none !important;
+    }}
+    :root {{
+      --workspace-width: calc(100% - 32px);
+      --header-title-size: clamp(18px, 1.18vw, 22px);
+      --card-border: #d5dde6;
+      --subcard-border: #e2e8f0;
+      --card-radius: 10px;
+      --subcard-radius: 8px;
+      --card-shadow: 0 1px 3px rgba(15, 23, 42, 0.04), 0 1px 2px rgba(15, 23, 42, 0.02);
+      --input-height: clamp(32px, 3.1vh, 42px);
+    }}
+    body {{
+      background: #eef2f6;
+      color: var(--ink);
+    }}
+    @media (min-width: 1025px) and (min-height: 920px) {{
+      html, body {{
+        height: 100vh;
+        margin: 0;
+        overflow: hidden;
+      }}
+      body {{
+        display: flex;
+        flex-direction: column;
+      }}
+      .appHeader {{
+        flex: 0 0 auto;
+      }}
+      main {{
+        flex: 1 1 auto;
+        min-height: 0;
+        overflow: hidden;
+      }}
+    }}
+    .appHeader {{
+      border-bottom: 1px solid var(--card-border);
+      background: #ffffff;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+    }}
+    .appHeaderInner {{
+      width: var(--workspace-width);
+      padding: clamp(9px, 1vh, 13px) 0;
+      display: flex;
+      flex-direction: row;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px 18px;
+    }}
+    .brandBlock {{
+      display: flex;
+      flex-direction: row;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px 14px;
+      padding: 0;
+      flex: 0 1 auto;
+      min-width: 0;
+    }}
+    .brandBlock h1 {{
+      margin: 0;
+      font-size: var(--header-title-size);
+      font-weight: 700;
+      line-height: 1.25;
+      letter-spacing: -0.01em;
+      color: #0f172a;
+      white-space: nowrap;
+    }}
+    .downloadActions {{
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-top: 0;
+    }}
+    .downloadActions .download {{
+      min-height: 30px;
+      padding: 0 11px;
+      font-size: 12.5px;
+    }}
+    .headerRightCluster {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px 12px;
+      flex: 0 1 auto;
+      min-width: 0;
+      margin-left: auto;
+    }}
+    .headerRuntime {{
+      min-width: 0;
+      flex: 0 0 auto;
+      display: flex;
+      flex-direction: row;
+      align-items: center;
+      gap: 8px;
+    }}
+    .headerToolbar {{
+      display: inline-flex;
+      flex-wrap: nowrap;
+      align-items: center;
+      gap: 8px 10px;
+      width: auto;
+    }}
+    .appHeader .surfaceToolGroups {{
+      display: inline-flex;
+      flex-wrap: nowrap;
+      align-items: center;
+      justify-content: flex-start;
+      gap: 8px;
+      flex: 0 0 auto;
+      min-width: 0;
+    }}
+    .appHeader .surfaceToolGroup {{
+      flex: 0 0 auto;
+      display: inline-flex;
+      flex-wrap: nowrap;
+      align-items: center;
+      gap: 6px;
+      padding: 0;
+      border: 0;
+      background: transparent;
+    }}
+    .appHeader .surfaceToolButton {{
+      min-height: 40px;
+      height: 40px;
+      padding: 0 16px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: var(--header-title-size);
+      font-weight: 700;
+      line-height: 1;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+      border-radius: 7px;
+    }}
+    .topPrimaryActions {{
+      flex: 0 0 auto;
+      margin-left: 0;
+      padding-bottom: 0;
+    }}
+    .topPrimaryActions .exportActionRow {{
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: nowrap;
+      width: auto;
+    }}
+    .topPrimaryActions .surfaceToolButton,
+    .topPrimaryActions .downloadTopBtn {{
+      min-height: 40px;
+      height: 40px;
+      padding: 0 16px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: var(--header-title-size);
+      font-weight: 700;
+      line-height: 1;
+      letter-spacing: -0.01em;
+      border-radius: 7px;
+      white-space: nowrap;
+      text-decoration: none;
+    }}
+    .topPrimaryActions #coreProcessSettingsTopButton {{
+      border: 1px solid #9db4ca;
+      background: #ffffff;
+      color: #1e293b;
+    }}
+    .topPrimaryActions #coreProcessSettingsTopButton:hover {{
+      border-color: var(--accent);
+      background: #f0f6fc;
+      color: var(--accent-dark);
+    }}
+    .topPrimaryActions .downloadTopBtn {{
+      border: 1px solid #cbd5e1;
+      background: #f1f5f9;
+      color: #94a3b8;
+      cursor: not-allowed;
+      pointer-events: none;
+      transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
+    }}
+    .topPrimaryActions .downloadTopBtn.isReady {{
+      border-color: var(--accent);
+      background: var(--accent);
+      color: #ffffff;
+      cursor: pointer;
+      pointer-events: auto;
+      box-shadow: 0 1px 2px rgba(11, 107, 203, 0.22);
+    }}
+    .topPrimaryActions .downloadTopBtn.isReady:hover {{
+      border-color: var(--accent-dark);
+      background: var(--accent-dark);
+      color: #ffffff;
+      box-shadow: 0 2px 6px rgba(8, 79, 150, 0.28);
+    }}
+    .appHeader input[type="checkbox"] {{
+      width: 15px;
+      height: 15px;
+      min-height: 15px;
+    }}
+    .coreWarmup {{
+      flex: 0 0 auto;
+      width: auto;
+      min-height: 28px;
+      height: 28px;
+      margin-left: 4px;
+      padding: 0 10px;
+      gap: 7px;
+      border: 1px solid #e2e8f0;
+      border-radius: 999px;
+      background: #f8fafc;
+      font-size: 12.5px;
+      font-weight: 600;
+      line-height: 1;
+      display: inline-flex;
+      align-items: center;
+      white-space: nowrap;
+      color: #334155;
+    }}
+    .coreWarmup::before {{
+      content: "";
+      flex: 0 0 9px;
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: #dc2626;
+      box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.16);
+    }}
+    .coreWarmup[data-state="ready"] {{
+      border-color: #bbf7d0;
+      background: #f0fdf4;
+      color: #15803d;
+    }}
+    .coreWarmup[data-state="ready"]::before {{
+      background: #16a34a;
+      box-shadow: 0 0 0 2px rgba(22, 163, 74, 0.18);
+    }}
+    .coreWarmup[data-state="starting"],
+    .coreWarmup[data-state="warming"],
+    .coreWarmup[data-state="idle"],
+    .coreWarmup[data-state="error"] {{
+      border-color: #fecaca;
+      background: #fef2f2;
+      color: #b91c1c;
+    }}
+    .coreWarmup progress,
+    .coreWarmupValue {{
+      display: none !important;
+    }}
+    .exportProgressWrap {{
+      width: var(--workspace-width);
+      margin: 0 auto;
+    }}
+    .exportProgressWrap .exportProgress {{
+      margin: 0 0 8px;
+      padding: 8px 14px;
+      font-size: 12.5px;
+      border-radius: 8px;
+    }}
+    .surfaceContext {{
+      width: var(--workspace-width);
+      margin: 0 auto 8px;
+      padding: 6px 14px;
+      border: 1px solid var(--subcard-border);
+      border-radius: var(--subcard-radius);
+      background: #f8fafc;
+      display: flex;
+      align-items: center;
+      gap: 8px 14px;
+      min-height: 0;
+    }}
+    .surfaceContext:not(:has(.headerStatus:not(:empty))):not(:has(.surfaceCollisionResult:not(:empty))):not(:has(#clearConformalSpecButton:not([hidden]))) {{
+      display: none;
+    }}
+    .surfaceContextText {{
+      display: flex;
+      flex-direction: row;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px 14px;
+      width: 100%;
+    }}
+    .headerStatus {{
+      min-height: 0;
+      font-size: clamp(12.5px, 1.08vh, 14px);
+      line-height: 1.35;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }}
+    .headerStatus:empty {{
+      display: none;
+    }}
+    .surfaceCollisionResult {{
+      min-height: 0;
+      font-size: clamp(12.5px, 1.08vh, 14px);
+      line-height: 1.35;
+    }}
+    .surfaceCollisionResult:empty {{
+      display: none;
+    }}
+    .honeycombStrategyControls {{
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      flex-wrap: wrap;
+      gap: 8px 16px;
+    }}
+    .fiberStrategyToggle {{
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      min-height: clamp(32px, 3vh, 38px);
+      height: clamp(32px, 3vh, 38px);
+      margin: 0;
+      padding: 0;
+      border: 0;
+    }}
+    .fiberStrategyToggle label {{
+      min-height: clamp(32px, 3vh, 38px);
+      height: clamp(32px, 3vh, 38px);
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      margin: 0;
+      padding: 0;
+      line-height: 1;
+      font-size: clamp(12.5px, 1.08vh, 14px);
+      vertical-align: middle;
+    }}
+    .honeycombBrimControl {{
+      padding-left: 16px;
+      border-left: 1px solid #cbd5e1;
+      gap: 10px 12px;
+    }}
+    .honeycombBrimSettings {{
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 12px;
+      height: auto;
+    }}
+    .honeycombBrimSettings .fieldGroup {{
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-height: clamp(32px, 3vh, 38px);
+      height: clamp(32px, 3vh, 38px);
+    }}
+    .honeycombBrimSettings .fieldGroup > label {{
+      display: inline-flex;
+      align-items: center;
+      height: clamp(32px, 3vh, 38px);
+      margin: 0;
+      padding: 0;
+      font-size: clamp(12.5px, 1.05vh, 13.5px);
+      font-weight: 600;
+      line-height: 1;
+      color: #475569;
+      white-space: nowrap;
+    }}
+    .honeycombBrimSettings input:not([type="checkbox"]),
+    .honeycombBrimSettings select {{
+      width: 72px;
+      height: clamp(30px, 2.9vh, 36px);
+      min-height: clamp(30px, 2.9vh, 36px);
+      padding: 0 8px;
+      font-size: clamp(12.5px, 1.08vh, 14px);
+      line-height: normal;
+      vertical-align: middle;
+    }}
+    .honeycombBrimSettings .fieldGroup:nth-child(2) select {{
+      width: 112px;
+    }}
+    .honeycombBrimSettings .checkboxLabel {{
+      min-height: clamp(32px, 3vh, 38px);
+      height: clamp(32px, 3vh, 38px);
+      margin: 0;
+      font-size: clamp(12.5px, 1.08vh, 14px);
+      font-weight: 600;
+      line-height: 1;
+    }}
+    .tooltipLabel[data-tooltip] {{
+      text-decoration-color: rgba(100, 116, 139, 0.45);
+      text-underline-offset: 3px;
+    }}
+
+    /* 主工作区：全屏自适应铺满，左侧预览占约 2/3 横宽，右侧 Prusa 占约 1/3 */
+    main {{
+      width: var(--workspace-width);
+      max-width: none;
+      margin: 0 auto;
+      padding: 12px 0 14px;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) clamp(680px, 34%, 860px);
+      gap: 14px;
+      align-items: stretch;
+    }}
+    .resultsColumn {{
+      display: flex;
+      flex-direction: column;
+      gap: clamp(8px, 1vh, 11px);
+      min-width: 0;
+      min-height: 0;
+      padding: clamp(12px, 1.3vh, 16px) clamp(14px, 1.2vw, 18px);
+      border: 1px solid var(--card-border);
+      border-radius: var(--card-radius);
+      background: #ffffff;
+      box-shadow: var(--card-shadow);
+      overflow: hidden;
+    }}
+    .resultsColumn .summary {{
+      display: grid;
+      grid-template-columns: 74px minmax(0, 1.05fr) minmax(0, 0.95fr) minmax(0, 1.25fr) minmax(0, 0.85fr);
+      gap: 9px;
+    }}
+    .resultsColumn .metric.usageMetric {{
+      border-color: #d6e4f2;
+      background: #f4f8fc;
+    }}
+    .resultsColumn .metric.usageMetric span {{
+      color: #0b5cad;
+    }}
+    .resultsColumn .metric.usageMetric[data-source="estimate"] {{
+      border-color: #e6dfd1;
+      background: #fcfaf5;
+    }}
+    .resultsColumn .metric.usageMetric[data-source="estimate"] span {{
+      color: #9a5b00;
+    }}
+    .resultsColumn .metric {{
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      justify-content: center;
+      gap: 2px;
+      min-height: 46px;
+      padding: 6px 11px;
+      border: 1px solid var(--subcard-border);
+      border-radius: 7px;
+      background: #f8fafc;
+      min-width: 0;
+    }}
+    .resultsColumn .metric span {{
+      flex: 0 0 auto;
+      display: block;
+      font-size: clamp(11px, 0.98vh, 12.5px);
+      font-weight: 600;
+      line-height: 1.2;
+      color: #64748b;
+    }}
+    .resultsColumn .metric strong {{
+      flex: 0 0 auto;
+      width: 100%;
+      min-width: 0;
+      display: block;
+      margin-top: 0;
+      text-align: left;
+      font-size: clamp(13.5px, 1.2vh, 15.5px);
+      font-weight: 700;
+      line-height: 1.25;
+      color: #0f172a;
+    }}
+    .resultsColumn .viewerControls {{
+      margin-top: 0;
+      padding: 8px 13px;
+      border: 1px solid var(--subcard-border);
+      border-radius: 7px;
+      background: #f8fafc;
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 7px;
+      align-items: center;
+    }}
+    .resultsColumn .viewerStack {{
+      display: grid;
+      grid-template-columns: minmax(0, 1.28fr) minmax(0, 0.92fr);
+      gap: 16px;
+      align-items: start;
+    }}
+    .resultsColumn .viewerControls label {{
+      margin: 0 0 3px;
+      font-size: clamp(11.5px, 1vh, 12.5px);
+      font-weight: 600;
+      line-height: 1.2;
+      color: #475569;
+    }}
+    .resultsColumn .rangeRow {{
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 8px;
+      align-items: center;
+      min-height: 18px;
+    }}
+    .resultsColumn .rangeRow input {{
+      width: 100%;
+      height: 16px;
+      margin: 0;
+      accent-color: var(--accent);
+    }}
+    .resultsColumn .rangeRow output {{
+      min-width: 24px;
+      text-align: right;
+      font-size: clamp(11.5px, 1vh, 12.5px);
+      line-height: 1.2;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+      color: #475569;
+    }}
+    .resultsColumn .layerHeights {{
+      margin-top: 4px;
+      font-size: 11.5px;
+      line-height: 1.3;
+      gap: 2px 10px;
+    }}
+    .resultsColumn .pathPlaybackControls {{
+      grid-column: 1 / -1;
+      min-height: 38px;
+      height: 38px;
+      padding: 0 12px;
+      border: 1px solid #dce3ea;
+      border-radius: 6px;
+      background: #ffffff;
+    }}
+    .resultsColumn .pathPlaybackControls button {{
+      min-height: 28px;
+      height: 28px;
+      padding: 0 12px;
+      font-size: 12.5px;
+    }}
+    .resultsColumn .pathPlaybackControls label,
+    .resultsColumn .pathPlaybackControls output {{
+      font-size: 12px;
+    }}
+    .resultsColumn .legend {{
+      margin-top: 0;
+      padding: 7px 11px;
+      border: 1px solid #e6ebf1;
+      border-radius: 7px;
+      background: #fbfcfd;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 12px;
+      align-items: center;
+      font-size: clamp(11.5px, 1vh, 12.5px);
+      line-height: 1.25;
+    }}
+    .resultsColumn .legendRefRow {{
+      flex: 1 0 100%;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px 12px;
+      padding-top: 4px;
+      border-top: 1px dashed #e2e8f0;
+    }}
+    @media (min-width: 1700px) {{
+      .resultsColumn .legendRefRow {{
+        flex: 0 0 auto;
+        padding-top: 0;
+        padding-left: 12px;
+        border-top: 0;
+        border-left: 1px dashed #cbd5e1;
+      }}
+    }}
+    .resultsColumn .legendItem {{
+      padding: 1px 2px;
+      gap: 5px;
+      border-radius: 4px;
+      color: #475569;
+    }}
+    .resultsColumn .swatch {{
+      width: 14px;
+      height: 3px;
+    }}
+    .resultsColumn .fiberCutSwatch {{
+      width: 10px;
+      height: 10px;
+    }}
+    .resultsColumn .originSwatch,
+    .resultsColumn .partOriginSwatch {{
+      width: 9px;
+      height: 9px;
+    }}
+    .endpointSwatchPair {{
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+    }}
+    .endpointStartSwatch,
+    .endpointEndSwatch {{
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      border: 1px solid #ffffff;
+      box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.16);
+    }}
+    .endpointStartSwatch {{
+      background: #16a34a;
+    }}
+    .endpointEndSwatch {{
+      background: #dc2626;
+    }}
+    .resultsColumn .viewOptions {{
+      margin-top: 0;
+      padding: 1px 2px 0;
+      border-top: 0;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px 12px;
+      font-size: clamp(11.5px, 1vh, 12.5px);
+      line-height: 1.25;
+      color: #475569;
+    }}
+    .resultsColumn .viewOptions label {{
+      gap: 5px;
+      color: #475569;
+      white-space: nowrap;
+    }}
+    .resultsColumn .extrusionColorLegend {{
+      font-size: 11.5px;
+      gap: 5px;
+    }}
+    .resultsColumn .extrusionColorRamp {{
+      width: 68px;
+      height: 7px;
+    }}
+    #printSizeLabel {{
+      margin-left: auto;
+      padding: 3px 10px;
+      border: 1px solid var(--subcard-border);
+      border-radius: 999px;
+      background: #f8fafc;
+      color: #334155;
+      font-size: clamp(11.5px, 1vh, 12.5px);
+      font-weight: 600;
+      line-height: 1.35;
+    }}
+    .resultsColumn .preview {{
+      margin: 0;
+      width: 100%;
+      flex: 1 1 auto;
+      height: auto;
+      min-height: 440px;
+      max-width: none;
+      max-height: none;
+      aspect-ratio: auto;
+      border: 1px solid #d8e0e8;
+      border-radius: var(--subcard-radius);
+      background-color: #fafcfe;
+      background-image: radial-gradient(#d8e0e8 1px, transparent 1px);
+      background-size: 20px 20px;
+      box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.03);
+    }}
+    .previewEmptyHint {{
+      gap: 5px;
+      padding: 20px;
+      font-size: 12.5px;
+    }}
+    .previewEmptyHint strong {{
+      font-size: 13.5px;
+      color: #334155;
+    }}
+    .previewEmptyHint span {{
+      color: #64748b;
+    }}
+
+    /* 右侧列：严格与左侧预览列等高，容纳双下拉卡片（Prusa + 蜂窝共形设计） */
+    .slicerColumn {{
+      position: relative;
+      min-width: 0;
+      min-height: 0;
+    }}
+    .slicerColumnInner {{
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-width: 0;
+      min-height: 0;
+      overflow-y: auto;
+      overflow-x: hidden;
+      padding-right: 1px;
+      scrollbar-width: thin;
+      scrollbar-color: #cbd5e1 transparent;
+    }}
+    .slicerColumnInner::-webkit-scrollbar {{
+      width: 6px;
+    }}
+    .slicerColumnInner::-webkit-scrollbar-thumb {{
+      border-radius: 999px;
+      background: #cbd5e1;
+    }}
+    .slicerCard {{
+      flex: 0 0 auto;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      padding: clamp(12px, 1.4vh, 18px) clamp(15px, 1.4vw, 22px);
+      border: 1px solid var(--card-border);
+      border-radius: var(--card-radius);
+      background: #ffffff;
+      box-shadow: var(--card-shadow);
+      overflow: hidden;
+    }}
+    .slicerCard:has(.slicerDisclosure[open]) {{
+      flex: 0 0 auto;
+    }}
+    .slicerCard .slicerDisclosure[open]::details-content {{
+      flex: 1 1 auto;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }}
+    /* 仅展开 Prusa（蜂窝收起）时按等比例调整控件高度与内距，严丝合缝填满而不制造块间大空白 */
+    @media (min-width: 1025px) and (min-height: 920px) {{
+      .slicerColumnInner:has(#slicerDisclosure[open]):not(:has(#honeycombDisclosure[open])) > .slicerCard:has(#slicerDisclosure[open]) {{
+        flex: 1 0 auto;
+      }}
+      .slicerColumnInner:has(#slicerDisclosure[open]):not(:has(#honeycombDisclosure[open])) #sliceForm {{
+        flex: 1 0 auto;
+        gap: clamp(10px, 1.1vh, 16px);
+      }}
+      .slicerColumnInner:has(#slicerDisclosure[open]):not(:has(#honeycombDisclosure[open])) #sliceForm > .inputBand {{
+        flex: 0.38 0 auto;
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        padding: clamp(12px, 1.35vh, 20px) clamp(15px, 1.4vw, 22px);
+      }}
+      .slicerColumnInner:has(#slicerDisclosure[open]):not(:has(#honeycombDisclosure[open])) #sliceForm > .kernelBand {{
+        flex: 0.62 0 auto;
+        display: flex;
+        flex-direction: column;
+        justify-content: flex-start;
+        padding: clamp(12px, 1.35vh, 20px) clamp(15px, 1.4vw, 22px);
+      }}
+      .slicerColumnInner:has(#slicerDisclosure[open]):not(:has(#honeycombDisclosure[open])) #sliceForm .formSection h3 {{
+        margin-bottom: clamp(8px, 1vh, 14px);
+        padding-bottom: clamp(6px, 0.7vh, 10px);
+      }}
+      .slicerColumnInner:has(#slicerDisclosure[open]):not(:has(#honeycombDisclosure[open])) #sliceForm label {{
+        margin-bottom: clamp(4px, 0.55vh, 7px);
+      }}
+      .slicerColumnInner:has(#slicerDisclosure[open]):not(:has(#honeycombDisclosure[open])) #sliceForm input:not([type="checkbox"]):not([type="range"]),
+      .slicerColumnInner:has(#slicerDisclosure[open]):not(:has(#honeycombDisclosure[open])) #sliceForm select {{
+        height: clamp(32px, 2.95vh, 42px);
+        min-height: clamp(32px, 2.95vh, 42px);
+      }}
+      .slicerColumnInner:has(#slicerDisclosure[open]):not(:has(#honeycombDisclosure[open])) #sliceForm input[type="file"] {{
+        line-height: calc(clamp(32px, 2.95vh, 42px) - 2px) !important;
+      }}
+      .slicerColumnInner:has(#slicerDisclosure[open]):not(:has(#honeycombDisclosure[open])) #sliceForm .kernelBand .kernelTopGrid .compactOptions {{
+        height: clamp(32px, 2.95vh, 42px);
+        min-height: clamp(32px, 2.95vh, 42px);
+      }}
+      .slicerColumnInner:has(#slicerDisclosure[open]):not(:has(#honeycombDisclosure[open])) #sliceForm .inputBand .fileRowGrid,
+      .slicerColumnInner:has(#slicerDisclosure[open]):not(:has(#honeycombDisclosure[open])) #sliceForm .inputBand .paramRowGrid,
+      .slicerColumnInner:has(#slicerDisclosure[open]):not(:has(#honeycombDisclosure[open])) #sliceForm .kernelBand .kernelTopGrid,
+      .slicerColumnInner:has(#slicerDisclosure[open]):not(:has(#honeycombDisclosure[open])) #sliceForm #prusaNativeSettings > .prusaSettingsGrid {{
+        gap: clamp(9px, 1.05vh, 16px) clamp(11px, 1vw, 18px);
+      }}
+      .slicerColumnInner:has(#slicerDisclosure[open]):not(:has(#honeycombDisclosure[open])) #sliceForm .inputBand .paramRowGrid {{
+        margin-top: clamp(10px, 1.2vh, 17px);
+        padding-top: clamp(10px, 1.2vh, 17px);
+      }}
+      .slicerColumnInner:has(#slicerDisclosure[open]):not(:has(#honeycombDisclosure[open])) #sliceForm .kernelBand > #prusaNativeSettings:not([hidden]) {{
+        margin-top: clamp(9px, 1.1vh, 16px);
+        flex: 1 0 auto;
+        display: flex;
+        flex-direction: column;
+      }}
+      .slicerColumnInner:has(#slicerDisclosure[open]):not(:has(#honeycombDisclosure[open])) #sliceForm .prusaToggleStrip {{
+        flex: 1 0 auto;
+        gap: clamp(8px, 0.95vh, 14px) clamp(11px, 1vw, 18px);
+        margin-top: clamp(9px, 1.1vh, 16px);
+        margin-bottom: clamp(9px, 1.1vh, 16px);
+        align-content: stretch;
+      }}
+      .slicerColumnInner:has(#slicerDisclosure[open]):not(:has(#honeycombDisclosure[open])) #sliceForm .prusaToggleStrip .prusaFeatureToggle {{
+        min-height: clamp(50px, 4.9vh, 76px);
+        padding: clamp(9px, 1.05vh, 15px) clamp(12px, 1.05vw, 18px);
+      }}
+      .slicerColumnInner:has(#slicerDisclosure[open]):not(:has(#honeycombDisclosure[open])) #sliceForm .prusaUtilityRow {{
+        margin-top: 0;
+        padding-top: clamp(9px, 1.05vh, 14px);
+        gap: clamp(8px, 0.95vh, 12px) 12px;
+      }}
+      .slicerColumnInner:has(#slicerDisclosure[open]):not(:has(#honeycombDisclosure[open])) #sliceForm .prusaUtilityRow > #prusaStlBrimSettings {{
+        padding: clamp(9px, 1.1vh, 15px) 14px;
+      }}
+      .slicerColumnInner:has(#slicerDisclosure[open]):not(:has(#honeycombDisclosure[open])) #sliceForm .drawerFooterActions {{
+        flex: 0 0 auto;
+        padding-top: clamp(10px, 1.15vh, 15px);
+      }}
+      .slicerColumnInner:has(#slicerDisclosure[open]):not(:has(#honeycombDisclosure[open])) #sliceForm .drawerFooterActions .drawerPrimaryBtn {{
+        min-width: 170px;
+        height: clamp(40px, 3.15vh, 46px);
+        min-height: clamp(40px, 3.15vh, 46px);
+        font-size: 14.5px;
+      }}
+    }}
+    .slicerCard .slicerDisclosure {{
+      display: flex;
+      flex-direction: column;
+      flex: 1 1 auto;
+      min-height: 0;
+      margin-top: 0;
+      padding-top: 0;
+      border-top: 0;
+    }}
+    .slicerCard .slicerDisclosure > summary {{
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 0;
+      min-height: 28px;
+      font-size: clamp(15px, 1.4vh, 17px);
+      font-weight: 700;
+      line-height: 1.3;
+      color: #0f172a;
+      cursor: pointer;
+    }}
+    .slicerCard .slicerDisclosure[open] > summary {{
+      margin-bottom: clamp(10px, 1.2vh, 14px);
+      padding-bottom: clamp(8px, 0.95vh, 11px);
+      border-bottom: 1px solid #e6ebf1;
+    }}
+    .honeycombHeadingActions {{
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }}
+    .sectionMiniBtn {{
+      min-height: 26px;
+      height: 26px;
+      padding: 0 10px;
+      border: 1px solid #c5d5e4;
+      border-radius: 5px;
+      background: #ffffff;
+      color: #0b5cad;
+      font-size: 11.5px;
+      font-weight: 600;
+      line-height: 1;
+      white-space: nowrap;
+      cursor: pointer;
+    }}
+    .sectionMiniBtn:hover {{
+      border-color: var(--accent);
+      background: #eef6ff;
+    }}
+    .honeycombGrid4 {{
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: clamp(9px, 1.1vh, 13px) clamp(10px, 0.9vw, 14px);
+      align-items: end;
+    }}
+    .honeycombGrid4 > .span2 {{
+      grid-column: span 2;
+    }}
+    .honeycombCheckPill {{
+      display: flex;
+      align-items: center;
+      height: var(--input-height);
+      min-height: var(--input-height);
+      padding: 0 11px;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      background: #ffffff;
+    }}
+    .honeycombCheckPill .checkboxLabel {{
+      margin: 0;
+      font-size: clamp(12px, 1.08vh, 13px);
+      font-weight: 600;
+      color: #1e293b;
+      white-space: nowrap;
+    }}
+    .honeycombSwitchRow {{
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: clamp(9px, 1.1vh, 13px) clamp(10px, 0.9vw, 14px);
+      align-items: end;
+    }}
+    .honeycombSwitchRow > .span2 {{
+      grid-column: span 2;
+    }}
+    .honeycombSubRow {{
+      margin-top: clamp(9px, 1.1vh, 13px);
+    }}
+    .honeycombAdvanced {{
+      margin-top: clamp(9px, 1.1vh, 12px);
+      padding-top: 8px;
+      border-top: 1px dashed #d8e0e8;
+    }}
+    .honeycombAdvanced > summary {{
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 650;
+      color: #475569;
+      user-select: none;
+    }}
+    .honeycombAdvanced[open] > summary {{
+      margin-bottom: 8px;
+    }}
+    .honeycombEstimateBar {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 12px;
+      padding: 9px 12px;
+      border: 1px solid #d6e4f2;
+      border-radius: 7px;
+      background: #f4f8fc;
+      font-size: 12px;
+      color: #1e293b;
+    }}
+    .honeycombEstimateValue {{
+      font-variant-numeric: tabular-nums;
+      font-weight: 650;
+      color: #0f172a;
+    }}
+    .honeycombEstimateValue.error {{
+      color: var(--error);
+      font-weight: 600;
+    }}
+    .honeycombEstimateValue.warn {{
+      color: #9a5b00;
+      font-weight: 600;
+    }}
+    .honeycombEstimateBar.isWarn {{
+      border-color: #e6dfd1;
+      background: #fcfaf5;
+    }}
+    .honeycombOptionStack {{
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }}
+    .honeycombOptionRow {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 10px;
+    }}
+    .honeycombOptionRow .honeycombCheckPill {{
+      flex: 0 0 auto;
+      height: 32px;
+      min-height: 32px;
+      padding: 0 11px;
+    }}
+    .honeycombOptionRow .fiberStrategyToggle {{
+      display: inline-flex;
+      align-items: center;
+      height: 32px;
+      min-height: 32px;
+      margin: 0;
+      padding: 0 11px;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      background: #ffffff;
+    }}
+    .honeycombOptionRow .fiberStrategyToggle label {{
+      height: auto;
+      min-height: 0;
+      margin: 0;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: #1e293b;
+      white-space: nowrap;
+    }}
+    .honeycombOptionRow .honeycombDebugBtn {{
+      margin-left: auto;
+      min-height: 32px;
+      height: 32px;
+      padding: 0 11px;
+      font-size: 12px;
+      border-radius: 6px;
+    }}
+    .honeycombOptionRow .honeycombDebugBtn[aria-pressed="true"] {{
+      border-color: #93b8dc;
+      background: #eff6ff;
+      color: #0b5cad;
+    }}
+    .honeycombBrimInline {{
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px 10px;
+      align-items: end;
+      padding: 9px 10px;
+      border: 1px solid #dce4ec;
+      border-radius: 6px;
+      background: #ffffff;
+    }}
+    .honeycombBrimInline .fieldGroup {{
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-height: 0;
+      height: auto;
+    }}
+    .honeycombBrimInline .fieldGroup > label {{
+      height: auto;
+      margin: 0;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: #475569;
+    }}
+    .honeycombBrimInline input:not([type="checkbox"]),
+    .honeycombBrimInline select {{
+      width: 100%;
+      height: 32px;
+      min-height: 32px;
+      padding: 0 8px;
+      font-size: 12.5px;
+    }}
+    .honeycombBrimInline .checkboxLabel {{
+      height: 32px;
+      min-height: 32px;
+      margin: 0;
+      padding: 0 8px;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      background: #f8fafc;
+      font-size: 12px;
+      font-weight: 600;
+      white-space: nowrap;
+    }}
+    .drawerFooterActions {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px 14px;
+      padding-top: clamp(9px, 1.1vh, 13px);
+      border-top: 1px solid #e6ebf1;
+    }}
+    .drawerFooterActions .drawerPrimaryBtn {{
+      flex: 0 0 auto;
+      min-width: 154px;
+      height: 40px;
+      min-height: 40px;
+      padding: 0 22px;
+      border: 1px solid var(--accent);
+      border-radius: 7px;
+      background: var(--accent);
+      color: #ffffff;
+      font-size: 13.5px;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+      cursor: pointer;
+      box-shadow: 0 1px 2px rgba(11, 107, 203, 0.22);
+      transition: background-color 120ms ease, box-shadow 120ms ease;
+    }}
+    .drawerFooterActions .drawerPrimaryBtn:hover:not(:disabled) {{
+      border-color: var(--accent-dark);
+      background: var(--accent-dark);
+      box-shadow: 0 2px 6px rgba(8, 79, 150, 0.28);
+    }}
+    .drawerFooterActions .drawerPrimaryBtn:disabled {{
+      opacity: 0.5;
+      cursor: not-allowed;
+      box-shadow: none;
+    }}
+    .drawerFooterHint {{
+      font-size: 12px;
+      color: #64748b;
+      line-height: 1.35;
+    }}
+    .honeycombJsonExports {{
+      margin-left: auto;
+      min-width: 0;
+    }}
+    .honeycombJsonExports > summary {{
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 600;
+      color: #475569;
+      padding: 6px 10px;
+      border: 1px solid #d5dde6;
+      border-radius: 6px;
+      background: #f8fafc;
+      user-select: none;
+      white-space: nowrap;
+      list-style: none;
+    }}
+    .honeycombJsonExports > summary::-webkit-details-marker {{
+      display: none;
+    }}
+    .honeycombJsonExports > summary::before {{
+      content: "▸ ";
+      color: #64748b;
+    }}
+    .honeycombJsonExports[open] > summary::before {{
+      content: "▾ ";
+    }}
+    .honeycombJsonExports[open] {{
+      flex: 1 0 100%;
+      margin-left: 0;
+    }}
+    .honeycombJsonExports .honeycombActionRow {{
+      margin-top: 8px;
+      padding: 9px 10px;
+      border: 1px solid var(--subcard-border);
+      border-radius: 7px;
+      background: #f8fafc;
+    }}
+    .honeycombActionRow {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 7px;
+    }}
+    .honeycombActionRow .surfaceToolButton {{
+      min-height: 32px;
+      height: 32px;
+      padding: 0 12px;
+      font-size: 12px;
+    }}
+    .honeycombSolidRow {{
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-left: auto;
+    }}
+    .honeycombSolidRow label {{
+      margin: 0;
+      font-size: 12px;
+      white-space: nowrap;
+    }}
+    .honeycombSolidRow input {{
+      width: 68px !important;
+      height: 32px !important;
+      min-height: 32px !important;
+      padding: 0 8px !important;
+    }}
+    .clearSpecBtn {{
+      min-height: 24px;
+      height: 24px;
+      padding: 0 9px;
+      border: 1px solid #cbd5e1;
+      border-radius: 5px;
+      background: #ffffff;
+      color: #475569;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }}
+    .clearSpecBtn:hover {{
+      border-color: var(--accent);
+      color: var(--accent-dark);
+    }}
+    .transitionAutoBtn {{
+      width: 100%;
+      height: var(--input-height);
+      min-height: var(--input-height);
+      padding: 0 10px;
+      border: 1px solid #c5d5e4;
+      border-radius: 6px;
+      background: #f0f6fc;
+      color: #0b5cad;
+      font-size: 12.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      cursor: pointer;
+    }}
+    .transitionAutoBtn:hover {{
+      background: #e1effb;
+      border-color: #93b8dc;
+    }}
+    #honeycombForm {{
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      gap: clamp(9px, 1.1vh, 14px);
+      width: 100%;
+    }}
+    #honeycombForm > .formSection {{
+      width: 100%;
+      min-width: 0;
+    }}
+    .honeycombCard .formSection .sectionTitleRow {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }}
+    .honeycombDesignSummary {{
+      margin-top: 7px;
+      font-size: 11.5px;
+      line-height: 1.4;
+      color: #64748b;
+    }}
+    .honeycombDesignSummary.error {{
+      color: var(--error);
+      font-weight: 600;
+    }}
+    .slicerKernelBadge {{
+      margin-left: auto;
+      padding: 3px 11px;
+      border: 1px solid #cde0f5;
+      border-radius: 999px;
+      background: #eff6ff;
+      color: #0b5cad;
+      font-size: clamp(11.5px, 1.05vh, 12.5px);
+      font-weight: 650;
+      line-height: 1.25;
+    }}
+    /* 未悬停时彻底不参与滚动高度计算，避免底部 tooltip 撑出幽灵滚动条 */
+    .tooltipLabel[data-tooltip]:not(:hover):not(:focus-within)::after {{
+      display: none;
+    }}
+    .prusaUtilityRow .tooltipLabel[data-tooltip]::after {{
+      top: auto;
+      bottom: calc(100% + 6px);
+    }}
+    .slicerFormScroll {{
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      overflow-y: auto;
+      overflow-x: hidden;
+      padding-right: 2px;
+      padding-bottom: 2px;
+      scrollbar-width: thin;
+      scrollbar-color: #cbd5e1 transparent;
+    }}
+    .slicerFormScroll::-webkit-scrollbar {{
+      width: 6px;
+    }}
+    .slicerFormScroll::-webkit-scrollbar-thumb {{
+      border-radius: 999px;
+      background: #cbd5e1;
+    }}
+    .slicerFormScroll::-webkit-scrollbar-thumb:hover {{
+      background: #94a3b8;
+    }}
+    #sliceForm {{
+      flex: 1 0 auto;
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      gap: clamp(10px, 1.4vh, 18px);
+      width: 100%;
+    }}
+    #sliceForm > .formSection {{
+      width: 100%;
+      min-width: 0;
+      box-sizing: border-box;
+    }}
+    .slicerCard .formSection {{
+      margin: 0;
+      padding: clamp(12px, 1.6vh, 20px) clamp(14px, 1.4vw, 22px) clamp(12px, 1.7vh, 22px);
+      border: 1px solid var(--subcard-border);
+      border-radius: var(--subcard-radius);
+      background: #f8fafc;
+    }}
+    .slicerCard .formSection:first-of-type {{
+      padding-top: clamp(12px, 1.6vh, 20px);
+    }}
+    .slicerCard .formSection h3 {{
+      margin: 0 0 clamp(9px, 1.2vh, 15px);
+      padding-bottom: clamp(6px, 0.8vh, 10px);
+      border-bottom: 1px solid #e6ebf1;
+      font-size: clamp(13px, 1.25vh, 15px);
+      font-weight: 700;
+      line-height: 1.3;
+      color: #1e293b;
+    }}
+    .slicerCard .sectionTitleRow {{
+      margin-bottom: clamp(9px, 1.2vh, 15px);
+      padding-bottom: clamp(6px, 0.8vh, 10px);
+      border-bottom: 1px solid #e6ebf1;
+    }}
+    .slicerCard .sectionTitleRow h3 {{
+      margin: 0;
+      padding: 0;
+      border: 0;
+    }}
+    .slicerCard label {{
+      margin: 0 0 clamp(4px, 0.65vh, 7px);
+      font-size: clamp(12px, 1.08vh, 13.5px);
+      font-weight: 600;
+      line-height: 1.25;
+      color: #475569;
+    }}
+    .slicerCard input:not([type="checkbox"]):not([type="range"]),
+    .slicerCard select {{
+      height: var(--input-height);
+      min-height: var(--input-height);
+      padding: 0 11px;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      background: #ffffff;
+      color: #0f172a;
+      font-size: clamp(13px, 1.15vh, 14px);
+      line-height: normal;
+      transition: border-color 120ms ease, box-shadow 120ms ease;
+    }}
+    .slicerCard input:not([type="checkbox"]):not([type="range"]):hover:not(:disabled),
+    .slicerCard select:hover:not(:disabled) {{
+      border-color: #94a3b8;
+    }}
+    .slicerCard input[type="file"] {{
+      padding: 0 !important;
+      line-height: calc(var(--input-height) - 2px) !important;
+      font-size: clamp(12px, 1.1vh, 13.5px);
+      color: #475569;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      cursor: pointer;
+    }}
+    .slicerCard input[type="file"]::file-selector-button {{
+      height: 100%;
+      margin: 0 10px 0 0;
+      padding: 0 14px;
+      border: 0;
+      border-right: 1px solid #cbd5e1;
+      background: #eef2f6;
+      color: #1e293b;
+      font-size: clamp(12px, 1.08vh, 13px);
+      font-weight: 600;
+      transition: background-color 120ms ease;
+    }}
+    .slicerCard input[type="file"]:hover::file-selector-button {{
+      background: #e2e8f0;
+    }}
+
+    /* 输入与分层：宽敞 3 行网格（长文件名不截断，垂直基准线齐整） */
+    .inputBand .fileRowGrid {{
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: clamp(9px, 1.3vh, 16px) clamp(12px, 1vw, 18px);
+      align-items: end;
+    }}
+    .inputBand .fileRowGrid > .fieldGroup:nth-child(1),
+    .inputBand .fileRowGrid > .fieldGroup:nth-child(2) {{
+      grid-column: span 2;
+    }}
+    .inputBand .fileRowGrid > .fieldGroup:nth-child(3) {{
+      grid-column: span 3;
+    }}
+    .inputBand .fileRowGrid > .fieldGroup:nth-child(4) {{
+      grid-column: span 1;
+    }}
+    .inputBand .paramRowGrid {{
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: clamp(9px, 1.3vh, 16px) clamp(12px, 1vw, 18px);
+      align-items: end;
+      margin-top: clamp(10px, 1.4vh, 18px);
+      padding-top: clamp(10px, 1.4vh, 18px);
+      border-top: 1px dashed #d8e0e8;
+    }}
+
+    /* 树脂路径内核：紧凑自然高度，消除底部多余空白 */
+    .kernelBand {{
+      flex: 0 0 auto;
+      display: flex;
+      flex-direction: column;
+    }}
+    .kernelBand .kernelTopGrid {{
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: clamp(9px, 1.3vh, 16px) clamp(12px, 1vw, 18px);
+      align-items: end;
+    }}
+    .kernelBand .kernelTopGrid .prusaQuickField {{
+      grid-column: auto;
+    }}
+    .kernelBand .kernelTopGrid .compactOptions {{
+      grid-column: auto;
+      display: flex;
+      align-items: center;
+      justify-content: flex-start;
+      height: var(--input-height);
+      min-height: var(--input-height);
+      padding: 0 12px;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      background: #ffffff;
+    }}
+    .kernelBand .kernelTopGrid .compactOptions .checkboxLabel {{
+      margin: 0;
+      min-height: 0;
+      width: 100%;
+      font-size: clamp(12.5px, 1.12vh, 13.5px);
+      font-weight: 600;
+      color: #1e293b;
+      white-space: nowrap;
+    }}
+    .kernelBand > #prusaNativeSettings:not([hidden]) {{
+      margin-top: clamp(10px, 1.4vh, 16px);
+      flex: 0 0 auto;
+      display: flex;
+      flex-direction: column;
+    }}
+    .kernelBand > #legacyNativeSettings:not([hidden]),
+    .kernelBand > #pyslmNativeSettings:not([hidden]) {{
+      margin-top: clamp(10px, 1.4vh, 18px);
+    }}
+    #prusaNativeSettings > .prusaSettingsGrid {{
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: clamp(9px, 1.3vh, 16px) clamp(12px, 1vw, 18px);
+      align-items: end;
+    }}
+    .prusaToggleStrip {{
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 6px 12px;
+      margin-top: clamp(10px, 1.6vh, 20px);
+      padding: 9px 12px;
+      border: 1px solid var(--subcard-border);
+      border-radius: 6px;
+      background: #ffffff;
+    }}
+    .prusaToggleStrip .prusaFeatureToggle {{
+      min-height: 24px;
+      margin: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      justify-content: center;
+      gap: 4px;
+    }}
+    .prusaToggleStrip .checkboxLabel {{
+      margin: 0;
+      font-size: clamp(12.5px, 1.15vh, 13.5px);
+      font-weight: 600;
+      color: #1e293b;
+      white-space: nowrap;
+    }}
+    .toggleCardDesc {{
+      display: none;
+      margin: 0;
+      padding-left: 20px;
+      font-size: 11.5px;
+      line-height: 1.35;
+      color: #64748b;
+      font-weight: 400;
+    }}
+    @media (min-width: 1025px) and (min-height: 1020px) {{
+      .prusaToggleStrip {{
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: clamp(8px, 1vh, 16px) clamp(12px, 1.1vw, 18px);
+        margin-top: clamp(8px, 1vh, 18px);
+        margin-bottom: clamp(8px, 1vh, 16px);
+        padding: 0;
+        border: 0;
+        background: transparent;
+      }}
+      .prusaToggleStrip .prusaFeatureToggle {{
+        min-height: clamp(52px, 5.2vh, 84px);
+        padding: clamp(9px, 1.1vh, 16px) clamp(12px, 1vw, 18px);
+        border: 1px solid var(--subcard-border);
+        border-radius: 8px;
+        background: #ffffff;
+        transition: border-color 120ms ease, background-color 120ms ease;
+      }}
+      .prusaToggleStrip .prusaFeatureToggle:hover {{
+        border-color: #cbd5e1;
+        background: #fcfdff;
+      }}
+      .prusaToggleStrip .prusaFeatureToggle:has(input:checked) {{
+        border-color: #bfdbfe;
+        background: #f5f9ff;
+      }}
+      .toggleCardDesc {{
+        display: block;
+      }}
+    }}
+    .prusaUtilityRow {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 12px;
+      margin-top: clamp(10px, 1.2vh, 14px);
+      padding-top: clamp(8px, 1vh, 12px);
+      border-top: 1px dashed #d8e0e8;
+    }}
+    .prusaUtilityRow > .prusaFeatureToggle {{
+      order: 1;
+      min-height: clamp(32px, 3.2vh, 38px);
+      margin: 0;
+      padding: 0 14px;
+      border: 1px solid var(--subcard-border);
+      border-radius: 6px;
+      background: #ffffff;
+      display: inline-flex;
+      align-items: center;
+    }}
+    .prusaUtilityRow > .prusaFeatureToggle .checkboxLabel {{
+      margin: 0;
+      font-size: clamp(12.5px, 1.12vh, 13.5px);
+      font-weight: 600;
+      color: #1e293b;
+      white-space: nowrap;
+    }}
+    .prusaUtilityRow > #prusaAdvancedSettings {{
+      order: 2;
+      margin: 0 0 0 auto;
+      padding: 0;
+      border: 0;
+    }}
+    .prusaUtilityRow > #prusaAdvancedSettings .advancedPopupTrigger {{
+      min-height: clamp(32px, 3.2vh, 38px);
+      height: clamp(32px, 3.2vh, 38px);
+      padding: 0 15px;
+      font-size: clamp(12.5px, 1.12vh, 13.5px);
+      border-color: #c1d4e6;
+      background: #f0f6fc;
+      color: #0b5cad;
+    }}
+    .prusaUtilityRow > #prusaAdvancedSettings .advancedPopupTrigger:hover {{
+      background: #e1effb;
+      border-color: #93b8dc;
+    }}
+    .prusaUtilityRow > #prusaStlBrimSettings {{
+      order: 3;
+      flex: 1 0 100%;
+      width: 100%;
+      margin-top: 4px;
+      padding: clamp(9px, 1.3vh, 14px) 14px;
+      border: 1px solid var(--subcard-border);
+      border-radius: 6px;
+      background: #ffffff;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px 12px;
+      align-items: end;
+    }}
+    .prusaUtilityRow > #prusaStlBrimSettings .checkboxLabel {{
+      margin: 0;
+      min-height: var(--input-height);
+      display: flex;
+      align-items: center;
+      font-size: clamp(12.5px, 1.12vh, 13.5px);
+      font-weight: 600;
+      color: #1e293b;
+    }}
+    .slicerCard .processBand {{
+      margin-top: 0;
+    }}
+    .slicerCard .processBand .processGroup + .processGroup {{
+      padding-left: 0;
+      border-left: 0;
+    }}
+    .slicerCard .processBand .bandGrid {{
+      grid-template-columns: 1fr;
+    }}
+
+    /* 右侧最底部独立导出栏：位于 Prusa 下拉卡片之外 */
+    .sliceExportBar {{
+      flex: 0 0 auto;
+      margin-top: auto;
+      padding: clamp(10px, 1.2vh, 14px) clamp(16px, 1.4vw, 22px);
+      border: 1px solid var(--card-border);
+      border-radius: var(--card-radius);
+      background: #ffffff;
+      box-shadow: var(--card-shadow);
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      min-height: clamp(62px, 6.2vh, 74px);
+    }}
+    .sliceExportBar .exportActionRow {{
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      width: 100%;
+      flex-wrap: nowrap;
+    }}
+    .sliceExportBar #sliceButton {{
+      flex: 0 0 auto;
+      min-width: clamp(212px, 15vw, 260px);
+      height: clamp(40px, 4.1vh, 46px);
+      min-height: clamp(40px, 4.1vh, 46px);
+      padding: 0 24px;
+      border-radius: 7px;
+      font-size: clamp(14px, 1.28vh, 15.5px);
+      font-weight: 700;
+      letter-spacing: 0.01em;
+      box-shadow: 0 1px 2px rgba(11, 107, 203, 0.22);
+      transition: background-color 120ms ease, box-shadow 120ms ease, transform 80ms ease;
+    }}
+    .sliceExportBar #sliceButton:hover:not(:disabled) {{
+      box-shadow: 0 2px 6px rgba(8, 79, 150, 0.28);
+    }}
+    .sliceExportBar #sliceButton:active:not(:disabled) {{
+      transform: translateY(0.5px);
+    }}
+    .sliceExportBar .status {{
+      flex: 1 1 auto;
+      min-width: 0;
+      min-height: 20px;
+      font-size: 12.5px;
+      line-height: 1.4;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      color: #475569;
+    }}
+    .sliceExportBar .status.ok {{
+      color: var(--ok);
+      font-weight: 600;
+    }}
+    .sliceExportBar .status.error {{
+      color: var(--error);
+      font-weight: 600;
+    }}
+    .sliceExportBar .status:empty::before {{
+      content: "上传 STL 后点击生成 Core 轨迹 NPZ";
+      color: #94a3b8;
+      font-weight: 400;
+    }}
+
+    /* 响应式回落：窄屏和平板优雅切换为单列且保持预览比例舒适 */
+    @media (max-width: 1580px) {{
+      main {{
+        grid-template-columns: minmax(0, 1fr) minmax(560px, 38%);
+      }}
+    }}
+    @media (max-width: 1400px) {{
+      .inputBand .fileRowGrid > .fieldGroup:nth-child(1),
+      .inputBand .fileRowGrid > .fieldGroup:nth-child(2),
+      .inputBand .fileRowGrid > .fieldGroup:nth-child(3),
+      .inputBand .fileRowGrid > .fieldGroup:nth-child(4) {{
+        grid-column: span 2;
+      }}
+      .inputBand .paramRowGrid,
+      .kernelBand .kernelTopGrid,
+      #prusaNativeSettings > .prusaSettingsGrid,
+      .prusaUtilityRow > #prusaStlBrimSettings {{
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }}
+      .prusaToggleStrip {{
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }}
+    }}
+    @media (max-width: 1180px) {{
+      .appHeaderInner {{
+        align-items: flex-start;
+      }}
+      .headerRightCluster {{
+        margin-left: 0;
+        justify-content: flex-start;
+      }}
+      .honeycombBrimInline {{
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }}
+    }}
+    @media (max-width: 1024px) {{
+      main {{
+        grid-template-columns: 1fr;
+        align-items: start;
+      }}
+      .resultsColumn .preview {{
+        aspect-ratio: 1 / 1;
+        min-height: 0;
+        max-width: 560px;
+        margin-left: auto;
+        margin-right: auto;
+      }}
+      .slicerColumnInner {{
+        position: static;
+      }}
+      .slicerFormScroll {{
+        overflow: visible;
+      }}
+      .sliceExportBar {{
+        margin-top: 0;
+      }}
+      .inputBand .fileRowGrid > .fieldGroup:nth-child(1),
+      .inputBand .fileRowGrid > .fieldGroup:nth-child(2) {{
+        grid-column: span 2;
+      }}
+      .inputBand .fileRowGrid > .fieldGroup:nth-child(3) {{
+        grid-column: span 3;
+      }}
+      .inputBand .fileRowGrid > .fieldGroup:nth-child(4) {{
+        grid-column: span 1;
+      }}
+      .inputBand .paramRowGrid {{
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }}
+      .kernelBand .kernelTopGrid,
+      #prusaNativeSettings > .prusaSettingsGrid,
+      .prusaUtilityRow > #prusaStlBrimSettings,
+      .prusaToggleStrip {{
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+      }}
+    }}
+    @media (max-width: 760px) {{
+      :root {{
+        --workspace-width: calc(100% - 24px);
+      }}
+      .appHeaderInner {{
+        grid-template-columns: 1fr;
+      }}
+      .honeycombBrimControl {{
+        padding-left: 0;
+        border-left: 0;
+      }}
+      .resultsColumn .summary {{
+        grid-template-columns: 1fr;
+      }}
+      .resultsColumn .viewerStack {{
+        grid-template-columns: 1fr;
+      }}
+      .inputBand .fileRowGrid,
+      .inputBand .paramRowGrid,
+      .kernelBand .kernelTopGrid,
+      #prusaNativeSettings > .prusaSettingsGrid,
+      .prusaUtilityRow > #prusaStlBrimSettings,
+      .prusaToggleStrip {{
+        grid-template-columns: 1fr;
+      }}
+      .inputBand .fileRowGrid > .fieldGroup:nth-child(1),
+      .inputBand .fileRowGrid > .fieldGroup:nth-child(2),
+      .inputBand .fileRowGrid > .fieldGroup:nth-child(3),
+      .inputBand .fileRowGrid > .fieldGroup:nth-child(4) {{
+        grid-column: auto;
+      }}
+      .sliceExportBar,
+      .sliceExportBar .exportActionRow {{
+        flex-direction: column;
+        align-items: stretch;
+        gap: 8px;
+      }}
+      .sliceExportBar #sliceButton {{
+        width: 100%;
+      }}
+    }}
   </style>
 </head>
 <body>
   <header class="appHeader">
     <div class="appHeaderInner">
       <div class="brandBlock">
-        <span class="brandEyebrow">KUKA 共形制造工作站</span>
         <h1>空间复合材料增材制造切片器</h1>
-        <span class="coreRuntime" title="{html.escape(str(core_runtime['module_path']), quote=True)}">Core：{'仓库源码' if core_runtime['source'] == 'workspace' else '外部安装'} · {'三次样条优化已启用' if core_runtime['cubic_sampler_fast_path'] else '通用采样器'}</span>
-        <div class="downloadActions" aria-label="Core 导出文件">
-          <a id="download" class="download" href="#">下载 Core NPZ</a>
-          <a id="conformalDebugDownload" class="download" href="#">下载共形调试中间结果</a>
+        <div id="coreWarmup" class="coreWarmup" data-state="starting" aria-live="polite" title="Core 预热状态检查中…">
+          <span id="coreWarmupState" class="coreWarmupState">Core 未就绪</span>
+          <progress id="coreWarmupBar" max="100" value="0" aria-label="Core worker 预热进度" hidden></progress>
+          <output id="coreWarmupValue" class="coreWarmupValue" hidden>正在启动…</output>
+        </div>
+        <div class="downloadActions" aria-label="调试导出文件">
+          <a id="conformalDebugDownload" class="download" href="#">下载调试包</a>
         </div>
       </div>
-      <div class="surfaceWorkspace">
-        <div class="surfaceToolGroups">
-          <div class="surfaceToolGroup" aria-label="蜂窝结构与实体实验 JSON 流程">
-            <span class="surfaceToolGroupLabel">蜂窝结构 / 实体实验</span>
-            <button id="surfacePreviewButton" class="surfaceToolButton" type="button">打开设计器</button>
-            <button id="conformalSpecButton" class="surfaceToolButton" type="button">导入设计 JSON</button>
-            <button id="coreProcessSettingsTopButton" class="surfaceToolButton" type="button">Core 导出参数</button>
-            <button id="conformalSliceButton" class="surfaceToolButton primary" type="button" disabled>生成并导入 Core</button>
-            <button id="conformalDebugExportButton" class="surfaceToolButton quiet" type="button" aria-pressed="false">调试导出：关</button>
+      <div class="headerRightCluster">
+        <div class="headerToolbar">
+          <div class="surfaceToolGroups">
+            <button id="coreNpzPreviewButton" class="surfaceToolButton" type="button" title="自动识别并预览 Core 处理后的 NPZ（Prusa / 蜂窝共形 / 平面蜂窝 / 实体共形等）">导入NPZ进行预览</button>
           </div>
-          <div class="surfaceToolGroup" aria-label="文件预览与检查">
-            <span class="surfaceToolGroupLabel">文件与检查</span>
-            <button id="coreNpzPreviewButton" class="surfaceToolButton" type="button">导入 Core NPZ</button>
-            <button id="surfaceNpzPreviewButton" class="surfaceToolButton" type="button">导入曲面 NPZ</button>
-            <button id="surfaceNpzCollisionButton" class="surfaceToolButton" type="button" disabled>碰撞检查</button>
-            <button id="surfaceNpzExportCoreButton" class="surfaceToolButton primary" type="button" disabled>曲面 NPZ 导出 Core</button>
+          <div class="topPrimaryActions" aria-label="Core 参数与下载">
+            <div class="exportActionRow">
+              <button id="coreProcessSettingsTopButton" class="surfaceToolButton" type="button" title="{html.escape(str(core_runtime['module_path']), quote=True)}">Core 导出参数</button>
+              <a id="download" class="download downloadTopBtn" aria-disabled="true" tabindex="-1" title="导出完成后可点击下载 NPZ">下载 NPZ</a>
+            </div>
           </div>
         </div>
-        <div id="exportProgress" class="exportProgress" aria-live="polite">
-          <div class="exportProgressHeader">
-            <span id="exportProgressState" class="exportProgressState">准备中</span>
-            <strong id="exportProgressValue" class="exportProgressValue">0%</strong>
-          </div>
-          <progress id="exportProgressBar" max="100" value="0" aria-label="任务阶段进度"></progress>
-          <span id="exportElapsed" class="exportElapsed">已用时 0.0 秒</span>
-          <span id="exportProgressMessage" class="exportProgressDetail">等待处理任务</span>
+      </div>
+    </div>
+    <div class="exportProgressWrap">
+      <div id="exportProgress" class="exportProgress" aria-live="polite">
+        <div class="exportProgressHeader">
+          <span id="exportProgressState" class="exportProgressState">准备中</span>
+          <strong id="exportProgressValue" class="exportProgressValue">0%</strong>
         </div>
-        <div id="coreWarmup" class="coreWarmup" data-state="starting" aria-live="polite">
-          <span id="coreWarmupState" class="coreWarmupState">Core 预热</span>
-          <progress id="coreWarmupBar" max="100" value="0" aria-label="Core worker 预热进度"></progress>
-          <output id="coreWarmupValue" class="coreWarmupValue">正在启动…</output>
-        </div>
+        <progress id="exportProgressBar" max="100" value="0" aria-label="任务阶段进度"></progress>
+        <span id="exportElapsed" class="exportElapsed">已用时 0.0 秒</span>
+        <span id="exportProgressMessage" class="exportProgressDetail">等待处理任务</span>
       </div>
     </div>
     <div class="surfaceContext">
       <div class="surfaceContextText">
-        <output id="conformalSpecResult" class="surfaceCollisionResult" aria-live="polite">尚未导入曲面或平面蜂窝结构 JSON / 双正弦实体实验 JSON。</output>
+        <output id="conformalSpecResult" class="surfaceCollisionResult" aria-live="polite"></output>
+        <button id="clearConformalSpecButton" class="clearSpecBtn" type="button" hidden>切回面板参数</button>
         <output id="surfaceNpzCollisionResult" class="surfaceCollisionResult secondary" aria-live="polite"></output>
-      </div>
-      <div class="honeycombStrategyControls" id="honeycombStrategyControls">
-        <fieldset class="fiberStrategyToggle" id="honeycombFiberStrategy" aria-label="蜂窝结构连续纤维策略" title="曲面模式下，首个与末个纤维界面由设计 JSON 自动确定；纤维层范围由设计 JSON 的起始层与终止层规则自动确定。平面模式在除顶盖外的树脂层间生成纤维层；两者复用同一连续路径拓扑。">
-          <legend>连续纤维策略</legend>
-          <label><input id="conformalFiberEnabled" type="checkbox" checked> 启用连续纤维路径</label>
-        </fieldset>
-        <fieldset class="fiberStrategyToggle honeycombBrimControl" aria-label="蜂窝 Brim 设置">
-          <legend>蜂窝 Brim</legend>
-          <label for="prusaBrimEnabled" class="tooltipLabel" data-tooltip="在首层生成 Brim，用于增加平面、双正弦蜂窝或双正弦实体实验的底部附着面积；默认关闭。"><input id="prusaBrimEnabled" type="checkbox"{prusa_checked('prusa_brim_enabled', False)}> 启用蜂窝 Brim</label>
-          <div id="prusaBrimSettings" class="prusaSettingsGrid prusaSubSettings honeycombBrimSettings" hidden>
-            <div class="fieldGroup">
-              <label for="prusaBrimWidth">Brim 宽度 mm</label>
-              <input id="prusaBrimWidth" type="number" min="0" step="0.1" value="{prusa_num('prusa_brim_width', 5.0)}">
-            </div>
-            <div class="fieldGroup">
-              <label for="prusaBrimType">Brim 类型</label>
-              <select id="prusaBrimType">
-                <option value="outer_only"{prusa_selected('prusa_brim_type', 'outer_only', 'outer_only')}>仅外侧</option>
-                <option value="outer_and_inner"{prusa_selected('prusa_brim_type', 'outer_only', 'outer_and_inner')}>外侧和内侧</option>
-                <option value="no_brim"{prusa_selected('prusa_brim_type', 'outer_only', 'no_brim')}>不生成</option>
-              </select>
-            </div>
-            <div class="fieldGroup">
-              <label for="prusaBrimSeparation">Brim 分离间隙 mm</label>
-              <input id="prusaBrimSeparation" type="number" min="0" step="0.1" value="{prusa_num('prusa_brim_separation', 0.0)}">
-            </div>
-            <label for="prusaBrimOneStroke" class="tooltipLabel checkboxLabel" data-tooltip="尝试将 Brim 连接为一条连续挤出路径；无法安全连接时保留原生多路径。"><input id="prusaBrimOneStroke" type="checkbox"{prusa_checked('prusa_brim_one_stroke', False)}> Brim 一笔画</label>
-          </div>
-        </fieldset>
+        <span id="status" class="status headerStatus" aria-live="polite"></span>
       </div>
     </div>
     <input id="surfaceNpzInput" type="file" accept=".npz,application/octet-stream" hidden>
@@ -6656,6 +9439,14 @@ def _index_html() -> str:
         <div class="metric"><span>层数</span><strong id="layers">-</strong></div>
         <div class="metric"><span>输出</span><strong id="outputName">-</strong></div>
         <div class="metric"><span>实际填充策略</span><strong id="executedInfillPattern">-</strong></div>
+        <div class="metric usageMetric" id="resinUsageCard" data-source="none" title="切片完成后基于最终 Core NPZ 全部 PRINT 段正向累计 ΔE 换算（丝材 Ø1.75 mm；不含静止预挤出、回抽与切丝损耗）。">
+          <span id="resinUsageLabel">理论树脂用量</span>
+          <strong id="resinUsage">-</strong>
+        </div>
+        <div class="metric usageMetric" id="fiberUsageCard" data-source="none" title="切片完成后基于最终 Core NPZ 纤维 PRINT 段正向累计送丝长度计算（无纤维时显示 -）。">
+          <span id="fiberUsageLabel">理论纤维用量</span>
+          <strong id="fiberUsage">-</strong>
+        </div>
       </div>
       <div class="viewerControls">
         <div class="viewerStack">
@@ -6690,47 +9481,68 @@ def _index_html() -> str:
         <label class="legendItem"><input id="showOuterContour" type="checkbox" checked><span class="swatch outerSwatch"></span>外轮廓</label>
         <label class="legendItem"><input id="showInnerContour" type="checkbox" checked><span class="swatch innerSwatch"></span>内轮廓</label>
         <label class="legendItem"><input id="showResinInfill" type="checkbox" checked><span class="swatch infillSwatch"></span>树脂填充</label>
-        <label class="legendItem"><input id="showRaftPaths" type="checkbox" checked><span class="swatch raftSwatch"></span>Prusa 筏层</label>
+        <label class="legendItem" hidden data-raft-hidden="true"><input id="showRaftPaths" type="checkbox" checked><span class="swatch raftSwatch"></span>Prusa 筏层</label>
         <label class="legendItem"><input id="showFiberPaths" type="checkbox" checked><span class="swatch fiberSwatch"></span>纤维路径</label>
         <label class="legendItem"><input id="showFiberCutEvents" type="checkbox" checked><span class="swatch fiberCutSwatch"></span>纤维剪切点（CUT）</label>
         <label class="legendItem"><input id="showTravelPaths" type="checkbox" checked><span class="swatch travelSwatch"></span>空移 Travel</label>
-        <label class="legendItem"><input id="showCoreTravelPaths" type="checkbox" checked><span class="swatch coreTravelSwatch"></span>Core 转场空走 / 层末回擦 5 mm</label>
-        <span class="legendItem"><span class="swatch originSwatch"></span>打印平面原点 (0, 0)</span>
-        <span class="legendItem"><span class="swatch partOriginSwatch"></span>零件原点（形状中心）</span>
-        <span class="legendItem"><span class="swatch buildPlateSwatch"></span>打印平面边界</span>
+        <label class="legendItem"><input id="showCoreTravelPaths" type="checkbox" checked><span class="swatch coreTravelSwatch"></span>Core 转场 / 回擦</label>
+        <span class="legendRefRow">
+          <span class="legendItem"><span class="swatch originSwatch"></span>平面原点</span>
+          <span class="legendItem"><span class="swatch partOriginSwatch"></span>零件原点</span>
+          <span class="legendItem"><span class="swatch buildPlateSwatch"></span>打印平面边界</span>
+        </span>
       </div>
       <div class="viewOptions" aria-label="显示选项">
-        <label title="开启后同时绘制当前层及此前各层的完整路径；每层保留自身实际 Z 高度。"><input id="showLayerOverlay" type="checkbox">叠加层显示</label>
+        <label title="开启后同时绘制当前层及此前各层的完整路径；每层保留自身实际 Z 高度。"><input id="showLayerOverlay" type="checkbox">叠加层</label>
         <label title="仅改变预览笔触宽度，不改变轨迹中心线或挤出倍率"><input id="showLineWidth" type="checkbox">按实际规划线宽显示（当前 <span id="previewLineWidthValue">2.2 mm</span>）</label>
-        <label title="仅对包含 Prusa E 数据的树脂路径按绝对单位长度挤出量着色；关闭时保持轮廓/填充原有配色。"><input id="showExtrusion" type="checkbox">显示绝对挤出量（E/mm）</label>
+        <label title="仅对包含 Prusa E 数据的树脂路径按绝对单位长度挤出量着色；关闭时保持轮廓/填充原有配色。"><input id="showExtrusion" type="checkbox">绝对挤出量（E/mm）</label>
         <span id="extrusionColorLegend" class="extrusionColorLegend" hidden>0.00 E/mm <span class="extrusionColorRamp"></span> 0.50 E/mm</span>
-        <span title="连续蜂窝路径中，灰蓝虚线只移动喷头，不增加 E。">灰蓝虚线：零挤出安全连接</span>
-        <label><input id="showPathPoints" type="checkbox">显示当前路径点</label>
-        <label><input id="showDirection" type="checkbox" checked><span id="showDirectionLabel">显示打印方向</span></label>
+        <label title="仅显示当前层当前路径的起始点（绿色实心圆）与结束点（红色实心圆）。"><input id="showPathEndpoints" type="checkbox" checked><span class="endpointSwatchPair" aria-hidden="true"><span class="endpointStartSwatch"></span><span class="endpointEndSwatch"></span></span>起终点</label>
+        <label><input id="showPathPoints" type="checkbox">路径点</label>
+        <label><input id="showDirection" type="checkbox" checked><span id="showDirectionLabel">打印方向</span></label>
         <span id="printSizeLabel">打印范围 -</span>
       </div>
-      <div id="previewSurface" class="preview"><canvas id="previewCanvas" title="滚轮缩放；鼠标左键、右键或中键拖动视图"></canvas></div>
+      <div id="previewSurface" class="preview">
+        <canvas id="previewCanvas" title="滚轮缩放；鼠标左键、右键或中键拖动视图"></canvas>
+        <div class="previewEmptyHint" aria-hidden="true">
+          <strong>暂未载入轨迹预览</strong>
+          <span>在右侧上传 STL 切片，或点击顶部「导入NPZ进行预览」查看</span>
+        </div>
+      </div>
     </section>
 
-    <section class="panel">
-      <details id="slicerDisclosure" class="advancedSettings slicerDisclosure">
-        <summary>Prusa 平面切片与导出</summary>
+    <section class="slicerColumn" aria-label="Prusa 切片参数与导出">
+      <div class="slicerColumnInner">
+      <div class="panel slicerCard">
+      <details id="slicerDisclosure" class="advancedSettings slicerDisclosure" open>
+        <summary><span>Prusa 平面切片与导出</span><span id="slicerKernelBadge" class="slicerKernelBadge">当前内核：Prusa</span></summary>
         <h2>模型切片</h2>
+        <div class="slicerFormScroll">
         <form id="sliceForm">
         <div class="formSection inputBand" data-layout-band="input-layer">
           <div class="sectionTitleRow">
             <h3>输入与分层</h3>
             <div id="fiberNotice" class="notice fiberNotice"></div>
           </div>
-          <div class="bandGrid">
-            <div class="fieldGroup span-4">
+          <div class="fileRowGrid">
+            <div class="fieldGroup">
               <label for="stlFile">STL 文件</label>
               <input id="stlFile" name="stlFile" type="file" accept=".stl" required>
             </div>
-            <div class="fieldGroup span-4">
-              <label for="fiberJsonFile">纤维路径 JSON</label>
+            <div class="fieldGroup">
+              <label for="fiberJsonFile" class="tooltipLabel" data-tooltip="JSON 中的单层纤维路径会复制到每个树脂层，纤维层高 0.1 mm 会计入后续树脂层 Z 位置，最后一层树脂封顶不打印纤维。">纤维路径 JSON</label>
               <input id="fiberJsonFile" name="fiberJsonFile" type="file" accept=".json,application/json">
             </div>
+            <div class="fieldGroup">
+              <label for="surfaceJsonFile" class="tooltipLabel" data-tooltip="可选。上传 graded_surface_v1.json 后，自动将当前 STL 平面切片映射到双正弦共形曲面，计算逐点 KUKA XYZABC 法向姿态并补偿 3D 挤出量，然后直接导出 Core NPZ。">共形曲面 JSON</label>
+              <input id="surfaceJsonFile" name="surfaceJsonFile" type="file" accept=".json,application/json">
+            </div>
+            <div class="fieldGroup compactDimensionField">
+              <label for="surfaceStartLayer" class="tooltipLabel" data-tooltip="开始引入曲面变形的逻辑层号（默认 0，即首层平底、中层满曲率、顶层回平的对称过渡）。">曲面起始层</label>
+              <input id="surfaceStartLayer" name="surfaceStartLayer" type="number" min="0" step="1" placeholder="自动 (0)">
+            </div>
+          </div>
+          <div class="paramRowGrid">
             <div class="fieldGroup compactDimensionField">
               <label for="layerHeight">树脂层高 mm</label>
               <input id="layerHeight" name="layerHeight" type="number" min="0.001" step="0.001" value="{prusa_num('layer_height', core_defaults.resin.layer_height_mm)}">
@@ -6749,27 +9561,16 @@ def _index_html() -> str:
               </select>
             </div>
           </div>
-          <div class="surfaceMappingRow">
-            <div class="fieldGroup">
-              <label for="surfaceJsonFile" class="tooltipLabel" data-tooltip="可选。上传 graded_surface_v1.json 后，自动将当前 STL 平面切片映射到双正弦共形曲面，计算逐点 KUKA XYZABC 法向姿态并补偿 3D 挤出量，然后直接导出 Core NPZ。">共形曲面 JSON（可选，graded_surface_v1）</label>
-              <input id="surfaceJsonFile" name="surfaceJsonFile" type="file" accept=".json,application/json">
-            </div>
-            <div class="fieldGroup compactDimensionField">
-              <label for="surfaceStartLayer" class="tooltipLabel" data-tooltip="开始引入曲面变形的逻辑层号（默认 0，即首层平底、中层满曲率、顶层回平的对称过渡）。">曲面起始层</label>
-              <input id="surfaceStartLayer" name="surfaceStartLayer" type="number" min="0" step="1" placeholder="自动 (0)">
-            </div>
-            <p class="surfaceMappingHint">留空时按普通平面 STL 切片；上传 <code>graded_surface_v1.json</code> 时自动执行「平面切片 → 曲面映射与 XYZABC 姿态 → 弧长挤出补偿 → Core 导出」，同时保留 <code>curved.npz</code> 供顶部「碰撞检查」使用。</p>
-          </div>
         </div>
 
         <div class="formSection kernelBand" data-layout-band="kernel">
           <h3>树脂路径内核</h3>
-          <div class="bandGrid">
-            <div class="fieldGroup span-3">
+          <div class="kernelTopGrid">
+            <div class="fieldGroup">
               <label for="lineWidth">名义树脂线宽 mm</label>
               <input id="lineWidth" name="lineWidth" type="number" min="0.001" step="0.001" value="{prusa_num('line_width', DEFAULT_RESIN_LINE_WIDTH_MM)}">
             </div>
-            <div class="fieldGroup span-3">
+            <div class="fieldGroup">
               <label for="slicingKernel">切片内核</label>
               <select id="slicingKernel" name="slicingKernel">
                 <option value="prusa" selected>Prusa（推荐）</option>
@@ -6777,8 +9578,8 @@ def _index_html() -> str:
                 <option value="pyslm">PySLM（实验）</option>
               </select>
             </div>
-            <div class="fieldGroup span-3 prusaQuickField">
-              <label for="prusaInfillPattern" class="tooltipLabel" data-tooltip="各向同性填充从首层开始循环四个方向。2N+1 校验选项沿用原有的高度和层数要求。">Prusa 填充图案</label>
+            <div class="fieldGroup prusaQuickField">
+              <label for="prusaInfillPattern" class="tooltipLabel" data-tooltip="各向同性填充从首层开始按 90°、45°、-45°、0° 循环四个方向。2N+1 校验选项沿用原有的高度和层数要求。">Prusa 填充图案</label>
               <select id="prusaInfillPattern">
                 <option value="zigzag_horizontal" selected>横向 Zigzag</option>
                 <option value="zigzag_vertical">竖向 Zigzag</option>
@@ -6790,17 +9591,12 @@ def _index_html() -> str:
                 <option value="concentric">同心轮廓填充</option>
               </select>
             </div>
-            <div class="compactOptions span-3 prusaQuickField">
+            <div class="compactOptions prusaQuickField">
               <label for="prusaPrintPerimeters" class="tooltipLabel checkboxLabel" data-tooltip="生成模型的外轮廓与内轮廓。"><input id="prusaPrintPerimeters" type="checkbox" checked> 打印内外轮廓</label>
             </div>
           </div>
 
           <div id="prusaNativeSettings">
-            <h3>Prusa 原生路径参数</h3>
-            <p class="notice">由 Prusa 完整生成轮廓、填充与空移；不使用项目原生的连续路径、三角形或之字形优化。</p>
-            <div class="prusaFeatureToggle">
-              <label for="prusaFiberOnFirstResinLayer" class="tooltipLabel checkboxLabel" data-tooltip="默认关闭：第一层只打树脂，纤维从第二层树脂之后开始，最顶层仍只打树脂。勾选后第一层树脂也铺同一条纤维路径，8 层树脂对应 7 层纤维；其余层序和路径规则不变。"><input id="prusaFiberOnFirstResinLayer" type="checkbox"{prusa_checked('prusa_fiber_on_first_resin_layer', False)}> 第一层树脂上打印纤维</label>
-            </div>
             <div class="prusaSettingsGrid">
               <div class="fieldGroup">
                 <label for="prusaPerimeterCount" class="tooltipLabel" data-tooltip="零件外轮廓和内轮廓的总圈数。更多圈数会提升边缘强度与尺寸稳定性，但会增加打印时间。">边界圈数</label>
@@ -6811,25 +9607,35 @@ def _index_html() -> str:
                 <input id="prusaInfillDensity" type="number" min="0" max="100" step="1" value="{prusa_num('prusa_infill_density', DEFAULT_RESIN_INFILL_DENSITY_PERCENT)}">
               </div>
               <div class="fieldGroup">
-                <label for="prusaContourInfillOverlap" class="tooltipLabel" data-tooltip="填充与最内侧轮廓的重叠比例。适当搭边能避免两者之间留缝；过大可能造成局部过挤。">轮廓与填充搭边 %</label>
+                <label for="prusaContourInfillOverlap" class="tooltipLabel" data-tooltip="填充与最内侧轮廓的重叠比例。适当搭边能避免两者之间留缝；过大可能造成局部过挤。">轮廓搭边 %</label>
                 <input id="prusaContourInfillOverlap" type="number" min="0" max="99" step="0.1" value="{prusa_num('prusa_contour_infill_overlap', DEFAULT_RESIN_CONTOUR_INFILL_OVERLAP_PERCENT)}">
               </div>
               <div class="fieldGroup">
-                <label for="prusaMinInfillLength" class="tooltipLabel" data-tooltip="仅作用于 Prusa 链路：直接舍弃名义长度小于该阈值的树脂内部填充路径并重建连续空移。设为 0 表示不舍弃。">最短填充路径 mm</label>
+                <label for="prusaMinInfillLength" class="tooltipLabel" data-tooltip="仅作用于 Prusa 链路：直接舍弃名义长度小于该阈值的树脂内部填充路径并重建连续空移。设为 0 表示不舍弃。">最短填充 mm</label>
                 <input id="prusaMinInfillLength" type="number" min="0" step="0.1" value="{prusa_num('prusa_min_infill_length', DEFAULT_PRUSA_MIN_INFILL_PATH_LENGTH_MM)}">
               </div>
             </div>
-            <div class="prusaFeatureToggle">
-              <label for="prusaMatchFirstLayerFill" class="tooltipLabel checkboxLabel" data-tooltip="用首层层高切分零件，并让各层树脂填充采用首层的填充线宽。图案和填充率按所选设置执行。"><input id="prusaMatchFirstLayerFill" type="checkbox"{prusa_checked('prusa_match_first_layer_fill', False)}> 按首层参数打印</label>
+            <div class="prusaToggleStrip">
+              <div class="prusaFeatureToggle">
+                <label for="prusaFiberOnFirstResinLayer" class="tooltipLabel checkboxLabel" data-tooltip="默认关闭：第一层只打树脂，纤维从第二层树脂之后开始，最顶层仍只打树脂。勾选后第一层树脂也铺同一条纤维路径。"><input id="prusaFiberOnFirstResinLayer" type="checkbox"{prusa_checked('prusa_fiber_on_first_resin_layer', False)}> 首层打印纤维</label>
+                <small class="toggleCardDesc">第一层树脂后同步铺设纤维路径</small>
+              </div>
+              <div class="prusaFeatureToggle">
+                <label for="prusaMatchFirstLayerFill" class="tooltipLabel checkboxLabel" data-tooltip="用首层层高切分零件，并让各层树脂填充采用首层的填充线宽。图案和填充率按所选设置执行。"><input id="prusaMatchFirstLayerFill" type="checkbox"{prusa_checked('prusa_match_first_layer_fill', False)}> 按首层参数打印</label>
+                <small class="toggleCardDesc">各层沿用首层层高与填充线宽</small>
+              </div>
+              <div class="prusaFeatureToggle">
+                <label for="prusaInfillZigzagOneStroke" class="tooltipLabel checkboxLabel" data-tooltip="仅作用于 Prusa 链路的 Zigzag / 直线类填充：每个连通填充区域生成统一线宽的平行 Zigzag，并在凹弧或内孔分叉处用零挤出（dE=0）贴边路径连接成一笔画。"><input id="prusaInfillZigzagOneStroke" type="checkbox"{prusa_checked('prusa_infill_zigzag_one_stroke', DEFAULT_PRUSA_INFILL_ZIGZAG_ONE_STROKE)}> Zigzag 一笔画</label>
+                <small class="toggleCardDesc">凹弧与内孔分叉处零挤出贴边连通</small>
+              </div>
+              <div class="prusaFeatureToggle">
+                <label for="prusaMinTravel" class="tooltipLabel checkboxLabel" data-tooltip="仅作用于 Prusa 链路（默认开启）：在不改变实际打印路径几何的前提下，统筹规划树脂路径、纤维路径与段间 travel，就近衔接走最短安全空移。"><input id="prusaMinTravel" type="checkbox"{prusa_checked('prusa_min_travel', DEFAULT_PRUSA_MIN_TRAVEL)}> 最小travel</label>
+                <small class="toggleCardDesc">统筹规划最短安全空移衔接顺序</small>
+              </div>
             </div>
+            <div class="prusaUtilityRow">
             <div class="prusaFeatureToggle">
-              <label for="prusaInfillZigzagOneStroke" class="tooltipLabel checkboxLabel" data-tooltip="仅作用于 Prusa 链路的 Zigzag / 直线类填充：每个连通填充区域生成统一线宽的平行 Zigzag，并在凹弧或内孔分叉处用零挤出（dE=0）贴边路径连接成一笔画，避免内部实心层碎片与频繁回抽。"><input id="prusaInfillZigzagOneStroke" type="checkbox"{prusa_checked('prusa_infill_zigzag_one_stroke', DEFAULT_PRUSA_INFILL_ZIGZAG_ONE_STROKE)}> 树脂填充 Zigzag 一笔画（零挤出贴边）</label>
-            </div>
-            <div class="prusaFeatureToggle">
-              <label for="prusaMinTravel" class="tooltipLabel checkboxLabel" data-tooltip="仅作用于 Prusa 链路（默认开启）：在不改变实际打印路径几何的前提下，统筹规划树脂路径、纤维路径与段间 travel，使下一条路径直接在上一条路径终点附近就近衔接，走最短安全空移、不绕路。"><input id="prusaMinTravel" type="checkbox"{prusa_checked('prusa_min_travel', DEFAULT_PRUSA_MIN_TRAVEL)}> 最小travel</label>
-            </div>
-            <div class="prusaFeatureToggle">
-              <label for="prusaStlBrimEnabled" class="tooltipLabel checkboxLabel" data-tooltip="为普通 STL 的 Prusa 切片在首层生成 Brim。"><input id="prusaStlBrimEnabled" type="checkbox"{prusa_checked('prusa_stl_brim_enabled', False)}> 打印 Prusa Brim</label>
+              <label for="prusaStlBrimEnabled" class="tooltipLabel checkboxLabel" data-tooltip="为普通 STL 的 Prusa 切片在首层生成 Brim。"><input id="prusaStlBrimEnabled" type="checkbox"{prusa_checked('prusa_stl_brim_enabled', False)}> Prusa Brim</label>
             </div>
             <div id="prusaStlBrimSettings" class="prusaSettingsGrid prusaSubSettings" hidden>
               <div class="fieldGroup">
@@ -6849,10 +9655,10 @@ def _index_html() -> str:
               </div>
               <label for="prusaStlBrimOneStroke" class="tooltipLabel checkboxLabel" data-tooltip="尝试将 Brim 连接为一条连续挤出路径。"><input id="prusaStlBrimOneStroke" type="checkbox"{prusa_checked('prusa_stl_brim_one_stroke', False)}> Brim 一笔画</label>
             </div>
-            <div class="prusaFeatureToggle">
-              <label for="prusaRaftEnabled" class="tooltipLabel checkboxLabel" data-tooltip="在零件底部生成可剥离的 Prusa 筏层，以改善首层附着与底面稳定性；不会额外生成悬垂支撑。"><input id="prusaRaftEnabled" type="checkbox"> 启用可剥离 Prusa 筏层</label>
+            <div class="prusaFeatureToggle" hidden data-raft-hidden="true">
+              <label for="prusaRaftEnabled" class="tooltipLabel checkboxLabel" data-tooltip="在零件底部生成可剥离的 Prusa 筏层，以改善首层附着与底面稳定性；不会额外生成悬垂支撑。"><input id="prusaRaftEnabled" type="checkbox"> Prusa 筏层</label>
             </div>
-            <div id="prusaRaftSettings" class="prusaSettingsGrid prusaSubSettings" hidden>
+            <div id="prusaRaftSettings" class="prusaSettingsGrid prusaSubSettings" hidden data-raft-hidden="true">
               <div class="fieldGroup fieldGroupWide">
                 <label for="prusaRaftAutoContact" class="tooltipLabel checkboxLabel" data-tooltip="勾选时由 Prusa 自动计算接触筏层的层高、填充和线宽；取消后使用下面的手动测试参数。"><input id="prusaRaftAutoContact" type="checkbox" checked> 自动计算接触筏层</label>
               </div>
@@ -6890,7 +9696,7 @@ def _index_html() -> str:
               </div>
             </div>
             <div class="prusaFeatureToggle">
-              <label for="prusaSkirtEnabled" class="tooltipLabel checkboxLabel" data-tooltip="在打印开始时生成 Prusa 裙边。开启后可直接调整裙边圈数、距离、高度和最小长度；默认关闭。"><input id="prusaSkirtEnabled" type="checkbox"> 启用 Prusa 裙边</label>
+              <label for="prusaSkirtEnabled" class="tooltipLabel checkboxLabel" data-tooltip="在打印开始时生成 Prusa 裙边。开启后可直接调整裙边圈数、距离、高度和最小长度；默认关闭。"><input id="prusaSkirtEnabled" type="checkbox"> Prusa 裙边</label>
             </div>
             <div id="prusaSkirtSettings" class="prusaSettingsGrid prusaSubSettings" hidden>
               <div class="fieldGroup">
@@ -6912,7 +9718,6 @@ def _index_html() -> str:
             </div>
             <details id="prusaAdvancedSettings" class="advancedSettings">
               <summary>Prusa 高级几何与路径设置</summary>
-              <p class="notice">空白宽度和锚定长度保持 Prusa 默认值；其余项仅作用于 Prusa 内核。</p>
               <section class="prusaAdvancedGroup">
                 <h4>轮廓与尺寸</h4>
                 <div class="prusaSettingsGrid">
@@ -6969,17 +9774,18 @@ def _index_html() -> str:
                   <input id="prusaAvoidCrossingMaxDetour" type="number" min="0" step="0.1" value="0">
                   </div>
                   <div class="fieldGroup">
-                  <label for="prusaSeamPosition" class="tooltipLabel" data-tooltip="每层轮廓起止点的布置策略。对齐会形成一条固定接缝；最近减少空移；后侧尝试隐藏在模型后方；随机会分散接缝。">Z 接缝位置</label>
+                  <label for="prusaSeamPosition" class="tooltipLabel" data-tooltip="每层轮廓起止点的布置策略。启用「最小travel」时，底层规划强制按最小空移就近切入，覆盖此处设置；仅在关闭「最小travel」时按此选项生效。">Z 接缝位置</label>
                   <select id="prusaSeamPosition">
                     <option value="aligned">对齐</option>
-                    <option value="nearest">最近</option>
+                    <option value="nearest" selected>最近</option>
                     <option value="rear">后侧</option>
-                    <option value="random" selected>随机</option>
+                    <option value="random">随机</option>
                   </select>
                   </div>
                 </div>
               </section>
             </details>
+            </div>
           </div>
 
           <div id="pyslmNativeSettings" hidden>
@@ -7015,7 +9821,9 @@ def _index_html() -> str:
                 <label for="pyslmInfillOverlap">填充线间搭边 %</label>
                 <input id="pyslmInfillOverlap" type="number" min="0" max="99" step="0.1" value="{DEFAULT_UI_RESIN_INFILL_OVERLAP_PERCENT:g}">
               </div>
-              <label class="checkboxLabel"><input id="pyslmPrintPerimeters" type="checkbox" checked> 打印内外轮廓</label>
+              <div class="compactOptions">
+                <label class="checkboxLabel"><input id="pyslmPrintPerimeters" type="checkbox" checked> 打印内外轮廓</label>
+              </div>
             </div>
             <div class="grid">
               <div>
@@ -7125,9 +9933,11 @@ def _index_html() -> str:
                 </select>
               </div>
             </div>
-            <label class="checkboxLabel"><input id="pyslmScanContourFirst" type="checkbox" checked> 轮廓优先扫描</label>
-            <label class="checkboxLabel"><input id="pyslmFixPolygons" type="checkbox" checked> 修复切层多边形</label>
-            <label class="checkboxLabel"><input id="pyslmSimplificationPreserveTopology" type="checkbox" checked> 保持拓扑结构</label>
+            <div class="prusaToggleStrip">
+              <label class="checkboxLabel"><input id="pyslmScanContourFirst" type="checkbox" checked> 轮廓优先扫描</label>
+              <label class="checkboxLabel"><input id="pyslmFixPolygons" type="checkbox" checked> 修复切层多边形</label>
+              <label class="checkboxLabel"><input id="pyslmSimplificationPreserveTopology" type="checkbox" checked> 保持拓扑结构</label>
+            </div>
           </div>
 
           <div id="legacyNativeSettings" hidden>
@@ -7146,7 +9956,7 @@ def _index_html() -> str:
           </div>
           <div id="legacyInfillControl" class="bandGrid compactGrid">
             <div class="fieldGroup span-4">
-              <label for="infillPattern" title="各向同性填充使用固定的 45°、0°、-45°、90° 循环；Prusa 会按此顺序写入原生逐层填充角。">树脂填充路径</label>
+              <label for="infillPattern" title="各向同性填充在 Legacy/PySLM 中使用固定的 45°、0°、-45°、90° 循环；Prusa 链路使用 90°、45°、-45°、0° 循环。">树脂填充路径</label>
               <select id="infillPattern" name="infillPattern">
                 <option value="zigzag_horizontal" selected>横向 Zigzag</option>
                 <option value="zigzag_vertical">竖向 Zigzag</option>
@@ -7188,8 +9998,7 @@ def _index_html() -> str:
         </div>
 
         <details id="coreProcessSettings" class="advancedSettings processCoreSettings">
-          <summary>core处理参数</summary>
-          <p class="notice">这些参数在路径进入 process_core 后生效；Prusa 区域只负责几何、层高、打印路径和 Prusa 空走。</p>
+          <summary>Core 导出参数</summary>
 
           <div class="coreMaterialColumns">
           <section class="prusaAdvancedGroup">
@@ -7200,34 +10009,33 @@ def _index_html() -> str:
                 <div class="fieldGroup"><label for="coreResinLayerHeight">层高 mm</label><input id="coreResinLayerHeight" type="number" min="0.001" step="0.001" value="0.5"></div>
                 <div class="fieldGroup"><label for="coreResinExtrusionScale">挤出倍率</label><input id="coreResinExtrusionScale" type="number" min="0" step="0.001" value="1"></div>
                 <div class="fieldGroup"><label for="coreResinTemp">温度 °C</label><input id="coreResinTemp" type="number" min="0" max="500" step="1" value="250"></div>
-                <div class="fieldGroup"><label for="coreResinEOverride">E/mm 覆盖值</label><input id="coreResinEOverride" type="number" min="0" step="0.001" placeholder="使用默认计算"></div>
+                <div class="fieldGroup"><label for="coreResinEOverride">E/mm 覆盖</label><input id="coreResinEOverride" type="number" min="0" step="0.001" placeholder="默认"></div>
               </div>
             </div>
             <div class="coreParameterSubgroup">
               <h5>打印速度</h5>
               <div class="prusaSettingsGrid">
-                <div class="fieldGroup"><label for="coreResinFeed">常规打印速度 mm/s</label><input id="coreResinFeed" type="number" min="0.001" step="0.001" value="10"></div>
+                <div class="fieldGroup"><label for="coreResinFeed">常规速度 mm/s</label><input id="coreResinFeed" type="number" min="0.001" step="0.001" value="10"></div>
               </div>
             </div>
             <div class="coreParameterSubgroup">
               <h5>首层参数</h5>
               <div class="prusaSettingsGrid">
-                <div class="fieldGroup"><label for="coreResinFirstLayerFeed">首层打印速度 mm/s</label><input id="coreResinFirstLayerFeed" type="number" min="0.001" step="0.001" value="10"></div>
+                <div class="fieldGroup"><label for="coreResinFirstLayerFeed">首层速度 mm/s</label><input id="coreResinFirstLayerFeed" type="number" min="0.001" step="0.001" value="10"></div>
               </div>
             </div>
             <div class="coreParameterSubgroup">
-              <h5>预挤出 / 回抽</h5>
+              <h5 title="层首预挤出与层末回抽仅覆盖每层实体首尾路径（不含 Primeline），留空沿用常规值，0 取消。">预挤出 / 回抽</h5>
               <div class="prusaSettingsGrid">
                 <div class="fieldGroup"><label for="coreResinPrimeLength">预挤出长度 mm</label><input id="coreResinPrimeLength" type="number" min="0" step="0.001" value="18"></div>
                 <div class="fieldGroup"><label for="coreResinPrimeSpeed">预挤出速度 mm/s</label><input id="coreResinPrimeSpeed" type="number" min="0.001" step="0.001" value="15"></div>
                 <div class="fieldGroup"><label for="coreResinRetractLength">回抽长度 mm</label><input id="coreResinRetractLength" type="number" min="0" step="0.001" value="15"></div>
                 <div class="fieldGroup"><label for="coreResinRetractSpeed">回抽速度 mm/s</label><input id="coreResinRetractSpeed" type="number" min="0.001" step="0.001" value="30"></div>
-                <div class="fieldGroup"><label for="coreResinLayerStartPrime">每层实体首条预挤出 mm E</label><input id="coreResinLayerStartPrime" type="number" min="0" step="0.001" placeholder="沿用常规预挤出长度"></div>
-                <div class="fieldGroup"><label for="coreResinLayerEndRetract">每层实体末条回抽 mm E</label><input id="coreResinLayerEndRetract" type="number" min="0" step="0.001" placeholder="沿用常规回抽长度"></div>
-                <div class="fieldGroup"><label for="coreResinCoastDistance">树脂路径末端停料 mm</label><input id="coreResinCoastDistance" type="number" min="0" step="0.001" value="5"></div>
-                <div class="fieldGroup"><label for="coreResinLayerLastCoastDistance">每层末条末端停料 mm</label><input id="coreResinLayerLastCoastDistance" type="number" min="0" step="0.001" value="7"></div>
+                <div class="fieldGroup"><label for="coreResinLayerStartPrime" title="每层实体第一条树脂路径前的预挤出量，留空沿用常规长度，0 取消">层首预挤出 mm</label><input id="coreResinLayerStartPrime" type="number" min="0" step="0.001" placeholder="沿用常规"></div>
+                <div class="fieldGroup"><label for="coreResinLayerEndRetract" title="每层实体最后一条树脂路径后的回抽量，留空沿用常规长度，0 取消">层末回抽 mm</label><input id="coreResinLayerEndRetract" type="number" min="0" step="0.001" placeholder="沿用常规"></div>
+                <div class="fieldGroup"><label for="coreResinCoastDistance">末端停料 mm</label><input id="coreResinCoastDistance" type="number" min="0" step="0.001" value="5"></div>
+                <div class="fieldGroup"><label for="coreResinLayerLastCoastDistance">层末停料 mm</label><input id="coreResinLayerLastCoastDistance" type="number" min="0" step="0.001" value="7"></div>
               </div>
-              <p class="notice">以上两项仅覆盖每层实体第一条树脂路径前的预挤出、最后一条树脂路径后的回抽，不含 Primeline；留空沿用常规长度，0 取消该处挤出动作，速度沿用常规参数。</p>
             </div>
           </section>
 
@@ -7239,19 +10047,19 @@ def _index_html() -> str:
                 <div class="fieldGroup"><label for="coreFiberLayerHeight">层高 mm</label><input id="coreFiberLayerHeight" type="number" min="0.001" step="0.001" value="0.1"></div>
                 <div class="fieldGroup"><label for="coreFiberExtrusionScale">挤出倍率</label><input id="coreFiberExtrusionScale" type="number" min="0" step="0.001" value="1"></div>
                 <div class="fieldGroup"><label for="coreFiberTemp">温度 °C</label><input id="coreFiberTemp" type="number" min="0" max="500" step="1" value="250"></div>
-                <div class="fieldGroup"><label for="coreFiberStartAccel">起步加速时间 s</label><input id="coreFiberStartAccel" type="number" min="0.001" step="0.001" value="2"></div>
+                <div class="fieldGroup"><label for="coreFiberStartAccel">起步加速 s</label><input id="coreFiberStartAccel" type="number" min="0.001" step="0.001" value="2"></div>
               </div>
             </div>
             <div class="coreParameterSubgroup">
               <h5>打印速度</h5>
               <div class="prusaSettingsGrid">
-                <div class="fieldGroup"><label for="coreFiberFeed">常规打印速度 mm/s</label><input id="coreFiberFeed" type="number" min="0.001" step="0.001" value="10"></div>
+                <div class="fieldGroup"><label for="coreFiberFeed">常规速度 mm/s</label><input id="coreFiberFeed" type="number" min="0.001" step="0.001" value="10"></div>
               </div>
             </div>
             <div class="coreParameterSubgroup">
               <h5>首层参数</h5>
               <div class="prusaSettingsGrid">
-                <div class="fieldGroup"><label for="coreFiberFirstLayerFeed">首层打印速度 mm/s</label><input id="coreFiberFirstLayerFeed" type="number" min="0.001" step="0.001" value="10"></div>
+                <div class="fieldGroup"><label for="coreFiberFirstLayerFeed">首层速度 mm/s</label><input id="coreFiberFirstLayerFeed" type="number" min="0.001" step="0.001" value="10"></div>
               </div>
             </div>
           </section>
@@ -7262,13 +10070,13 @@ def _index_html() -> str:
             <div class="coreParameterSubgroup">
               <h5>空走速度</h5>
               <div class="prusaSettingsGrid">
-                <div class="fieldGroup"><label for="coreTravelFeed">常规空走速度 mm/s</label><input id="coreTravelFeed" type="number" min="0.001" step="0.001" value="10"></div>
+                <div class="fieldGroup"><label for="coreTravelFeed">常规空走 mm/s</label><input id="coreTravelFeed" type="number" min="0.001" step="0.001" value="10"></div>
               </div>
             </div>
             <div class="coreParameterSubgroup">
-              <h5>首层参数（旧输入兼容）</h5>
+              <h5>首层参数</h5>
               <div class="prusaSettingsGrid">
-                <div class="fieldGroup"><label for="coreFirstLayerTravelFeed">首层空走速度 mm/s</label><input id="coreFirstLayerTravelFeed" type="number" min="0.001" step="0.001" value="10"></div>
+                <div class="fieldGroup"><label for="coreFirstLayerTravelFeed">首层空走 mm/s</label><input id="coreFirstLayerTravelFeed" type="number" min="0.001" step="0.001" value="10"></div>
               </div>
             </div>
             <div class="coreParameterSubgroup">
@@ -7283,24 +10091,21 @@ def _index_html() -> str:
           </section>
 
           <section class="prusaAdvancedGroup">
-            <h4>打印平面与 Primeline</h4>
-            <p class="notice">X/Y 均相对于打印平面原点 (0, 0)；勾选置中后将自动把零件几何中心对齐到打印平板中心，Primeline 仍按其独立起点与长度参数控制。</p>
+            <h4 title="X/Y 均相对于打印平面原点 (0, 0)；勾选置中后将自动把零件几何中心对齐到打印平板中心。">打印平面与 Primeline</h4>
             <div class="prusaSettingsGrid">
               <div class="fieldGroup"><label for="coreBuildPlateX">打印平板 X mm</label><input id="coreBuildPlateX" type="number" min="1" step="0.1" value="250"></div>
               <div class="fieldGroup"><label for="coreBuildPlateY">打印平板 Y mm</label><input id="coreBuildPlateY" type="number" min="1" step="0.1" value="250"></div>
               <div class="fieldGroup compactOptions"><label class="checkboxLabel" for="coreCenterPartOnBuildPlate"><input id="coreCenterPartOnBuildPlate" type="checkbox" checked> 零件相对打印平面置中</label></div>
               <div class="fieldGroup compactOptions"><label class="checkboxLabel" for="corePrimelineEnabled"><input id="corePrimelineEnabled" type="checkbox" checked> 打印 Primeline</label></div>
-              <div class="fieldGroup"><label for="corePartPositionX">零件原点 X（相对打印平面原点）mm</label><input id="corePartPositionX" type="number" step="0.001" value="125"></div>
-              <div class="fieldGroup"><label for="corePartPositionY">零件原点 Y（相对打印平面原点）mm</label><input id="corePartPositionY" type="number" step="0.001" value="125"></div>
-              <div class="fieldGroup"><label for="corePrimelinePositionX">Primeline 起点 X（相对打印平面原点）mm</label><input id="corePrimelinePositionX" type="number" step="0.001" value="0"></div>
-              <div class="fieldGroup"><label for="corePrimelinePositionY">Primeline 起点 Y（相对打印平面原点）mm</label><input id="corePrimelinePositionY" type="number" step="0.001" value="-10"></div>
-              <div class="fieldGroup"><label>Primeline 后 Travel</label><span class="fieldHint">移动到零件位置</span></div>
+              <div class="fieldGroup"><label for="corePartPositionX">零件原点 X mm</label><input id="corePartPositionX" type="number" step="0.001" value="125"></div>
+              <div class="fieldGroup"><label for="corePartPositionY">零件原点 Y mm</label><input id="corePartPositionY" type="number" step="0.001" value="125"></div>
+              <div class="fieldGroup"><label for="corePrimelinePositionX">Primeline X mm</label><input id="corePrimelinePositionX" type="number" step="0.001" value="0"></div>
+              <div class="fieldGroup"><label for="corePrimelinePositionY">Primeline Y mm</label><input id="corePrimelinePositionY" type="number" step="0.001" value="-10"></div>
             </div>
           </section>
 
           <section class="prusaAdvancedGroup">
-            <h4>姿态与路径平滑</h4>
-            <p class="notice">TCP 姿态角速度按 KUKA A-Z / B-Y / C-X 对应的四元数最短转角计算；25 °/s 是离线 Core 的工程默认值，不代表机器人厂家额定上限。</p>
+            <h4 title="TCP 姿态角速度按 KUKA A-Z / B-Y / C-X 对应四元数最短转角计算；25 °/s 是离线 Core 的工程默认值。">姿态与路径平滑</h4>
             <div class="prusaSettingsGrid">
               <div class="fieldGroup"><label for="coreDt">采样周期 dt s</label><input id="coreDt" type="number" min="0.0001" step="0.0001" value="0.004"></div>
               <div class="fieldGroup"><label for="coreMaxTcpOrientationSpeed">TCP 姿态最大角速度 °/s</label><input id="coreMaxTcpOrientationSpeed" type="number" min="0.001" step="0.1" value="25"></div>
@@ -7318,8 +10123,7 @@ def _index_html() -> str:
           </section>
 
           <section class="prusaAdvancedGroup">
-            <h4>现场动作与导出注入</h4>
-            <p class="notice">机器喷头偏置由上位机现场注入；离线切片器固定输出零偏置基础轨迹。机械臂换头、CUT 和挤出等待参数保留在 process_core 中，供现场调试；导出时与轨迹统一注入。</p>
+            <h4 title="机器喷头偏置由上位机现场注入；离线切片器固定输出零偏置基础轨迹。">现场动作与导出注入</h4>
             <div class="prusaSettingsGrid">
               <div class="fieldGroup"><label for="coreToolSafeLift">换头安全抬升 mm</label><input id="coreToolSafeLift" type="number" min="0" step="0.001" value="20"></div>
               <div class="fieldGroup"><label for="coreCutLift">CUT 抬升 mm</label><input id="coreCutLift" type="number" min="0" step="0.001" value="20"></div>
@@ -7334,11 +10138,11 @@ def _index_html() -> str:
           </section>
         </details>
 
-        <div class="formSection processBand" data-layout-band="process-action">
+        <div id="legacyProcessBand" class="formSection processBand" data-layout-band="process-action" hidden>
           <div class="bandGrid">
-            <div id="legacyProcessSettings" class="span-9" hidden>
+            <div id="legacyProcessSettings" class="span-12" hidden>
             <div class="bandGrid">
-            <div class="processGroup span-4">
+            <div class="processGroup span-4" hidden data-raft-hidden="true">
               <div class="processTitleRow">
                 <h3>筏板</h3>
                 <label class="checkboxLabel" title="关闭后不生成筏板层，零件层也不会为筏板向上平移"><input id="printRaft" type="checkbox" checked> 打印筏板</label>
@@ -7354,7 +10158,7 @@ def _index_html() -> str:
                 </div>
               </div>
             </div>
-            <div class="processGroup span-5">
+            <div class="processGroup span-12">
               <div class="processTitleRow"><h3>曲面 Z</h3></div>
               <div class="curveFields">
                 <div class="fieldGroup">
@@ -7376,16 +10180,251 @@ def _index_html() -> str:
             </div>
             </div>
             </div>
-            <div class="actions span-3">
-              <div class="exportActionRow">
-                <button id="sliceButton" type="submit">生成并导出 Core NPZ</button>
-                <span id="status" class="status" aria-live="polite"></span>
+          </div>
+        </div>
+        <div class="drawerFooterActions">
+          <button id="sliceButton" class="drawerPrimaryBtn" type="submit">导出 Prusa NPZ</button>
+          <span class="drawerFooterHint">上传 STL 后点击切片并导出 Core 轨迹 NPZ</span>
+        </div>
+        </form>
+        </div>
+      </details>
+      </div>
+
+      <div class="panel slicerCard honeycombCard">
+      <details id="honeycombDisclosure" class="advancedSettings slicerDisclosure">
+        <summary><span>蜂窝共形设计</span><span id="honeycombDesignBadge" class="slicerKernelBadge">曲面件 · 弯曲版</span></summary>
+        <div class="slicerFormScroll">
+        <form id="honeycombForm" onsubmit="return false;">
+          <div class="formSection">
+            <h3>矩形实体</h3>
+            <div class="honeycombGrid4">
+              <div class="fieldGroup">
+                <label for="part_length_mm" class="tooltipLabel" data-tooltip="零件沿 X 方向总长度（mm），曲面波长与波数按完整 X 长度计算。">长度 X mm</label>
+                <input id="part_length_mm" type="number" min="0.001" step="1" value="150">
+              </div>
+              <div class="fieldGroup">
+                <label for="part_width_mm" class="tooltipLabel" data-tooltip="零件沿 Y 方向总宽度（mm），曲面波长与波数按完整 Y 宽度计算。">宽度 Y mm</label>
+                <input id="part_width_mm" type="number" min="0.001" step="1" value="60">
+              </div>
+              <div class="fieldGroup">
+                <label for="part_height_mm" class="tooltipLabel" data-tooltip="期望最终物理厚度（mm）。最终按当前 Core 实际树脂层高取最近整层数。">厚度 mm</label>
+                <input id="part_height_mm" type="number" min="0.001" step="0.1" value="8">
+              </div>
+              <div class="fieldGroup">
+                <label for="specimen_variant" class="tooltipLabel" data-tooltip="弯曲版：全长连续蜂窝工作段；拉伸版：两端带实心夹持区与分隔墙。">试件版本</label>
+                <select id="specimen_variant">
+                  <option value="tensile">拉伸版</option>
+                  <option value="bending" selected>弯曲版</option>
+                </select>
+              </div>
+              <div class="fieldGroup">
+                <label for="base_cell_size_mm" class="tooltipLabel" data-tooltip="正六边形孔洞参考边长 a（mm），连续纤维丝束按 2 mm 宽度贴壁生成。">六边形边长 mm</label>
+                <input id="base_cell_size_mm" type="number" min="0.001" step="0.01" value="10">
+              </div>
+              <div class="fieldGroup" id="gripEndLengthField" hidden>
+                <label for="grip_end_length_mm" class="tooltipLabel" data-tooltip="拉伸版每端实心夹持区长度（mm），中央蜂窝区 = 总长 − 2 × 夹持区。">夹持区 mm</label>
+                <input id="grip_end_length_mm" type="number" min="0.001" step="0.5" value="25">
+              </div>
+              <div class="fieldGroup" id="bendingPhaseField">
+                <label for="continuous_course_phase" class="tooltipLabel" data-tooltip="控制蜂窝胞元相对跨中加载线的相位；斜边中点使跨中落在斜壁中点，曲面相位不变。">蜂窝相位</label>
+                <select id="continuous_course_phase">
+                  <option value="bending_zigzag_midline" selected>斜边中点</option>
+                  <option value="centered">居中相位</option>
+                </select>
+              </div>
+              <div class="fieldGroup" id="bendingSpanField">
+                <label for="bending_span_preview_mm" class="tooltipLabel" data-tooltip="三点弯曲下支承跨度预览参考（mm），不改变打印路径。">弯曲跨度 mm</label>
+                <input id="bending_span_preview_mm" type="number" min="0.001" step="any" value="96.92820323027551">
+              </div>
+              <div class="fieldGroup honeycombCheckPill">
+                <label for="print_outer_contour_fiber" class="tooltipLabel checkboxLabel" data-tooltip="勾选后每个含纤维层先沿矩形外轮廓打印一圈闭合连续纤维，并在动态树脂挤出中同步扣减。"><input id="print_outer_contour_fiber" type="checkbox"> 外轮廓纤维</label>
+              </div>
+            </div>
+            <div hidden aria-hidden="true">
+              <input id="wall_width_mm" value="2">
+              <input id="orientation_angle_deg" value="0">
+              <input id="align_load_line" type="checkbox">
+              <input id="honeycomb_align_x" type="checkbox">
+              <input id="honeycomb_align_x_mm" value="75">
+              <input id="honeycomb_align_y" type="checkbox">
+              <input id="honeycomb_align_y_mm" value="25">
+            </div>
+          </div>
+
+          <div class="formSection">
+            <div class="sectionTitleRow">
+              <h3>曲面参数</h3>
+              <div class="honeycombHeadingActions">
+                <button type="button" class="sectionMiniBtn" id="applyTensilePreset">应用预设</button>
+              </div>
+            </div>
+            <div class="honeycombSwitchRow">
+              <div class="fieldGroup honeycombCheckPill">
+                <label for="curvature_x_enabled" class="tooltipLabel checkboxLabel" data-tooltip="启用沿 X 方向的正弦起伏；X/Y 均关闭时自动切换为平面蜂窝模式。"><input id="curvature_x_enabled" type="checkbox" checked> X 曲率</label>
+              </div>
+              <div class="fieldGroup honeycombCheckPill">
+                <label for="curvature_y_enabled" class="tooltipLabel checkboxLabel" data-tooltip="启用沿 Y 方向的正弦起伏；仅开单向为单正弦曲面，双开为双正弦曲面。"><input id="curvature_y_enabled" type="checkbox" checked> Y 曲率</label>
+              </div>
+              <div class="fieldGroup span2">
+                <label for="surface_parameter_mode" class="tooltipLabel" data-tooltip="中心对称波数：自动换算波长与相位使中心正峰、边界归零；手动波长/相位：直接指定 λ 与 φ。">参数策略</label>
+                <select id="surface_parameter_mode">
+                  <option value="tensile_centered_wave_count" selected>中心对称波数</option>
+                  <option value="manual_wavelength_phase">手动波长/相位</option>
+                </select>
+              </div>
+            </div>
+            <div class="honeycombGrid4 honeycombSubRow">
+              <div class="fieldGroup">
+                <label for="amplitude_mm" class="tooltipLabel" data-tooltip="正弦曲面半波幅值 A（mm），完整波峰到波谷总落差为 2A。">幅值 A mm</label>
+                <input id="amplitude_mm" type="number" step="0.01" value="1.5">
+              </div>
+              <div class="fieldGroup">
+                <label for="z_reference_mm" class="tooltipLabel" data-tooltip="曲面高度场基准偏移 Z_ref（mm），通常保持 0。">Z 基准 mm</label>
+                <input id="z_reference_mm" type="number" step="0.01" value="0">
+              </div>
+              <div class="fieldGroup hcTensileField">
+                <label for="wave_count_x" class="tooltipLabel" data-tooltip="沿 X 全长的半整数波数（如 0.5、1.5、2.5）。">X 波数 nx</label>
+                <input id="wave_count_x" type="number" min="0.5" step="1" value="2.5">
+              </div>
+              <div class="fieldGroup hcTensileField">
+                <label for="wave_count_y" class="tooltipLabel" data-tooltip="沿 Y 全宽的半整数波数（如 0.5、1.5）。">Y 波数 ny</label>
+                <input id="wave_count_y" type="number" min="0.5" step="1" value="0.5">
+              </div>
+            </div>
+            <div class="honeycombGrid4 honeycombSubRow" id="manualSurfaceFields" hidden>
+              <div class="fieldGroup">
+                <label for="wavelength_x_mm">X 波长 λx mm</label>
+                <input id="wavelength_x_mm" type="number" min="0.001" step="0.1" value="100">
+              </div>
+              <div class="fieldGroup">
+                <label for="wavelength_y_mm">Y 波长 λy mm</label>
+                <input id="wavelength_y_mm" type="number" min="0.001" step="0.1" value="66.667">
+              </div>
+              <div class="fieldGroup">
+                <label for="phase_x_pi">X 相位 (π)</label>
+                <input id="phase_x_pi" type="number" step="0.25" value="1">
+              </div>
+              <div class="fieldGroup">
+                <label for="phase_y_pi">Y 相位 (π)</label>
+                <input id="phase_y_pi" type="number" step="0.25" value="1">
+              </div>
+            </div>
+            <div id="hcSurfaceHint" class="honeycombDesignSummary"></div>
+          </div>
+
+          <div class="formSection">
+            <h3>对称层间渐变</h3>
+            <div class="honeycombGrid4">
+              <div class="fieldGroup">
+                <label for="surface_start_layer" class="tooltipLabel" data-tooltip="首个出现非零曲率的物理层号（从 1 起算）。填 2 表示底面第 1 层与顶层全平。">起始曲率层</label>
+                <input id="surface_start_layer" type="number" min="2" step="1" value="2">
+              </div>
+              <div class="fieldGroup">
+                <label for="transition_step_count" class="tooltipLabel" data-tooltip="从 α=0 平层过渡到 α=1 满曲率层所用的层间步数。">完整曲率步数</label>
+                <input id="transition_step_count" type="number" min="1" step="1" value="6">
+              </div>
+              <div class="fieldGroup">
+                <label for="layer_transition" class="tooltipLabel" data-tooltip="线性等步长：过渡区每层增量 Δα 恒定（推荐）；Smoothstep 平滑：S 型缓入缓出。">渐变曲线</label>
+                <select id="layer_transition">
+                  <option value="linear" selected>线性等步长</option>
+                  <option value="smoothstep">Smoothstep 平滑</option>
+                </select>
+              </div>
+              <div class="fieldGroup">
+                <label>&nbsp;</label>
+                <button type="button" class="transitionAutoBtn" id="restoreAutomaticTransition">恢复自动步数</button>
+              </div>
+            </div>
+            <input id="transition_step_policy" type="hidden" value="auto_to_midplane">
+            <div id="hcTransitionHint" class="honeycombDesignSummary"></div>
+            <details class="honeycombAdvanced">
+              <summary>高级采样与边界参数</summary>
+              <div class="honeycombGrid4">
+                <div class="fieldGroup">
+                  <label for="samples_x">曲面采样 X</label>
+                  <input id="samples_x" type="number" min="2" max="512" step="1" value="49">
+                </div>
+                <div class="fieldGroup">
+                  <label for="samples_y">曲面采样 Y</label>
+                  <input id="samples_y" type="number" min="2" max="512" step="1" value="49">
+                </div>
+                <div class="fieldGroup">
+                  <label for="boundary_mode">边界策略</label>
+                  <select id="boundary_mode">
+                    <option value="clip" selected>裁剪至矩形</option>
+                    <option value="inset">向内缩进</option>
+                  </select>
+                </div>
+                <div class="fieldGroup">
+                  <label for="random_seed">随机种子</label>
+                  <input id="random_seed" type="number" min="0" step="1" value="0">
+                </div>
+              </div>
+            </details>
+          </div>
+
+          <div class="formSection">
+            <h3>纤维、Brim 与导出选项</h3>
+            <div class="honeycombOptionStack" id="honeycombStrategyControls">
+              <div class="honeycombOptionRow">
+                <fieldset class="fiberStrategyToggle" id="honeycombFiberStrategy" aria-label="蜂窝结构连续纤维策略" title="曲面模式下，首个与末个纤维界面由设计 JSON 自动确定；纤维层范围由设计 JSON 的起始层与终止层规则自动确定。平面模式在除顶盖外的树脂层间生成纤维层；两者复用同一连续路径拓扑。">
+                  <legend>连续纤维策略</legend>
+                  <label><input id="conformalFiberEnabled" type="checkbox" checked> 启用连续纤维路径</label>
+                </fieldset>
+                <div class="fieldGroup honeycombCheckPill">
+                  <label for="prusaBrimEnabled" class="tooltipLabel checkboxLabel" data-tooltip="在首层生成 Brim，用于增加平面、双正弦蜂窝或双正弦实体实验的底部附着面积；默认关闭。"><input id="prusaBrimEnabled" type="checkbox"{prusa_checked('prusa_brim_enabled', False)}> 启用蜂窝 Brim</label>
+                </div>
+                <button id="conformalDebugExportButton" class="surfaceToolButton quiet honeycombDebugBtn" type="button" aria-pressed="false">调试导出：关</button>
+              </div>
+              <div id="prusaBrimSettings" class="honeycombBrimInline" hidden>
+                <div class="fieldGroup">
+                  <label for="prusaBrimWidth">Brim 宽度 mm</label>
+                  <input id="prusaBrimWidth" type="number" min="0" step="0.1" value="{prusa_num('prusa_brim_width', 5.0)}">
+                </div>
+                <div class="fieldGroup">
+                  <label for="prusaBrimType">Brim 类型</label>
+                  <select id="prusaBrimType">
+                    <option value="outer_only"{prusa_selected('prusa_brim_type', 'outer_only', 'outer_only')}>仅外侧</option>
+                    <option value="outer_and_inner"{prusa_selected('prusa_brim_type', 'outer_only', 'outer_and_inner')}>外侧和内侧</option>
+                    <option value="no_brim"{prusa_selected('prusa_brim_type', 'outer_only', 'no_brim')}>不生成</option>
+                  </select>
+                </div>
+                <div class="fieldGroup">
+                  <label for="prusaBrimSeparation">分离间隙 mm</label>
+                  <input id="prusaBrimSeparation" type="number" min="0" step="0.1" value="{prusa_num('prusa_brim_separation', 0.0)}">
+                </div>
+                <label for="prusaBrimOneStroke" class="tooltipLabel checkboxLabel" data-tooltip="尝试将 Brim 连接为一条连续挤出路径；无法安全连接时保留原生多路径。"><input id="prusaBrimOneStroke" type="checkbox"{prusa_checked('prusa_brim_one_stroke', False)}> Brim 一笔画</label>
               </div>
             </div>
           </div>
-        </div>
+
+          <div class="honeycombEstimateBar" id="hcMaterialEstimateBar">
+            <span id="hcMaterialEstimate" class="honeycombEstimateValue">设计预估：展开后自动计算</span>
+            <button type="button" class="sectionMiniBtn" id="hcPreviewDesignBtn">预览当前蜂窝曲面</button>
+          </div>
+
+          <div class="drawerFooterActions">
+            <button id="conformalSliceButton" class="drawerPrimaryBtn" type="button">导出蜂窝 NPZ</button>
+            <details class="honeycombJsonExports">
+              <summary>导出 JSON / 恢复默认</summary>
+              <div class="honeycombActionRow">
+                <button type="button" class="surfaceToolButton" id="hcExportConformalJson">导出曲面 JSON</button>
+                <button type="button" class="surfaceToolButton" id="hcExportPlanarJson">导出平面 JSON</button>
+                <button type="button" class="surfaceToolButton quiet" id="hcResetDefaults">恢复默认</button>
+                <div class="honeycombSolidRow">
+                  <label for="resin_layer_count">实心层数</label>
+                  <input id="resin_layer_count" type="number" min="6" step="1" value="10">
+                  <button type="button" class="surfaceToolButton" id="hcExportSolidJson">导出实心 JSON</button>
+                </div>
+              </div>
+            </details>
+          </div>
         </form>
+        </div>
       </details>
+      </div>
+      </div>
     </section>
 
   </main>
@@ -7407,6 +10446,15 @@ def _index_html() -> str:
     const conformalDebugDownload = document.getElementById('conformalDebugDownload');
     const surfaceNpzCollisionButton = document.getElementById('surfaceNpzCollisionButton');
     const surfaceNpzExportCoreButton = document.getElementById('surfaceNpzExportCoreButton');
+    const clearConformalSpecButton = document.getElementById('clearConformalSpecButton');
+    const slicerDisclosure = document.getElementById('slicerDisclosure');
+    const honeycombDisclosure = document.getElementById('honeycombDisclosure');
+    const resinUsageEl = document.getElementById('resinUsage');
+    const fiberUsageEl = document.getElementById('fiberUsage');
+    const resinUsageCard = document.getElementById('resinUsageCard');
+    const fiberUsageCard = document.getElementById('fiberUsageCard');
+    const resinUsageLabel = document.getElementById('resinUsageLabel');
+    const fiberUsageLabel = document.getElementById('fiberUsageLabel');
     const surfaceNpzCollisionResult = document.getElementById('surfaceNpzCollisionResult');
     const surfaceNpzInput = document.getElementById('surfaceNpzInput');
     const statusEl = document.getElementById('status');
@@ -7454,21 +10502,119 @@ def _index_html() -> str:
         toolButton.textContent = originalLabel;
       }}
     }}
-    surfaceToolButtons['surface-preview'].addEventListener('click', () => launchSurfaceTool('surface-preview'));
+    function formatVolumeUsage(usage) {{
+      const vol = Number(usage?.resin?.volume_mm3);
+      const feed = Number(usage?.resin?.feed_mm);
+      if (Number.isFinite(vol) && vol > 0) {{
+        const volText = vol >= 1000 ? `${{(vol / 1000).toFixed(2)}} cm³` : `${{vol.toFixed(1)}} mm³`;
+        const feedText = Number.isFinite(feed) && feed > 0
+          ? (feed >= 1000 ? ` · ${{(feed / 1000).toFixed(2)}} m` : ` · ${{feed.toFixed(0)}} mm`)
+          : '';
+        return volText + feedText;
+      }}
+      const pathLen = Number(usage?.resin?.path_length_mm);
+      if (Number.isFinite(pathLen) && pathLen > 0) {{
+        return pathLen >= 1000 ? `路径 ${{(pathLen / 1000).toFixed(2)}} m` : `路径 ${{pathLen.toFixed(0)}} mm`;
+      }}
+      return '-';
+    }}
+    function formatFiberUsage(usage) {{
+      const feed = Number(usage?.fiber?.feed_mm);
+      if (Number.isFinite(feed) && feed > 0) {{
+        return feed >= 1000 ? `${{(feed / 1000).toFixed(2)}} m` : `${{feed.toFixed(0)}} mm`;
+      }}
+      const pathLen = Number(usage?.fiber?.path_length_mm);
+      if (Number.isFinite(pathLen) && pathLen > 0 && usage?.basis === 'final_core_npz_path_length_only') {{
+        return pathLen >= 1000 ? `路径 ${{(pathLen / 1000).toFixed(2)}} m` : `路径 ${{pathLen.toFixed(0)}} mm`;
+      }}
+      return '-';
+    }}
+    function updateMaterialUsageKPI(preview) {{
+      const usage = preview?.material_usage;
+      const source = usage?.source || 'none';
+      const prefix = source === 'estimate' ? '预估 ' : '';
+      if (resinUsageCard) resinUsageCard.dataset.source = source;
+      if (fiberUsageCard) fiberUsageCard.dataset.source = source;
+      if (resinUsageLabel) {{
+        resinUsageLabel.textContent = source === 'estimate' ? '树脂用量（设计预估）' : '理论树脂用量';
+      }}
+      if (fiberUsageLabel) {{
+        fiberUsageLabel.textContent = source === 'estimate' ? '纤维用量（设计预估）' : '理论纤维用量';
+      }}
+      if (!usage) {{
+        if (resinUsageEl) resinUsageEl.textContent = '-';
+        if (fiberUsageEl) fiberUsageEl.textContent = '-';
+        return;
+      }}
+      const rVol = Number(usage?.resin?.volume_mm3);
+      const rFeed = Number(usage?.resin?.feed_mm);
+      const rLen = Number(usage?.resin?.path_length_mm);
+      const fFeed = Number(usage?.fiber?.feed_mm);
+      const fLen = Number(usage?.fiber?.path_length_mm);
+      const dia = Number(usage?.filament_diameter_mm || 1.75);
+      if (resinUsageEl) resinUsageEl.textContent = prefix + formatVolumeUsage(usage);
+      if (fiberUsageEl) fiberUsageEl.textContent = (formatFiberUsage(usage) === '-' ? '-' : prefix + formatFiberUsage(usage));
+      if (resinUsageCard) {{
+        const parts = [];
+        if (Number.isFinite(rVol) && rVol > 0) parts.push(`体积 ${{rVol.toFixed(1)}} mm³`);
+        if (Number.isFinite(rFeed) && rFeed > 0) parts.push(`丝材 Ø${{dia}}mm 进给 ${{rFeed.toFixed(1)}} mm`);
+        if (Number.isFinite(rLen) && rLen > 0) parts.push(`打印路径 ${{rLen.toFixed(1)}} mm`);
+        parts.push(source === 'estimate'
+          ? '口径：设计器动态局部层厚理论预估（不含裙边/预挤出/回抽/切丝）'
+          : (usage.basis === 'final_core_npz_path_length_only'
+            ? '口径：该 NPZ 无 E 字段，仅统计 PRINT 路径总长'
+            : '口径：最终 Core NPZ 全部 PRINT 段正向累计 ΔE（不含静止预挤出/回抽/切丝）'));
+        resinUsageCard.title = parts.join('；');
+      }}
+      if (fiberUsageCard) {{
+        const parts = [];
+        if (Number.isFinite(fFeed) && fFeed > 0) parts.push(`送丝长度 ${{fFeed.toFixed(1)}} mm`);
+        if (Number.isFinite(fLen) && fLen > 0) parts.push(`纤维路径 ${{fLen.toFixed(1)}} mm`);
+        fiberUsageCard.title = parts.length ? parts.join('；') : '当前切片无纤维打印路径';
+      }}
+    }}
+    if (surfaceToolButtons['surface-preview']) surfaceToolButtons['surface-preview'].addEventListener('click', () => {{
+      if (slicerDisclosure) slicerDisclosure.open = false;
+      if (honeycombDisclosure) {{
+        honeycombDisclosure.open = true;
+        honeycombDisclosure.scrollIntoView({{ block: 'nearest', behavior: 'smooth' }});
+      }}
+      requestConformalDesignPreview();
+    }});
+    function resetDownloadButton(tooltip = '导出完成后可点击下载 NPZ') {{
+      downloadEl.removeAttribute('href');
+      downloadEl.setAttribute('aria-disabled', 'true');
+      downloadEl.setAttribute('tabindex', '-1');
+      downloadEl.className = 'download downloadTopBtn';
+      downloadEl.textContent = '下载 NPZ';
+      downloadEl.title = tooltip;
+    }}
+    function setDownloadReady(url, filename) {{
+      if (!url) {{
+        resetDownloadButton();
+        return;
+      }}
+      downloadEl.href = url;
+      downloadEl.removeAttribute('aria-disabled');
+      downloadEl.removeAttribute('tabindex');
+      downloadEl.className = 'download downloadTopBtn isReady';
+      downloadEl.textContent = '下载 NPZ';
+      downloadEl.title = filename ? '点击下载 ' + filename : '点击下载 NPZ';
+    }}
     function applyMappedSurfacePreview(preview, fileName, collisionCheckAvailable = false) {{
       const isConformalLattice = preview?.preview_source === 'conformal_lattice_external_source_npz';
       previewData = preview;
       configureViewer();
       layersEl.textContent = String(previewData.layers?.length || 0);
       outputNameEl.textContent = fileName;
-      downloadEl.removeAttribute('href');
-      downloadEl.textContent = '已载入曲面预览（未导出）';
+      resetDownloadButton('当前为外部预览文件（未执行本次导出）');
       statusEl.className = 'status ok';
       statusEl.textContent = isConformalLattice
         ? '已载入共形格栅 NPZ：复用主三维预览的图层、路径播放和打印头显示。'
         : '已载入映射曲面 NPZ：左键旋转，箭头尖端为当前打印点。';
-      surfaceNpzCollisionButton.disabled = !collisionCheckAvailable;
-      surfaceNpzExportCoreButton.disabled = false;
+      if (surfaceNpzCollisionButton) surfaceNpzCollisionButton.disabled = !collisionCheckAvailable;
+      if (surfaceNpzExportCoreButton) surfaceNpzExportCoreButton.disabled = false;
+      updateMaterialUsageKPI(preview);
       surfaceNpzCollisionResult.className = 'surfaceCollisionResult';
       surfaceNpzCollisionResult.textContent = isConformalLattice
         ? '共形格栅结构边预览不适用旧版峰值曲率碰撞检查。'
@@ -7483,15 +10629,15 @@ def _index_html() -> str:
       layersEl.textContent = String(previewData.layers?.length || 0);
       outputNameEl.textContent = fileName;
       executedInfillPatternEl.textContent = '最终 Core 轨迹';
-      downloadEl.removeAttribute('href');
-      downloadEl.textContent = '已载入 Core 轨迹预览（未导出）';
+      resetDownloadButton('当前为本地导入的 Core NPZ 预览');
       statusEl.className = 'status ok';
       statusEl.textContent = '已载入 Core NPZ：预览显示最终导出的 print 与 travel 实际采样轨迹。';
-      surfaceNpzCollisionButton.disabled = true;
-      surfaceNpzExportCoreButton.disabled = true;
+      if (surfaceNpzCollisionButton) surfaceNpzCollisionButton.disabled = true;
+      if (surfaceNpzExportCoreButton) surfaceNpzExportCoreButton.disabled = true;
+      updateMaterialUsageKPI(preview);
       selectedSurfaceNpzUploadFile = null;
       surfaceNpzCollisionResult.className = 'surfaceCollisionResult';
-      surfaceNpzCollisionResult.textContent = '当前为普通 Core NPZ 预览，不适用曲面碰撞检查。';
+      surfaceNpzCollisionResult.textContent = '';
       drawPreview();
     }}
     async function loadMappedSurfaceNpz(file) {{
@@ -7511,7 +10657,7 @@ def _index_html() -> str:
         surfaceNpzInput.value = '';
       }}
     }}
-    surfaceNpzPreviewButton.addEventListener('click', async () => {{
+    if (surfaceNpzPreviewButton) surfaceNpzPreviewButton.addEventListener('click', async () => {{
       const originalLabel = surfaceNpzPreviewButton.textContent;
       surfaceNpzPreviewButton.disabled = true;
       surfaceNpzPreviewButton.textContent = '正在选择文件…';
@@ -7531,13 +10677,13 @@ def _index_html() -> str:
         surfaceNpzPreviewButton.textContent = originalLabel;
       }}
     }});
-    surfaceNpzExportCoreButton.addEventListener('click', async () => {{
+    if (surfaceNpzExportCoreButton) surfaceNpzExportCoreButton.addEventListener('click', async () => {{
       const originalLabel = surfaceNpzExportCoreButton.textContent;
-      surfaceNpzExportCoreButton.disabled = true;
+      if (surfaceNpzExportCoreButton) surfaceNpzExportCoreButton.disabled = true;
       surfaceNpzExportCoreButton.textContent = '正在导出 Core…';
       statusEl.className = 'status';
       statusEl.textContent = '正在将当前映射曲面 NPZ 送入 Core 导出…';
-      downloadEl.className = 'download';
+      resetDownloadButton();
       updateExportProgress({{ progress: 0, message: '正在提交映射曲面 NPZ 导出 Core 任务', elapsed_s: 0 }});
       try {{
         const formData = new FormData();
@@ -7553,12 +10699,11 @@ def _index_html() -> str:
         outputNameEl.textContent = result.filename;
         executedInfillPatternEl.textContent = result.effective_infill_pattern || '映射曲面 NPZ 轨迹';
         previewData = result.preview;
+        updateMaterialUsageKPI(previewData);
         updatePreviewLineWidthValue();
         configureViewer();
         drawPreview();
-        downloadEl.href = result.download_url;
-        downloadEl.textContent = '下载 ' + result.filename;
-        downloadEl.className = 'download visible';
+        setDownloadReady(result.download_url, result.filename);
         statusEl.className = 'status ok';
         statusEl.textContent = '完成：映射曲面 NPZ 已按当前 Core 工艺参数导出（预览：最终导出 NPZ）。';
         const coreSeconds = Number(result.core_export_seconds);
@@ -7569,15 +10714,19 @@ def _index_html() -> str:
         statusEl.className = 'status error';
         statusEl.textContent = '映射曲面 NPZ 导出 Core 失败：' + error.message;
       }} finally {{
-        surfaceNpzExportCoreButton.disabled = false;
-        surfaceNpzExportCoreButton.textContent = originalLabel;
+        if (surfaceNpzExportCoreButton) {{
+          surfaceNpzExportCoreButton.disabled = false;
+          surfaceNpzExportCoreButton.textContent = originalLabel;
+        }}
       }}
     }});
     async function inspectConformalSpec(file) {{
       if (!file) return;
-      conformalSpecButton.disabled = true;
-      const originalLabel = conformalSpecButton.textContent;
-      conformalSpecButton.textContent = '正在识别…';
+      const originalLabel = conformalSpecButton ? conformalSpecButton.textContent : '';
+      if (conformalSpecButton) {{
+        conformalSpecButton.disabled = true;
+        conformalSpecButton.textContent = '正在识别…';
+      }}
       conformalSpecResult.className = 'surfaceCollisionResult';
       conformalSpecResult.textContent = '正在检查设计 JSON 参数…';
       try {{
@@ -7594,8 +10743,9 @@ def _index_html() -> str:
         // The experiment has its own fixed fiber schedule, so only the
         // honeycomb fiber-strategy fieldset is hidden; the Brim control stays
         // available because the experiment route honors it.
-        document.getElementById('honeycombFiberStrategy').hidden = selectedSolidExperiment;
-        conformalDebugExportButton.hidden = selectedSolidExperiment;
+        const fiberFieldset = document.getElementById('honeycombFiberStrategy');
+        if (fiberFieldset) fiberFieldset.hidden = selectedSolidExperiment;
+        if (conformalDebugExportButton) conformalDebugExportButton.hidden = selectedSolidExperiment;
         conformalSpecResult.className = 'surfaceCollisionResult ok';
         if (selectedSolidExperiment) {{
           conformalSpecResult.textContent = `已识别${{selectedLatticeDesignLabel}}：${{part.length_mm}} × ${{part.width_mm}} mm；固定 ${{part.resin_layer_count}} 层实体树脂曲面 ZigZag，末层纤维、之上再覆一层满曲率树脂和第二条纤维路径。层高及工艺参数由当前 Core 设置决定；蜂窝纤维策略不适用，Brim 可用于首层附着。`;
@@ -7607,30 +10757,35 @@ def _index_html() -> str:
           conformalSpecResult.textContent = `已识别${{selectedLatticeDesignLabel}}模式：${{part.length_mm}} × ${{part.width_mm}} × ${{part.final_height_mm}} mm；${{lattice.wall_width_mm}} mm 墙体（${{lattice.wall_bead_count}} 条 2 mm 沉积道），单元边长 ${{lattice.base_cell_size_mm}} mm${{fiberText}}。实际树脂/纤维层高由当前 Core 工艺参数决定。`;
         }}
         selectedConformalSpec = file;
+        if (clearConformalSpecButton) clearConformalSpecButton.hidden = false;
         conformalSliceButton.disabled = false;
         statusEl.className = 'status ok';
-        statusEl.textContent = selectedLatticeDesignLabel + '设计已载入。可直接生成路径，并写入 Core NPZ。';
+        statusEl.textContent = selectedLatticeDesignLabel + '设计已载入。可直接导出蜂窝 NPZ。';
       }} catch (error) {{
         selectedConformalSpec = null;
         selectedSolidExperiment = false;
-        document.getElementById('honeycombFiberStrategy').hidden = false;
-        conformalDebugExportButton.hidden = false;
-        conformalSliceButton.disabled = true;
+        if (clearConformalSpecButton) clearConformalSpecButton.hidden = true;
+        const fiberFieldset = document.getElementById('honeycombFiberStrategy');
+        if (fiberFieldset) fiberFieldset.hidden = false;
+        if (conformalDebugExportButton) conformalDebugExportButton.hidden = false;
+        conformalSliceButton.disabled = false;
         conformalSpecResult.className = 'surfaceCollisionResult error';
         conformalSpecResult.textContent = '设计 JSON 无法使用：' + error.message;
         statusEl.className = 'status error';
         statusEl.textContent = conformalSpecResult.textContent;
       }} finally {{
-        conformalSpecButton.disabled = false;
-        conformalSpecButton.textContent = originalLabel;
+        if (conformalSpecButton) {{
+          conformalSpecButton.disabled = false;
+          conformalSpecButton.textContent = originalLabel;
+        }}
         conformalSpecInput.value = '';
       }}
     }}
-    conformalSpecButton.addEventListener('click', () => conformalSpecInput.click());
+    if (conformalSpecButton) conformalSpecButton.addEventListener('click', () => conformalSpecInput.click());
     conformalSpecInput.addEventListener('change', async () => {{
       await inspectConformalSpec(conformalSpecInput.files?.[0]);
     }});
-    conformalDebugExportButton.addEventListener('click', () => {{
+    if (conformalDebugExportButton) conformalDebugExportButton.addEventListener('click', () => {{
       conformalDebugExportEnabled = !conformalDebugExportEnabled;
       conformalDebugExportButton.setAttribute('aria-pressed', String(conformalDebugExportEnabled));
       conformalDebugExportButton.textContent = conformalDebugExportEnabled
@@ -7674,19 +10829,29 @@ def _index_html() -> str:
       }}
     }}
     conformalSliceButton.addEventListener('click', async () => {{
-      if (!selectedConformalSpec) return;
+      const useDesignerParams = selectedConformalSpec === null;
+      const runLabel = useDesignerParams
+        ? (typeof honeycombDesignLabel === 'function' ? honeycombDesignLabel() : '蜂窝设计')
+        : selectedLatticeDesignLabel;
       const originalLabel = conformalSliceButton.textContent;
       conformalSliceButton.disabled = true;
       conformalSliceButton.textContent = '处理中…';
       statusEl.className = 'status';
-      statusEl.textContent = '正在生成' + selectedLatticeDesignLabel + '路径并送入 Core…';
-      downloadEl.className = 'download';
+      statusEl.textContent = '正在生成' + runLabel + '路径并送入 Core…';
+      resetDownloadButton();
       conformalDebugDownload.className = 'download';
-      updateExportProgress({{ progress: 0, message: '正在提交' + selectedLatticeDesignLabel + '任务', elapsed_s: 0 }});
+      updateExportProgress({{ progress: 0, message: '正在提交' + runLabel + '任务', elapsed_s: 0 }});
       try {{
         const formData = new FormData();
-        formData.append('conformal_spec', selectedConformalSpec, selectedConformalSpec.name);
-        if (!selectedSolidExperiment) {{
+        if (useDesignerParams) {{
+          formData.append('use_designer_params', 'true');
+          formData.append('design_export_kind', 'conformal');
+          const hcParams = collectHoneycombDesignerParams();
+          for (const [k, v] of Object.entries(hcParams)) formData.append(k, String(v));
+        }} else {{
+          formData.append('conformal_spec', selectedConformalSpec, selectedConformalSpec.name);
+        }}
+        if (useDesignerParams || !selectedSolidExperiment) {{
           formData.append('conformal_debug_export', conformalDebugExportEnabled ? 'true' : 'false');
           formData.append('conformal_fiber_enabled', conformalFiberEnabled.checked ? 'true' : 'false');
         }}
@@ -7713,12 +10878,11 @@ def _index_html() -> str:
         outputNameEl.textContent = result.filename;
         executedInfillPatternEl.textContent = result.effective_infill_pattern || (selectedLatticeDesignLabel + '连续路径');
         previewData = result.preview;
+        updateMaterialUsageKPI(previewData);
         updatePreviewLineWidthValue();
         configureViewer();
         drawPreview();
-        downloadEl.href = result.download_url;
-        downloadEl.textContent = '下载 ' + result.filename;
-        downloadEl.className = 'download visible';
+        setDownloadReady(result.download_url, result.filename);
         if (result.debug_download_url && result.debug_filename) {{
           conformalDebugDownload.href = result.debug_download_url;
           conformalDebugDownload.textContent = '下载 ' + result.debug_filename;
@@ -7772,7 +10936,7 @@ def _index_html() -> str:
         statusEl.className = 'status error';
         statusEl.textContent = error.message;
       }} finally {{
-        conformalSliceButton.disabled = selectedConformalSpec === null;
+        conformalSliceButton.disabled = false;
         conformalSliceButton.textContent = originalLabel;
       }}
     }});
@@ -7783,19 +10947,19 @@ def _index_html() -> str:
       try {{
         const response = await fetch('/choose-core-npz-preview', {{ method: 'POST' }});
         const result = await response.json();
-        if (!response.ok || !result.ok) throw new Error(result.error || 'Core NPZ 选择失败');
+        if (!response.ok || !result.ok) throw new Error(result.error || '请导入core处理后的npz');
         if (!result.cancelled) applyFinalCorePreview(result.preview, result.file_name);
       }} catch (error) {{
         statusEl.className = 'status error';
-        statusEl.textContent = '无法载入 Core NPZ：' + error.message;
+        statusEl.textContent = error.message || '请导入core处理后的npz';
       }} finally {{
         coreNpzPreviewButton.disabled = false;
         coreNpzPreviewButton.textContent = originalLabel;
       }}
     }});
-    surfaceNpzCollisionButton.addEventListener('click', async () => {{
+    if (surfaceNpzCollisionButton) surfaceNpzCollisionButton.addEventListener('click', async () => {{
       const originalLabel = surfaceNpzCollisionButton.textContent;
-      surfaceNpzCollisionButton.disabled = true;
+      if (surfaceNpzCollisionButton) surfaceNpzCollisionButton.disabled = true;
       surfaceNpzCollisionButton.textContent = '正在检查峰值层…';
       surfaceNpzCollisionResult.className = 'surfaceCollisionResult';
       surfaceNpzCollisionResult.textContent = '正在检查峰值曲率层，请稍候…';
@@ -7890,6 +11054,7 @@ def _index_html() -> str:
     const showExtrusionInput = document.getElementById('showExtrusion');
     const extrusionColorLegend = document.getElementById('extrusionColorLegend');
     const previewLineWidthValueEl = document.getElementById('previewLineWidthValue');
+    const showPathEndpointsInput = document.getElementById('showPathEndpoints');
     const showPathPointsInput = document.getElementById('showPathPoints');
     const showDirectionInput = document.getElementById('showDirection');
     const showDirectionLabel = document.getElementById('showDirectionLabel');
@@ -7942,6 +11107,7 @@ def _index_html() -> str:
     ];
     const legacyNativeSettings = document.getElementById('legacyNativeSettings');
     const legacyProcessSettings = document.getElementById('legacyProcessSettings');
+    const legacyProcessBand = document.getElementById('legacyProcessBand');
     const legacyInfillControl = document.getElementById('legacyInfillControl');
     const infillPatternInput = document.getElementById('infillPattern');
     const infillSafetyNote = document.getElementById('infillSafetyNote');
@@ -8384,8 +11550,9 @@ def _index_html() -> str:
       document.addEventListener('keydown', (event) => {{
         if (event.key === 'Escape' && activePopup && activeSummary) {{
           event.preventDefault();
+          const summaryToFocus = activeSummary;
           closePopup(activePopup, activeSummary);
-          activeSummary.focus();
+          summaryToFocus.focus();
         }}
       }});
       window.addEventListener('resize', () => {{
@@ -8602,6 +11769,10 @@ def _index_html() -> str:
         }}
       }};
       setPanelState(prusaNativeSettings, !isPyslm && !isLegacy);
+      const kernelBadgeEl = document.getElementById('slicerKernelBadge');
+      if (kernelBadgeEl) {{
+        kernelBadgeEl.textContent = isPyslm ? '当前内核：PySLM' : (isLegacy ? '当前内核：Legacy' : '当前内核：Prusa');
+      }}
       const isPrusa = !isPyslm && !isLegacy;
       const matchFirstLayerFill = isPrusa && prusaMatchFirstLayerFillInput.checked;
       layerHeightInput.disabled = matchFirstLayerFill;
@@ -8615,11 +11786,13 @@ def _index_html() -> str:
       }}
       setPanelState(legacyNativeSettings, isLegacy);
       setPanelState(legacyProcessSettings, isLegacy);
+      if (legacyProcessBand) legacyProcessBand.hidden = !isLegacy;
       setPanelState(pyslmNativeSettings, isPyslm);
       raftBottomOffsetInput.disabled = !isLegacy || !printRaftInput.checked;
       raftSecondOffsetInput.disabled = !isLegacy || !printRaftInput.checked;
       const prusaRaftEnabled = !isPyslm && !isLegacy && prusaRaftEnabledInput.checked;
-      prusaRaftSettings.hidden = !prusaRaftEnabled;
+      // 筏层相关 UI 已按需求隐藏，即使旧配置中为 true 也不再显示。
+      prusaRaftSettings.hidden = true;
       for (const id of prusaRaftSettingIds) {{
         document.getElementById(id).disabled = !prusaRaftEnabled;
       }}
@@ -8713,7 +11886,7 @@ def _index_html() -> str:
     syncKernelControls();
     installMagnitudeNumberStepping();
     installSettingsPersistence();
-    fiberNotice.textContent = 'JSON 中的单层纤维路径会复制到每个树脂层，纤维层高 0.1 mm 会计入后续树脂层 Z 位置，最后一层树脂封顶不打印纤维。';
+    fiberNotice.textContent = '';
 
     function updateExportProgress(job) {{
       const progress = Math.max(0, Math.min(100, Number(job.progress) || 0));
@@ -8741,19 +11914,19 @@ def _index_html() -> str:
         const state = String(status.state || 'starting');
         coreWarmupEl.dataset.state = state;
         coreWarmupBarEl.value = progress;
-        coreWarmupStateEl.textContent = state === 'ready'
-          ? 'Core 已就绪'
-          : state === 'error'
-            ? 'Core 预热异常'
-            : 'Core 预热';
-        coreWarmupValueEl.textContent = String(status.message || `${{progress.toFixed(0)}}%`);
+        const isReady = state === 'ready';
+        coreWarmupStateEl.textContent = isReady ? 'Core 已就绪' : 'Core 未就绪';
+        const detail = String(status.message || `${{progress.toFixed(0)}}%`);
+        coreWarmupValueEl.textContent = detail;
+        coreWarmupEl.title = isReady ? `Core 已就绪（${{detail}}）` : `Core 未就绪：${{detail}}`;
         if (state === 'starting' || state === 'warming') {{
           window.setTimeout(pollCoreWarmup, 250);
         }}
       }} catch (error) {{
         coreWarmupEl.dataset.state = 'error';
-        coreWarmupStateEl.textContent = 'Core 预热异常';
+        coreWarmupStateEl.textContent = 'Core 未就绪';
         coreWarmupValueEl.textContent = error.message;
+        coreWarmupEl.title = 'Core 未就绪：' + error.message;
       }}
     }}
 
@@ -8784,7 +11957,7 @@ def _index_html() -> str:
       button.textContent = '处理中…';
       statusEl.textContent = '处理中';
       statusEl.className = 'status';
-      downloadEl.className = 'download';
+      resetDownloadButton();
       updateExportProgress({{ progress: 0, message: '正在提交任务', elapsed_s: 0 }});
 
       const formData = new FormData();
@@ -8941,20 +12114,19 @@ def _index_html() -> str:
           executedInfillPatternEl.textContent = String(result.effective_infill_pattern || '-');
         }}
         previewData = result.preview;
+        updateMaterialUsageKPI(previewData);
         updatePreviewLineWidthValue();
         configureViewer();
         drawPreview();
-        downloadEl.href = result.download_url;
-        downloadEl.textContent = '下载 ' + result.filename;
-        downloadEl.className = 'download visible';
+        setDownloadReady(result.download_url, result.filename);
         const previewLabel = result.preview?.preview_source === 'final_core_npz'
           ? '完成（预览：最终导出 NPZ）。'
           : '完成。';
         const mappingInfo = result.surface_mapping;
         if (mappingInfo) {{
           selectedSurfaceNpzUploadFile = null;
-          surfaceNpzCollisionButton.disabled = !result.collision_check_available;
-          surfaceNpzExportCoreButton.disabled = false;
+          if (surfaceNpzCollisionButton) surfaceNpzCollisionButton.disabled = !result.collision_check_available;
+          if (surfaceNpzExportCoreButton) surfaceNpzExportCoreButton.disabled = false;
           const zBounds = Array.isArray(mappingInfo.mapped_z_bounds_mm) ? mappingInfo.mapped_z_bounds_mm : null;
           const zText = zBounds && zBounds.length === 2
             ? `Z 范围 ${{Number(zBounds[0]).toFixed(2)}}–${{Number(zBounds[1]).toFixed(2)}} mm`
@@ -9197,10 +12369,12 @@ def _index_html() -> str:
         || pathPlayback.entry.role !== entry.role
       );
       if (selectedEntryChanged) stopPathPlayback();
+      const wasHidden = pathPlaybackControl.hidden;
       pathPlaybackControl.hidden = !entry;
       playCurrentPathButton.disabled = !entry;
       pathPlaybackRateInput.disabled = !entry;
       if (!entry) stopPathPlayback();
+      if (wasHidden !== pathPlaybackControl.hidden) syncFullViewportLayout();
     }}
 
     function updatePathPlaybackRateLabel() {{
@@ -9961,11 +13135,13 @@ def _index_html() -> str:
       const bounds = previewData?.bounds;
       if (!layer || !bounds || [bounds.min_x, bounds.max_x, bounds.min_y, bounds.max_y]
         .some((value) => value === null || value === undefined)) {{
+        previewSurface.classList.remove('hasPreview');
         extrusionColorLegend.hidden = true;
         drawEmptyPreview(ctx, rect.width, rect.height);
         updateViewerLabels();
         return;
       }}
+      previewSurface.classList.add('hasPreview');
 
       const surfacePreview = isSurfacePreview();
       const viewport = surfacePreview
@@ -10288,9 +13464,6 @@ def _index_html() -> str:
           );
         }}
       }}
-      drawFiberCutEvents(
-        visibleFiberCutEvents(layer, entries.slice(0, visibleCount)),
-      );
       if (currentEntry && showPathPointsInput.checked) {{
         drawPathPoints(ctx, currentEntry.points, pathColor(currentEntry.role), viewport.project);
       }}
@@ -10312,6 +13485,16 @@ def _index_html() -> str:
       }} else if (!surfacePreview && currentEntry && showDirectionInput.checked) {{
         drawDirection(ctx, currentEntry.points, pathColor(currentEntry.role), viewport.project);
       }}
+      if (showPathEndpointsInput && showPathEndpointsInput.checked) {{
+        const endpointEntry = resolveEndpointDisplayEntry(entries, visibleCount);
+        if (endpointEntry) {{
+          drawPathEndpoints(ctx, endpointEntry, viewport.project);
+        }}
+      }}
+      // 黄色纤维剪切点永远放在打印头和起终点标记之上，避免与终点或安全抬升重合时被遮挡。
+      drawFiberCutEvents(
+        visibleFiberCutEvents(layer, entries.slice(0, visibleCount)),
+      );
       if (pathPlayback.running && pathPlayback.timeline) {{
         drawPlaybackPathArrow(
           ctx,
@@ -10375,6 +13558,54 @@ def _index_html() -> str:
       playCurrentPathButton.textContent = '停止播放';
       playCurrentPathButton.setAttribute('aria-pressed', 'true');
       pathPlayback.frame = requestAnimationFrame(playCurrentPath);
+    }}
+
+    function isVerticalOnlyTravel(entry) {{
+      if (!entry || entry.kind !== 'travel' || !Array.isArray(entry.points) || entry.points.length < 1) {{
+        return false;
+      }}
+      const first = entry.points[0];
+      return entry.points.every((pt) => Math.hypot(Number(pt[0]) - Number(first[0]), Number(pt[1]) - Number(first[1])) < 0.5);
+    }}
+
+    function resolveEndpointDisplayEntry(entries, visibleCount) {{
+      // 当前滑块若落在 CUT 后的纯垂直抬升/原地等待 travel 上，回溯到最近一条真实水平路径，
+      // 避免把原地抬升的两个重合 XYZ 误画成“绿红两点挤在纤维终点/CUT 上”。
+      for (let idx = visibleCount - 1; idx >= 0; idx--) {{
+        const candidate = entries[idx];
+        if (!Array.isArray(candidate?.points) || candidate.points.length < 1) continue;
+        if (isVerticalOnlyTravel(candidate)) continue;
+        return candidate;
+      }}
+      return null;
+    }}
+
+    function drawPathEndpoints(ctx, entry, project) {{
+      const path = entry?.points;
+      if (!Array.isArray(path) || path.length < 1) return;
+      const isFiber = entry?.role === 'fiber';
+      const startPt = project(path[0]);
+      ctx.save();
+      ctx.lineWidth = 2.0;
+      ctx.strokeStyle = '#ffffff';
+      ctx.shadowColor = 'rgba(15, 23, 42, 0.28)';
+      ctx.shadowBlur = 4;
+      ctx.fillStyle = '#16a34a';
+      ctx.beginPath();
+      ctx.arc(startPt[0], startPt[1], 6.0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      // 纤维路径终点与黄色剪切点（CUT）重合，故纤维路径仅绘制绿色起点。
+      if (!isFiber) {{
+        const endPt = project(path[path.length - 1]);
+        const samePoint = Math.hypot(endPt[0] - startPt[0], endPt[1] - startPt[1]) < 3.0;
+        ctx.fillStyle = '#dc2626';
+        ctx.beginPath();
+        ctx.arc(endPt[0] + (samePoint ? 7.0 : 0), endPt[1], samePoint ? 5.2 : 6.0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }}
+      ctx.restore();
     }}
 
     function drawPathPoints(ctx, path, color, project) {{
@@ -10736,8 +13967,7 @@ def _index_html() -> str:
     }}
 
     function drawEmptyPreview(ctx, width, height) {{
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, width, height);
+      ctx.clearRect(0, 0, width, height);
     }}
 
     function currentViewportForInteraction() {{
@@ -10876,10 +14106,393 @@ def _index_html() -> str:
     showLayerOverlayInput.addEventListener('change', drawPreview);
     showLineWidthInput.addEventListener('change', drawPreview);
     showExtrusionInput.addEventListener('change', drawPreview);
+    if (showPathEndpointsInput) showPathEndpointsInput.addEventListener('change', drawPreview);
     showPathPointsInput.addEventListener('change', drawPreview);
     showDirectionInput.addEventListener('change', drawPreview);
-    window.addEventListener('resize', drawPreview);
-    drawPreview();
+    // ===== 内嵌「蜂窝共形设计」控制器（直接复用主服务器 /api/* 与主预览窗格） =====
+    const hcForm = document.getElementById('honeycombForm');
+    const hcBadgeEl = document.getElementById('honeycombDesignBadge');
+    const hcEstimateEl = document.getElementById('hcMaterialEstimate');
+    const hcSurfaceHintEl = document.getElementById('hcSurfaceHint');
+    const hcTransitionHintEl = document.getElementById('hcTransitionHint');
+    const hcPersistedIds = [
+      'part_length_mm', 'part_width_mm', 'part_height_mm', 'specimen_variant',
+      'grip_end_length_mm', 'base_cell_size_mm', 'print_outer_contour_fiber',
+      'continuous_course_phase', 'bending_span_preview_mm',
+      'curvature_x_enabled', 'curvature_y_enabled', 'surface_parameter_mode',
+      'amplitude_mm', 'z_reference_mm', 'wave_count_x', 'wave_count_y',
+      'wavelength_x_mm', 'wavelength_y_mm', 'phase_x_pi', 'phase_y_pi',
+      'surface_start_layer', 'transition_step_count', 'transition_step_policy',
+      'layer_transition', 'samples_x', 'samples_y', 'boundary_mode',
+      'random_seed', 'resin_layer_count',
+      'wall_width_mm', 'orientation_angle_deg', 'align_load_line',
+      'honeycomb_align_x', 'honeycomb_align_x_mm', 'honeycomb_align_y', 'honeycomb_align_y_mm',
+    ];
+    const hcDefaults = {{
+      part_length_mm: '150', part_width_mm: '60', part_height_mm: '8',
+      specimen_variant: 'bending', grip_end_length_mm: '25', base_cell_size_mm: '10',
+      print_outer_contour_fiber: false, continuous_course_phase: 'bending_zigzag_midline',
+      bending_span_preview_mm: '96.92820323027551',
+      curvature_x_enabled: true, curvature_y_enabled: true,
+      surface_parameter_mode: 'tensile_centered_wave_count',
+      amplitude_mm: '1.5', z_reference_mm: '0', wave_count_x: '2.5', wave_count_y: '0.5',
+      wavelength_x_mm: '100', wavelength_y_mm: '66.667', phase_x_pi: '1', phase_y_pi: '1',
+      surface_start_layer: '2', transition_step_count: '6',
+      transition_step_policy: 'auto_to_midplane', layer_transition: 'linear',
+      samples_x: '49', samples_y: '49', boundary_mode: 'clip', random_seed: '0',
+      resin_layer_count: '10',
+      wall_width_mm: '2', orientation_angle_deg: '0', align_load_line: false,
+      honeycomb_align_x: false, honeycomb_align_x_mm: '75', honeycomb_align_y: false, honeycomb_align_y_mm: '25',
+    }};
+    let hcStateDirty = false;
+    let hcSaveTimer = null;
+    let hcEstimateTimer = null;
+    let hcEstimateSeq = 0;
+    let hcPreviewSeq = 0;
+    const hcReferenceLayerHeightMm = 0.5;
+
+    function collectHoneycombDesignerParams() {{
+      const out = {{}};
+      for (const id of hcPersistedIds) {{
+        const el = document.getElementById(id);
+        if (!el) continue;
+        if (el.type === 'checkbox') out[id] = el.checked ? 'true' : 'false';
+        else out[id] = el.value;
+      }}
+      out.bending_span_mm = document.getElementById('bending_span_preview_mm')?.value || '96.92820323027551';
+      return out;
+    }}
+    function collectHoneycombStateObj() {{
+      const out = {{}};
+      for (const id of hcPersistedIds) {{
+        const el = document.getElementById(id);
+        if (!el) continue;
+        out[id] = el.type === 'checkbox' ? el.checked : el.value;
+      }}
+      return out;
+    }}
+    function applyHoneycombStateObj(state) {{
+      if (!state || typeof state !== 'object') return;
+      for (const id of hcPersistedIds) {{
+        const el = document.getElementById(id);
+        if (!el || !Object.prototype.hasOwnProperty.call(state, id)) continue;
+        if (el.type === 'checkbox' && typeof state[id] === 'boolean') el.checked = state[id];
+        else if (typeof state[id] === 'string' || typeof state[id] === 'number') el.value = String(state[id]);
+      }}
+    }}
+    function honeycombDesignLabel() {{
+      const xOn = document.getElementById('curvature_x_enabled')?.checked;
+      const yOn = document.getElementById('curvature_y_enabled')?.checked;
+      const variant = document.getElementById('specimen_variant')?.value === 'tensile' ? '拉伸版' : '弯曲版';
+      if (!xOn && !yOn) return `平面蜂窝 · ${{variant}}`;
+      if (xOn && yOn) return `双正弦 · ${{variant}}`;
+      return `${{xOn ? 'X ' : 'Y '}}单正弦 · ${{variant}}`;
+    }}
+    function hcMaximumTransitionSteps() {{
+      const firstLayer = Number(document.getElementById('surface_start_layer')?.value);
+      const heightMm = Number(document.getElementById('part_height_mm')?.value);
+      if (!Number.isInteger(firstLayer) || firstLayer < 2 || !Number.isFinite(heightMm) || heightMm <= 0) return null;
+      const layerCount = Math.max(1, Math.ceil(heightMm / hcReferenceLayerHeightMm - 0.5 - 1e-12));
+      const legacyStart = firstLayer - 2;
+      const maxSteps = Math.floor((layerCount - 2 * legacyStart - 1) / 2);
+      return maxSteps >= 1 ? maxSteps : null;
+    }}
+    function syncHoneycombControls({{ restoreAuto = false }} = {{}}) {{
+      const variant = document.getElementById('specimen_variant')?.value || 'bending';
+      const bending = variant === 'bending';
+      const gripField = document.getElementById('gripEndLengthField');
+      const gripInput = document.getElementById('grip_end_length_mm');
+      const phaseField = document.getElementById('bendingPhaseField');
+      const spanField = document.getElementById('bendingSpanField');
+      if (gripField) gripField.hidden = bending;
+      if (gripInput) gripInput.disabled = bending;
+      if (phaseField) phaseField.hidden = !bending;
+      if (spanField) spanField.hidden = !bending;
+
+      const xOn = Boolean(document.getElementById('curvature_x_enabled')?.checked);
+      const yOn = Boolean(document.getElementById('curvature_y_enabled')?.checked);
+      const tensileMode = document.getElementById('surface_parameter_mode')?.value === 'tensile_centered_wave_count';
+      for (const node of document.querySelectorAll('.hcTensileField')) node.hidden = !tensileMode;
+      const manualBox = document.getElementById('manualSurfaceFields');
+      if (manualBox) manualBox.hidden = tensileMode;
+      const wx = document.getElementById('wave_count_x');
+      const wy = document.getElementById('wave_count_y');
+      if (wx) wx.disabled = !tensileMode || !xOn;
+      if (wy) wy.disabled = !tensileMode || !yOn;
+      for (const id of ['wavelength_x_mm', 'phase_x_pi']) {{
+        const el = document.getElementById(id); if (el) el.disabled = tensileMode || !xOn;
+      }}
+      for (const id of ['wavelength_y_mm', 'phase_y_pi']) {{
+        const el = document.getElementById(id); if (el) el.disabled = tensileMode || !yOn;
+      }}
+      const amp = document.getElementById('amplitude_mm');
+      if (amp) amp.disabled = !xOn && !yOn;
+
+      if (hcBadgeEl) hcBadgeEl.textContent = honeycombDesignLabel();
+      if (hcSurfaceHintEl) {{
+        if (!xOn && !yOn) {{
+          hcSurfaceHintEl.textContent = 'X/Y 曲率均已关闭：将按平面蜂窝模式预览与导出。';
+        }} else if (tensileMode) {{
+          const L = Number(document.getElementById('part_length_mm')?.value);
+          const W = Number(document.getElementById('part_width_mm')?.value);
+          const nx = Number(document.getElementById('wave_count_x')?.value);
+          const ny = Number(document.getElementById('wave_count_y')?.value);
+          const phasePi = (w) => (((0.5 - w) % 2 + 2) % 2).toFixed(3);
+          const parts = [];
+          if (xOn && L > 0 && nx > 0) parts.push(`λx=${{(L / nx).toFixed(2)}} mm, φx=${{phasePi(nx)}}π`);
+          if (yOn && W > 0 && ny > 0) parts.push(`λy=${{(W / ny).toFixed(2)}} mm, φy=${{phasePi(ny)}}π`);
+          hcSurfaceHintEl.textContent = parts.length ? `中心对称换算：${{parts.join('；')}}（中心正峰、边界 H=0）。` : '';
+        }} else {{
+          hcSurfaceHintEl.textContent = '手动波长与相位模式（相位单位为 π）。';
+        }}
+      }}
+
+      const policyEl = document.getElementById('transition_step_policy');
+      const stepsEl = document.getElementById('transition_step_count');
+      if (restoreAuto && policyEl) policyEl.value = 'auto_to_midplane';
+      const maxSteps = hcMaximumTransitionSteps();
+      if (policyEl?.value === 'auto_to_midplane' && stepsEl && maxSteps !== null) {{
+        stepsEl.value = String(maxSteps);
+      }}
+      if (hcTransitionHintEl) {{
+        const modeTxt = policyEl?.value === 'manual' ? '手动步数' : '自动对称步数';
+        hcTransitionHintEl.textContent = maxSteps !== null
+          ? `${{modeTxt}}（按 0.5 mm 参考层高估算上限 ${{maxSteps}} 步；导出时按当前 Core 实际层高重算）。`
+          : '请检查厚度与起始曲率层设置。';
+      }}
+    }}
+    function saveHoneycombState() {{
+      hcStateDirty = true;
+      window.clearTimeout(hcSaveTimer);
+      const state = collectHoneycombStateObj();
+      hcSaveTimer = window.setTimeout(() => {{
+        fetch('/api/designer-state', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify(state),
+        }}).catch(() => {{}});
+      }}, 260);
+    }}
+    async function validateInitialHoneycombState() {{
+      const params = new URLSearchParams(collectHoneycombDesignerParams());
+      params.set('material_fiber_enabled', conformalFiberEnabled.checked ? 'true' : 'false');
+      const bar = document.getElementById('hcMaterialEstimateBar');
+      try {{
+        const res = await fetch('/api/material-estimate?' + params.toString());
+        const data = await res.json();
+        if (res.ok && data.ok) {{
+          if (hcEstimateEl) {{
+            const volCm3 = Number(data.R?.volume_mm3 || 0) / 1000;
+            const rFeedM = Number(data.R?.feed_mm || 0) / 1000;
+            const fFeedM = Number(data.F?.feed_mm || 0) / 1000;
+            if (bar) bar.classList.remove('isWarn');
+            hcEstimateEl.className = 'honeycombEstimateValue';
+            hcEstimateEl.textContent = conformalFiberEnabled.checked
+              ? `设计预估：树脂 ${{volCm3.toFixed(2)}} cm³（${{rFeedM.toFixed(2)}} m）· 纤维 ${{fFeedM.toFixed(2)}} m`
+              : `设计预估：树脂 ${{volCm3.toFixed(2)}} cm³（${{rFeedM.toFixed(2)}} m）· 不含纤维`;
+          }}
+          return true;
+        }}
+        throw new Error(data.error || '计算失败');
+      }} catch (err) {{
+        // 历史保存的草稿参数若已不可打印，启动时自动回退为安全默认值，避免一打开就红字报错。
+        applyHoneycombStateObj(hcDefaults);
+        syncHoneycombControls({{ restoreAuto: true }});
+        if (hcEstimateEl) {{
+          if (bar) bar.classList.add('isWarn');
+          hcEstimateEl.className = 'honeycombEstimateValue warn';
+          hcEstimateEl.textContent = '已回退为默认可用参数（上次保存的参数组合不可打印）';
+          hcEstimateEl.title = '原历史草稿报错：' + err.message;
+        }}
+        try {{
+          const fbParams = new URLSearchParams(collectHoneycombDesignerParams());
+          fbParams.set('material_fiber_enabled', conformalFiberEnabled.checked ? 'true' : 'false');
+          const fbRes = await fetch('/api/material-estimate?' + fbParams.toString());
+          const fbData = await fbRes.json();
+          if (fbRes.ok && fbData.ok && hcEstimateEl) {{
+            const volCm3 = Number(fbData.R?.volume_mm3 || 0) / 1000;
+            const rFeedM = Number(fbData.R?.feed_mm || 0) / 1000;
+            const fFeedM = Number(fbData.F?.feed_mm || 0) / 1000;
+            hcEstimateEl.textContent = conformalFiberEnabled.checked
+              ? `已回退默认参数：树脂 ${{volCm3.toFixed(2)}} cm³（${{rFeedM.toFixed(2)}} m）· 纤维 ${{fFeedM.toFixed(2)}} m`
+              : `已回退默认参数：树脂 ${{volCm3.toFixed(2)}} cm³（${{rFeedM.toFixed(2)}} m）· 不含纤维`;
+          }}
+        }} catch (_) {{}}
+        return false;
+      }}
+    }}
+    async function restoreHoneycombState() {{
+      try {{
+        const res = await fetch('/api/designer-state');
+        const data = await res.json();
+        if (!hcStateDirty && res.ok && data.ok && data.state) {{
+          applyHoneycombStateObj(data.state);
+          syncHoneycombControls();
+        }}
+      }} catch (_) {{}}
+      if (!hcStateDirty) {{
+        await validateInitialHoneycombState();
+      }}
+    }}
+    function scheduleHoneycombEstimate() {{
+      if (!hcEstimateEl || !honeycombDisclosure?.open) return;
+      window.clearTimeout(hcEstimateTimer);
+      hcEstimateTimer = window.setTimeout(async () => {{
+        const seq = ++hcEstimateSeq;
+        const bar = document.getElementById('hcMaterialEstimateBar');
+        const params = new URLSearchParams(collectHoneycombDesignerParams());
+        params.set('material_fiber_enabled', conformalFiberEnabled.checked ? 'true' : 'false');
+        try {{
+          const res = await fetch('/api/material-estimate?' + params.toString());
+          const data = await res.json();
+          if (seq !== hcEstimateSeq) return;
+          if (!res.ok || !data.ok) throw new Error(data.error || '计算失败');
+          const volCm3 = Number(data.R?.volume_mm3 || 0) / 1000;
+          const rFeedM = Number(data.R?.feed_mm || 0) / 1000;
+          const fFeedM = Number(data.F?.feed_mm || 0) / 1000;
+          if (bar) bar.classList.remove('isWarn');
+          hcEstimateEl.title = '';
+          hcEstimateEl.className = 'honeycombEstimateValue';
+          hcEstimateEl.textContent = conformalFiberEnabled.checked
+            ? `设计预估：树脂 ${{volCm3.toFixed(2)}} cm³（${{rFeedM.toFixed(2)}} m）· 纤维 ${{fFeedM.toFixed(2)}} m`
+            : `设计预估：树脂 ${{volCm3.toFixed(2)}} cm³（${{rFeedM.toFixed(2)}} m）· 不含纤维`;
+        }} catch (err) {{
+          if (seq !== hcEstimateSeq) return;
+          if (bar) bar.classList.remove('isWarn');
+          hcEstimateEl.title = '';
+          hcEstimateEl.className = 'honeycombEstimateValue error';
+          hcEstimateEl.textContent = '预估失败：' + err.message;
+        }}
+      }}, 260);
+    }}
+    async function requestConformalDesignPreview() {{
+      const seq = ++hcPreviewSeq;
+      const btn = document.getElementById('hcPreviewDesignBtn');
+      const oldLabel = btn ? btn.textContent : '';
+      if (btn) {{ btn.disabled = true; btn.textContent = '生成预览…'; }}
+      try {{
+        const res = await fetch('/api/conformal-design-preview', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{
+            params: collectHoneycombDesignerParams(),
+            fiber_enabled: conformalFiberEnabled.checked,
+          }}),
+        }});
+        const data = await res.json();
+        if (seq !== hcPreviewSeq) return;
+        if (!res.ok || !data.ok) throw new Error(data.error || '设计预览失败');
+        previewData = data.preview;
+        layersEl.textContent = String(data.summary?.layer_count || previewData.layers?.length || 0);
+        outputNameEl.textContent = '蜂窝设计实时预览';
+        executedInfillPatternEl.textContent = honeycombDesignLabel();
+        updateMaterialUsageKPI(previewData);
+        updatePreviewLineWidthValue();
+        configureViewer();
+        drawPreview();
+        if (hcEstimateEl && data.material_estimate) {{
+          const bar = document.getElementById('hcMaterialEstimateBar');
+          if (bar) bar.classList.remove('isWarn');
+          hcEstimateEl.title = '';
+          const volCm3 = Number(data.material_estimate.R?.volume_mm3 || 0) / 1000;
+          const rFeedM = Number(data.material_estimate.R?.feed_mm || 0) / 1000;
+          const fFeedM = Number(data.material_estimate.F?.feed_mm || 0) / 1000;
+          hcEstimateEl.className = 'honeycombEstimateValue';
+          hcEstimateEl.textContent = conformalFiberEnabled.checked
+            ? `设计预估：树脂 ${{volCm3.toFixed(2)}} cm³（${{rFeedM.toFixed(2)}} m）· 纤维 ${{fFeedM.toFixed(2)}} m`
+            : `设计预估：树脂 ${{volCm3.toFixed(2)}} cm³（${{rFeedM.toFixed(2)}} m）· 不含纤维`;
+        }}
+        statusEl.className = 'status ok';
+        statusEl.textContent = '已更新主预览窗格：' + honeycombDesignLabel() + '（可直接左键旋转、滚轮缩放、切换层）。';
+      }} catch (err) {{
+        if (seq !== hcPreviewSeq) return;
+        statusEl.className = 'status error';
+        statusEl.textContent = '蜂窝设计预览失败：' + err.message;
+      }} finally {{
+        if (btn) {{ btn.disabled = false; btn.textContent = oldLabel; }}
+      }}
+    }}
+    function triggerHoneycombJsonDownload(endpoint) {{
+      const params = new URLSearchParams(collectHoneycombDesignerParams());
+      window.location.href = endpoint + '?' + params.toString();
+    }}
+    if (hcForm) {{
+      syncHoneycombControls();
+      restoreHoneycombState();
+      hcForm.addEventListener('input', (event) => {{
+        if (event.target?.id === 'transition_step_count') {{
+          const p = document.getElementById('transition_step_policy');
+          if (p) p.value = 'manual';
+        }}
+        syncHoneycombControls();
+        saveHoneycombState();
+        scheduleHoneycombEstimate();
+      }});
+      hcForm.addEventListener('change', (event) => {{
+        if (event.target?.id === 'transition_step_count') {{
+          const p = document.getElementById('transition_step_policy');
+          if (p) p.value = 'manual';
+        }}
+        syncHoneycombControls();
+        saveHoneycombState();
+        scheduleHoneycombEstimate();
+      }});
+    }}
+    if (honeycombDisclosure) {{
+      honeycombDisclosure.addEventListener('toggle', () => {{
+        if (honeycombDisclosure.open) scheduleHoneycombEstimate();
+      }});
+    }}
+    conformalFiberEnabled.addEventListener('change', () => scheduleHoneycombEstimate());
+    document.getElementById('restoreAutomaticTransition')?.addEventListener('click', () => {{
+      syncHoneycombControls({{ restoreAuto: true }});
+      saveHoneycombState();
+      scheduleHoneycombEstimate();
+    }});
+    document.getElementById('applyTensilePreset')?.addEventListener('click', () => {{
+      document.getElementById('surface_parameter_mode').value = 'tensile_centered_wave_count';
+      document.getElementById('curvature_x_enabled').checked = true;
+      document.getElementById('curvature_y_enabled').checked = true;
+      document.getElementById('amplitude_mm').value = '1.5';
+      document.getElementById('wave_count_x').value = '2.5';
+      document.getElementById('wave_count_y').value = '0.5';
+      syncHoneycombControls();
+      saveHoneycombState();
+      scheduleHoneycombEstimate();
+    }});
+    document.getElementById('hcPreviewDesignBtn')?.addEventListener('click', requestConformalDesignPreview);
+    document.getElementById('hcExportConformalJson')?.addEventListener('click', () => triggerHoneycombJsonDownload('/api/export-conformal-lattice-config'));
+    document.getElementById('hcExportPlanarJson')?.addEventListener('click', () => triggerHoneycombJsonDownload('/api/export-planar-lattice-config'));
+    document.getElementById('hcExportSolidJson')?.addEventListener('click', () => triggerHoneycombJsonDownload('/api/export-solid-double-sine-config'));
+    document.getElementById('hcResetDefaults')?.addEventListener('click', () => {{
+      applyHoneycombStateObj(hcDefaults);
+      syncHoneycombControls({{ restoreAuto: true }});
+      saveHoneycombState();
+      scheduleHoneycombEstimate();
+    }});
+    if (clearConformalSpecButton) {{
+      clearConformalSpecButton.addEventListener('click', () => {{
+        selectedConformalSpec = null;
+        selectedSolidExperiment = false;
+        clearConformalSpecButton.hidden = true;
+        const fiberFieldset = document.getElementById('honeycombFiberStrategy');
+        if (fiberFieldset) fiberFieldset.hidden = false;
+        if (conformalDebugExportButton) conformalDebugExportButton.hidden = false;
+        conformalSpecResult.className = 'surfaceCollisionResult';
+        conformalSpecResult.textContent = '';
+        statusEl.className = 'status';
+        statusEl.textContent = '已切回右侧「蜂窝共形设计」参数。';
+      }});
+    }}
+
+    function syncFullViewportLayout() {{
+      requestAnimationFrame(() => drawPreview());
+    }}
+    window.addEventListener('resize', syncFullViewportLayout);
+    if (document.fonts && document.fonts.ready) {{
+      document.fonts.ready.then(syncFullViewportLayout);
+    }}
+    syncFullViewportLayout();
   </script>
 </body>
 </html>"""

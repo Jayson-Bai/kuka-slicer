@@ -1181,13 +1181,214 @@ def surface_preview_html() -> str:
     @media (max-width: 1180px) { .controlGrid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .partParameterGrid, .surfaceParameterGrid { grid-template-columns: repeat(3, minmax(0, 1fr)); } .bendingParameterGrid, .transitionParameterGrid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .surfaceParameterGrid .surfaceModeField { grid-column: span 2; } .bendingParameterGrid .inspectionToggle { grid-column: span 2; } .previewChrome { grid-template-columns: 1fr; gap: 8px; } .actionBar { align-items: stretch; flex-direction: column; } .actionHeading { justify-content: space-between; width: 100%; } .exportActions { width: 100%; margin-left: 0; } .exportActions button { flex: 1; min-width: 0; } }
     @media (max-width: 760px) { main { padding: 12px; } header { margin-bottom: 10px; } .controlGrid, .previewToolbar { grid-template-columns: 1fr; } .exportActions { flex-direction: column; } .exportActions button, .solidExperimentExport button { width: 100%; } .previewToolbar .field { grid-template-columns: minmax(110px, 1fr) minmax(150px, 1.4fr); } canvas { height: 360px; } }
     @media (max-width: 480px) { .field, .previewToolbar .field, .parameterGrid { grid-template-columns: 1fr; } .partParameterGrid .variantField, .surfaceParameterGrid .surfaceModeField, .bendingParameterGrid .inspectionToggle, .transitionParameterGrid details.advanced { grid-column: 1 / -1 !important; } input[type="checkbox"] { justify-self: start; } canvas { height: 340px; } }
+
+    /* ===== 蜂窝设计器极简美学与悬停提示优化层 ===== */
+    html, body { overflow-x: clip; background: #f1f5f9; }
+    main { max-width: 1560px; padding: 10px clamp(14px, 1.5vw, 22px) 16px; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+    h1 { font-size: 19px; font-weight: 700; color: #0f172a; letter-spacing: -0.015em; }
+    .headerMetaChip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border: 1px solid #dbe4f0; border-radius: 999px; background: #ffffff; color: #64748b; font-size: 11.5px; white-space: nowrap; }
+    .workspace { gap: 8px; }
+    .panel { border-color: #e2e8f0; border-radius: 10px; box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04); }
+    .controls { display: flex; flex-direction: column; gap: 8px; }
+    .controls .controlGrid { grid-template-columns: minmax(270px, 1.05fr) minmax(350px, 1.32fr) minmax(265px, .95fr) minmax(280px, 1.02fr); gap: 8px; }
+    .controls .controlGroup { padding: 10px 12px; }
+    .groupHeading { min-height: 22px; margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1px solid #edf2f7; }
+    .controlGroup h2, .preview h2 { font-size: 13.5px; font-weight: 700; color: #0f172a; }
+    .controls .parameterGrid { gap: 6px 8px; }
+    .controls .bendingParameterGrid { grid-template-columns: repeat(2, minmax(0, 1fr)); align-content: start; flex: 0 1 auto; }
+    .controls .transitionParameterGrid { grid-template-columns: repeat(2, minmax(0, 1fr)); align-content: start; }
+    .controls .partParameterGrid { grid-template-columns: repeat(3, minmax(0, 1fr)); align-content: start; }
+    .controls .surfaceParameterGrid { grid-template-columns: repeat(4, minmax(0, 1fr)); align-content: start; }
+    .controls label { font-size: 11.5px; font-weight: 600; color: #475569; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .controls label[data-tip] { cursor: help; text-decoration: underline dotted rgba(100, 116, 139, 0.55); text-underline-offset: 2px; }
+    .controls input:not([type="checkbox"]), .controls select, .previewToolbar select {
+      height: 31px;
+      min-height: 31px;
+      padding: 4px 8px;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      font-size: 12.5px;
+      background: #ffffff;
+      color: #0f172a;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .controls input:not([type="checkbox"]):hover, .controls select:hover, .previewToolbar select:hover { border-color: #94a3b8; }
+    .controls input[type="checkbox"] { accent-color: #126fd1; cursor: pointer; }
+    .inlineSwitchField {
+      grid-column: 1 / -1;
+      display: flex !important;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-height: 30px;
+      margin-top: 2px !important;
+      padding: 4px 9px;
+      border: 1px solid #e2e8f0;
+      border-radius: 6px;
+      background: #f8fafc;
+    }
+    .inlineSwitchField label { margin: 0; font-size: 12px; color: #334155; cursor: pointer; }
+    .axisCheckField {
+      display: flex !important;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      height: 31px;
+      padding: 0 8px;
+      border: 1px solid #e2e8f0;
+      border-radius: 6px;
+      background: #f8fafc;
+    }
+    .axisCheckField label { margin: 0; font-size: 11.5px; color: #334155; cursor: pointer; }
+    .controls .bendingParameterGrid .inspectionToggle {
+      grid-column: span 1;
+      min-height: 31px;
+      height: 31px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 9px;
+      border-radius: 6px;
+      border-color: #dbe4f0;
+      background: #f8fafc;
+    }
+    .controls button { min-height: 31px; height: 31px; padding: 4px 10px; border-radius: 6px; font-size: 12.5px; white-space: nowrap; }
+    .controls button.secondary { margin-top: 0; border: 1px solid #cfe0f3; background: #f0f7ff; color: #0b5da9; }
+    .controls button.secondary:hover { background: #e1effe; }
+    .controls button.headingAction { min-height: 22px; height: 22px; padding: 0 8px; font-size: 11.5px; }
+    .controls button.helpTip, .previewHead button.helpTip { width: 22px; height: 22px; min-height: 22px; font-size: 11.5px; font-weight: 700; border-color: #cbd9e9; background: #f8fafc; color: #3b6998; }
+    .controls .transitionParameterGrid details.advanced { grid-column: 1 / -1; margin-top: 2px; padding-top: 4px; border-top: 1px dashed #e2e8f0; font-size: 12px; }
+    .controls .transitionParameterGrid details.advanced summary { font-size: 12px; color: #475569; }
+    .controls .transitionParameterGrid details.advanced .advancedBody { padding-top: 6px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    /* 精简单行导出条 */
+    .controls .actionBar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 12px;
+      padding: 7px 12px;
+      background: #ffffff;
+    }
+    .controls .actionHeading { gap: 6px; }
+    .controls .actionHeading h2 { font-size: 13px; color: #0f172a; }
+    .controls .exportActions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: 0; }
+    .controls .exportActions button { min-width: 0; padding: 4px 12px; }
+    .controls .solidExperimentExport {
+      display: flex;
+      flex: 0 1 auto;
+      flex-wrap: nowrap;
+      align-items: center;
+      gap: 7px;
+      margin-left: auto;
+      padding-top: 0;
+      padding-left: 12px;
+      border-top: 0;
+      border-left: 1px solid #e2e8f0;
+    }
+    .controls .solidExperimentExport .field { display: flex; align-items: center; gap: 6px; margin: 0; }
+    .controls .solidExperimentExport .field input { width: 58px; }
+    .controls .solidExperimentExport button { min-width: 0; padding: 4px 11px; }
+    /* 精简单行材料用量仪表条（悬停显示理论说明） */
+    .controls .materialBar {
+      position: relative;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 14px;
+      margin-top: 0;
+      padding: 7px 12px;
+      background: linear-gradient(90deg, #f4f9ff 0%, #f8fafc 100%);
+      border-color: #d6e4f3;
+    }
+    .controls .materialHeading { display: flex; align-items: center; gap: 10px; flex: 0 0 auto; }
+    .controls .materialHeading h2 { font-size: 13px; color: #0f172a; }
+    .controls .materialSegmented { border-color: #cbd5e1; border-radius: 6px; }
+    .controls .materialSegmented button { min-width: 58px; min-height: 26px; height: 26px; padding: 2px 10px; font-size: 12px; }
+    .controls .materialToggle { font-size: 12px; font-weight: 600; color: #334155; cursor: pointer; }
+    .controls .materialValue { margin-top: 0; margin-left: auto; font-size: 13px; line-height: 1.35; color: #0f172a; text-align: right; cursor: help; }
+    .controls .materialNote { display: none; }
+    /* 预览面板与单行工具栏 */
+    .preview .previewChrome {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 14px;
+      padding: 7px 12px;
+    }
+    .preview .previewHead { gap: 7px; }
+    .preview .previewToolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 12px;
+      margin-left: auto;
+    }
+    .preview .previewToolbar .field { display: flex; align-items: center; gap: 6px; margin: 0; }
+    .preview .previewToolbar label { font-size: 11.5px; font-weight: 600; color: #475569; white-space: nowrap; }
+    .preview .previewToolbar select { width: auto; min-width: 126px; }
+    #previewMode { min-width: 190px; }
+    .preview canvas { height: clamp(390px, 50vh, 560px); border-radius: 0 0 10px 10px; }
+    /* 智能定位悬浮气泡（永不溢出视口） */
+    .tipBubble {
+      width: min(350px, calc(100vw - 24px));
+      max-height: min(64vh, 460px);
+      padding: 11px 13px;
+      border-color: #cbd5e1;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.98);
+      backdrop-filter: blur(8px);
+      box-shadow: 0 14px 34px rgba(15, 23, 42, 0.18);
+      font-size: 12px;
+      line-height: 1.55;
+      overflow-x: hidden;
+      pointer-events: auto;
+    }
+    .tipBubble .stat {
+      white-space: normal;
+      overflow-wrap: anywhere;
+      border-radius: 8px;
+      line-height: 1.4;
+    }
+    .floatingFieldTip {
+      position: fixed;
+      z-index: 90;
+      max-width: min(320px, calc(100vw - 24px));
+      padding: 7px 10px;
+      border-radius: 7px;
+      background: rgba(15, 23, 42, 0.94);
+      color: #f8fafc;
+      font-size: 12px;
+      line-height: 1.5;
+      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.22);
+      pointer-events: none;
+      opacity: 0;
+      transform: translateY(3px);
+      transition: opacity 110ms ease, transform 110ms ease;
+    }
+    .floatingFieldTip.visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+    @media (max-width: 1260px) {
+      .controls .controlGrid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .controls .solidExperimentExport { margin-left: 0; padding-left: 0; border-left: 0; padding-top: 6px; border-top: 1px solid #e2e8f0; width: 100%; }
+      .controls .materialValue { margin-left: 0; text-align: left; }
+    }
+    @media (max-width: 760px) {
+      .controls .controlGrid { grid-template-columns: 1fr; }
+      .preview .previewToolbar { margin-left: 0; }
+    }
   </style>
 </head>
 <body>
   <main>
-    <header>
+    <header title="在矩形实体上定义双正弦共形曲面与六边形格栅；可独立选择拉伸或弯曲试件版本，导出 JSON 后回到主切片器生成路径与送入 Core。">
       <h1>蜂窝网格共形设计器</h1>
-      <p>在矩形实体上定义双正弦共形曲面与六边形格栅；可独立选择拉伸或弯曲试件版本，导出 JSON 后回到主切片器生成路径与送入 Core。</p>
+      <span class="headerMetaChip" data-tip="所有参数说明与实时统计均已收纳：将鼠标悬停在参数名称或卡片右上角 i 图标上即可查看详情。">悬停参数或 i 查看详情</span>
     </header>
     <section class="workspace">
       <form class="controls" id="surfaceForm">
@@ -1205,21 +1406,21 @@ def surface_preview_html() -> str:
                 <strong>蜂窝与连续路径</strong>
                 <span class="tipText">连续路径蜂窝：边长控制孔洞尺寸，蜂窝相位控制孔洞相对加载线的位置。弯曲基准将母板沿 X 平移 −Px/4，使跨中加载线穿过斜边中点；Px=3a+4/√3 mm。300 × 300 mm 母板先移相，再按工作区裁剪。</span>
                 <span class="tipText">红线为 2 mm 连续纤维的中心线预览；黄色为孔洞参考，绿色点为起点、深红点为终点。边界允许出现截断六边形，但路径不会穿入外轮廓。</span>
+                <span class="tipText" id="outerContourFiberHint">外轮廓纤维默认关闭。勾选后，曲面预览显示红色外轮廓纤维线；主 UI 开启连续纤维时，每个含纤维层先打印一条独立闭合矩形纤维路径，再打印原有内部路径。</span>
                 <div class="designSummary" id="latticeDesignSummary" aria-live="polite"></div>
                 <div class="designSummary" id="latticeLengthSummary" aria-live="polite">连续路径总长将在曲面预览更新后显示。</div>
               </div>
             </div>
           </div>
           <div class="parameterGrid partParameterGrid">
-            <div class="field"><label for="part_length_mm">长度 X（mm）</label><input id="part_length_mm" type="number" min="0.001" step="1" value="150"></div>
-            <div class="field"><label for="part_width_mm">宽度 Y（mm）</label><input id="part_width_mm" type="number" min="0.001" step="1" value="60"></div>
-            <div class="field"><label for="part_height_mm">目标厚度（mm）</label><input id="part_height_mm" type="number" min="0.001" step="0.1" value="8" aria-describedby="fiberAwareHeightHint"></div>
-            <div class="field variantField"><label for="specimen_variant">试件版本</label><select id="specimen_variant" aria-describedby="gripLengthHint"><option value="tensile">拉伸版</option><option value="bending" selected>弯曲版</option></select></div>
-            <div class="field" id="gripEndLengthField"><label for="grip_end_length_mm">夹持区 X（mm）</label><input id="grip_end_length_mm" type="number" min="0.001" step="0.5" value="25" aria-describedby="gripLengthHint"></div>
-            <div class="field baseCellField"><label for="base_cell_size_mm">六边形边长（mm）</label><input id="base_cell_size_mm" type="number" min="0.001" step="0.01" value="10"></div>
-            <div class="field"><label for="print_outer_contour_fiber">打印外轮廓纤维</label><input id="print_outer_contour_fiber" type="checkbox" aria-describedby="outerContourFiberHint"></div>
+            <div class="field"><label for="part_length_mm" data-tip="零件沿 X 方向总长度（mm），曲面波长与波数按完整 X 长度计算。">长度 X (mm)</label><input id="part_length_mm" type="number" min="0.001" step="1" value="150"></div>
+            <div class="field"><label for="part_width_mm" data-tip="零件沿 Y 方向总宽度（mm），曲面波长与波数按完整 Y 宽度计算。">宽度 Y (mm)</label><input id="part_width_mm" type="number" min="0.001" step="1" value="60"></div>
+            <div class="field"><label for="part_height_mm" data-tip="期望最终物理厚度（mm）。固定树脂层栈，最终按主界面的实际树脂层高取最近整层数。">厚度 (mm)</label><input id="part_height_mm" type="number" min="0.001" step="0.1" value="8" aria-describedby="fiberAwareHeightHint"></div>
+            <div class="field variantField"><label for="specimen_variant" data-tip="弯曲版：全长连续蜂窝工作段；拉伸版：两端带实心夹持区与分隔墙。">试件版本</label><select id="specimen_variant" aria-describedby="gripLengthHint"><option value="tensile">拉伸版</option><option value="bending" selected>弯曲版</option></select></div>
+            <div class="field" id="gripEndLengthField"><label for="grip_end_length_mm" data-tip="拉伸版每端实心夹持区长度（mm），中央蜂窝区 = 总长 − 2 × 夹持区。">夹持区 (mm)</label><input id="grip_end_length_mm" type="number" min="0.001" step="0.5" value="25" aria-describedby="gripLengthHint"></div>
+            <div class="field baseCellField"><label for="base_cell_size_mm" data-tip="正六边形孔洞参考边长 a（mm），连续纤维丝束按 2 mm 宽度贴壁生成。">六边形边长 (mm)</label><input id="base_cell_size_mm" type="number" min="0.001" step="0.01" value="10"></div>
+            <div class="field inlineSwitchField"><label for="print_outer_contour_fiber" data-tip="默认关闭。勾选后每个含纤维层先沿矩形外轮廓打印一圈闭合连续纤维，并在动态树脂挤出中同步扣减该处纤维占位。">打印外轮廓纤维</label><input id="print_outer_contour_fiber" type="checkbox" aria-describedby="outerContourFiberHint"></div>
           </div>
-          <p class="designSummary" id="outerContourFiberHint">默认关闭。勾选后，曲面预览显示红色外轮廓纤维线；主 UI 开启连续纤维时，每个含纤维层先打印一条独立闭合矩形纤维路径，再打印原有内部路径。</p>
           <!-- Kept only so the still-supported legacy JSON form remains readable while
                the new continuous-course topology is preview-only. -->
           <div hidden aria-hidden="true">
@@ -1251,20 +1452,20 @@ def surface_preview_html() -> str:
             </div>
           </div>
           <div class="parameterGrid surfaceParameterGrid">
-            <div class="field"><label for="curvature_x_enabled">X 向曲率</label><input id="curvature_x_enabled" type="checkbox" checked></div>
-            <div class="field"><label for="curvature_y_enabled">Y 向曲率</label><input id="curvature_y_enabled" type="checkbox" checked></div>
-            <div class="field surfaceModeField"><label for="surface_parameter_mode">参数策略</label><select id="surface_parameter_mode"><option value="tensile_centered_wave_count" selected>中心对称波数</option><option value="manual_wavelength_phase">手动波长/相位</option></select></div>
-            <div class="field"><label for="amplitude_mm">幅值 A</label><input id="amplitude_mm" type="number" step="0.01" value="1.5"></div>
-            <div class="field"><label for="z_reference_mm">Z 基准</label><input id="z_reference_mm" type="number" step="0.01" value="0"></div>
+            <div class="field axisCheckField"><label for="curvature_x_enabled" data-tip="启用沿 X 方向的正弦起伏；X/Y 均关闭时自动切换为平面蜂窝模式。">X 曲率</label><input id="curvature_x_enabled" type="checkbox" checked></div>
+            <div class="field axisCheckField"><label for="curvature_y_enabled" data-tip="启用沿 Y 方向的正弦起伏；仅开单向为单正弦曲面，双开为双正弦曲面。">Y 曲率</label><input id="curvature_y_enabled" type="checkbox" checked></div>
+            <div class="field surfaceModeField"><label for="surface_parameter_mode" data-tip="中心对称波数：自动换算波长与相位使中心正峰、边界归零；手动波长/相位：直接指定 λ 与 φ。">参数策略</label><select id="surface_parameter_mode"><option value="tensile_centered_wave_count" selected>中心对称波数</option><option value="manual_wavelength_phase">手动波长/相位</option></select></div>
+            <div class="field"><label for="amplitude_mm" data-tip="正弦曲面半波幅值 A（mm），完整波峰到波谷总落差为 2A。">幅值 A</label><input id="amplitude_mm" type="number" step="0.01" value="1.5"></div>
+            <div class="field"><label for="z_reference_mm" data-tip="曲面高度场基准偏移 Z_ref（mm），通常保持 0。">Z 基准</label><input id="z_reference_mm" type="number" step="0.01" value="0"></div>
           <div id="tensileWaveFields">
-            <div class="field"><label for="wave_count_x">X 向波数 nx</label><input id="wave_count_x" type="number" min="0.5" step="1" value="2.5"></div>
-            <div class="field"><label for="wave_count_y">Y 向波数 ny</label><input id="wave_count_y" type="number" min="0.5" step="1" value="0.5"></div>
+            <div class="field"><label for="wave_count_x" data-tip="沿 X 全长的半整数波数（如 0.5、1.5、2.5），自动保证中心为波峰、边界归零。">X 波数 nx</label><input id="wave_count_x" type="number" min="0.5" step="1" value="2.5"></div>
+            <div class="field"><label for="wave_count_y" data-tip="沿 Y 全宽的半整数波数（如 0.5、1.5），自动保证中心为波峰、边界归零。">Y 波数 ny</label><input id="wave_count_y" type="number" min="0.5" step="1" value="0.5"></div>
           </div>
           <div id="manualSurfaceFields" hidden>
-            <div class="field"><label for="wavelength_x_mm">X 波长 λx（mm）</label><input id="wavelength_x_mm" type="number" min="0.001" step="0.1" value="100"></div>
-            <div class="field"><label for="wavelength_y_mm">Y 波长 λy（mm）</label><input id="wavelength_y_mm" type="number" min="0.001" step="0.1" value="66.667"></div>
-            <div class="field"><label for="phase_x_pi">X 相位 φx（π）</label><input id="phase_x_pi" type="number" step="0.25" value="1" aria-describedby="phasePiHint"></div>
-            <div class="field"><label for="phase_y_pi">Y 相位 φy（π）</label><input id="phase_y_pi" type="number" step="0.25" value="1" aria-describedby="phasePiHint"></div>
+            <div class="field"><label for="wavelength_x_mm" data-tip="X 向空间波长 λx（mm）。">X 波长 λx</label><input id="wavelength_x_mm" type="number" min="0.001" step="0.1" value="100"></div>
+            <div class="field"><label for="wavelength_y_mm" data-tip="Y 向空间波长 λy（mm）。">Y 波长 λy</label><input id="wavelength_y_mm" type="number" min="0.001" step="0.1" value="66.667"></div>
+            <div class="field"><label for="phase_x_pi" data-tip="X 相位 φx（以 π 为单位，1 表示 π，0.5 表示 π/2）。">X 相位 (π)</label><input id="phase_x_pi" type="number" step="0.25" value="1" aria-describedby="phasePiHint"></div>
+            <div class="field"><label for="phase_y_pi" data-tip="Y 相位 φy（以 π 为单位，1 表示 π，0.5 表示 π/2）。">Y 相位 (π)</label><input id="phase_y_pi" type="number" step="0.25" value="1" aria-describedby="phasePiHint"></div>
           </div>
           </div>
         </section>
@@ -1283,14 +1484,14 @@ def surface_preview_html() -> str:
           </div>
         <div class="parameterGrid bendingParameterGrid">
           <div id="bendingFixtureFields" hidden>
-            <div class="field"><label for="continuous_course_phase">蜂窝相位</label><select id="continuous_course_phase" aria-describedby="bendingFixtureHint"><option value="bending_zigzag_midline" selected>斜边中点加载</option><option value="centered">原居中相位</option></select></div>
-            <div class="field bendingSpanField"><label for="bending_span_preview_mm">跨度（mm）</label><input id="bending_span_preview_mm" type="number" min="0.001" step="any" value="96.92820323027551" aria-describedby="bendingFixtureHint bendingFixtureSummary"></div>
-            <button type="button" class="secondary compactAction" id="restoreBendingSpanPreview">匹配当前蜂窝 3Px</button>
+            <div class="field"><label for="continuous_course_phase" data-tip="控制蜂窝胞元相对跨中加载线的相位；斜边中点加载使跨中落在斜壁中点，曲面相位保持不变。">蜂窝相位</label><select id="continuous_course_phase" aria-describedby="bendingFixtureHint"><option value="bending_zigzag_midline" selected>斜边中点</option><option value="centered">居中相位</option></select></div>
+            <div class="field bendingSpanField"><label for="bending_span_preview_mm" data-tip="三点弯曲下支承跨度预览线（mm），仅作夹具参考，不改变打印路径。">跨度 (mm)</label><input id="bending_span_preview_mm" type="number" min="0.001" step="any" value="96.92820323027551" aria-describedby="bendingFixtureHint bendingFixtureSummary"></div>
+            <button type="button" class="secondary compactAction" id="restoreBendingSpanPreview" data-tip="将弯曲支承跨度重置为当前蜂窝周期 3Px，使左右支点接触对称。">匹配 3Px</button>
           </div>
-          <div class="field inspectionToggle"><label for="inspection_enabled">显示检验点</label><input id="inspection_enabled" type="checkbox"></div>
+          <div class="field inspectionToggle"><label for="inspection_enabled" data-tip="勾选后可在画布与统计气泡中检查任意 (X, Y) 点的高度 H、坡度与平均曲率。">检验点</label><input id="inspection_enabled" type="checkbox"></div>
           <div id="inspectionPointFields" hidden>
-            <div class="field"><label for="check_x_mm">检验点 X（mm）</label><input id="check_x_mm" type="number" min="0" step="0.1" value="75" aria-describedby="checkPointHint"></div>
-            <div class="field"><label for="check_y_mm">检验点 Y（mm）</label><input id="check_y_mm" type="number" min="0" step="0.1" value="30" aria-describedby="checkPointHint"></div>
+            <div class="field"><label for="check_x_mm" data-tip="曲面局部检验点 X 坐标（mm）。">检验 X (mm)</label><input id="check_x_mm" type="number" min="0" step="0.1" value="75" aria-describedby="checkPointHint"></div>
+            <div class="field"><label for="check_y_mm" data-tip="曲面局部检验点 Y 坐标（mm）。">检验 Y (mm)</label><input id="check_y_mm" type="number" min="0" step="0.1" value="30" aria-describedby="checkPointHint"></div>
           </div>
         </div>
         </section>
@@ -1309,11 +1510,11 @@ def surface_preview_html() -> str:
             </div>
           </div>
         <div class="parameterGrid transitionParameterGrid">
-          <div class="field"><label for="surface_start_layer">起始曲率层</label><input id="surface_start_layer" type="number" min="2" step="1" value="2"></div>
-          <div class="field"><label for="transition_step_count">完整曲率步数</label><input id="transition_step_count" type="number" min="1" step="1" value="6" aria-describedby="transitionStepHint"></div>
-          <div class="field"><label for="layer_transition">渐变曲线</label><select id="layer_transition"><option value="linear" selected>线性等步长（层高最均匀）</option><option value="smoothstep">Smoothstep 平滑（历史兼容）</option></select></div>
+          <div class="field"><label for="surface_start_layer" data-tip="首个出现非零曲率的物理层号（从 1 起算）。填 2 表示底面第 1 层与顶层全平，第 2 层起均匀过渡。">起始曲率层</label><input id="surface_start_layer" type="number" min="2" step="1" value="2"></div>
+          <div class="field"><label for="transition_step_count" data-tip="从 α=0 平层过渡到 α=1 满曲率层所用的层间步数；步数越多，过渡区局部层高越均匀。">完整曲率步数</label><input id="transition_step_count" type="number" min="1" step="1" value="6" aria-describedby="transitionStepHint"></div>
+          <div class="field"><label for="layer_transition" data-tip="线性等步长：过渡区每层增量 Δα 恒定，局部层高最均匀（推荐）；Smoothstep 平滑：S 型缓入缓出（兼容旧配置）。">渐变曲线</label><select id="layer_transition"><option value="linear" selected>线性等步长</option><option value="smoothstep">Smoothstep 平滑</option></select></div>
           <input id="transition_step_policy" type="hidden" value="auto_to_midplane">
-          <button type="button" class="secondary compactAction" id="restoreAutomaticTransition">恢复自动步数</button>
+          <button type="button" class="secondary compactAction" id="restoreAutomaticTransition" data-tip="恢复按总层数与起始曲率层自动计算对称中面过渡步数。">恢复自动步数</button>
           <details class="advanced">
             <summary>高级参数</summary>
             <div class="advancedBody parameterGrid">
@@ -1335,30 +1536,31 @@ def surface_preview_html() -> str:
               <div class="tipBubble" id="exportGroupHelp" role="tooltip">
                 <strong>导出用途</strong>
                 <span class="tipText">曲面 JSON 包含双正弦参数；平面 JSON 只保留当前零件尺寸、分区和蜂窝路径/形状样式。两者都可直接导入主切片器，并复用同一套树脂、可选纤维及 Core 工艺参数。</span>
+                <strong>实心双正弦实验说明</strong>
+                <div class="designSummary" id="solidExperimentHint" role="status" aria-live="polite">仅使用当前 X/Y 矩形尺寸、双向曲面参数和树脂总层数；必须同时启用 X/Y 曲率。无蜂窝、夹持区、目标厚度或设计器参考层高。层序为 N 层树脂 → 纤维 → 一层满曲率覆盖树脂 → 第二条纤维（两次 CUT）。导入主界面后按 Core 工艺层高生成实心往返路径；本页画布仍为蜂窝/曲面参考，实际路径请在主界面查看最终 Core NPZ 预览。</div>
               </div>
             </div>
           </div>
           <div class="exportActions">
-            <button type="button" id="exportConformalConfig">导出连续路径 JSON</button>
-            <button type="button" class="secondary" id="exportPlanarConfig">导出平面蜂窝结构 JSON</button>
-            <button type="button" class="secondary" id="reset">恢复示例参数</button>
+            <button type="button" data-tip="导出包含双正弦曲面与蜂窝参数的连续路径设计 JSON，供主切片器导入。" id="exportConformalConfig">导出连续路径 JSON</button>
+            <button type="button" class="secondary" data-tip="导出同尺寸平面蜂窝对照件 JSON（不含曲面变形），供主切片器导入。" id="exportPlanarConfig">导出平面蜂窝结构 JSON</button>
+            <button type="button" class="secondary" data-tip="将本页全部几何、曲面与层间过渡参数恢复为弯曲基准默认值。" id="reset">恢复示例参数</button>
           </div>
           <div class="solidExperimentExport">
-            <div class="field"><label for="resin_layer_count">实心实验树脂总层数</label><input id="resin_layer_count" type="number" min="6" step="1" value="10" aria-describedby="solidExperimentHint"></div>
-            <button type="button" class="secondary" id="exportSolidDoubleSine">导出实心双正弦实验 JSON</button>
-            <p class="designSummary" id="solidExperimentHint" role="status" aria-live="polite">仅使用当前 X/Y 矩形尺寸、双向曲面参数和树脂总层数；必须同时启用 X/Y 曲率。无蜂窝、夹持区、目标厚度或设计器参考层高。层序为 N 层树脂 → 纤维 → 一层满曲率覆盖树脂 → 第二条纤维（两次 CUT）。导入主界面后按 Core 工艺层高生成实心往返路径；本页画布仍为蜂窝/曲面参考，实际路径请在主界面查看最终 Core NPZ 预览。</p>
+            <div class="field"><label for="resin_layer_count" data-tip="实心双正弦单向验证件的树脂总层数（需同时开启 X/Y 曲率；详细层序见左侧导出说明 i）。">实心层数</label><input id="resin_layer_count" type="number" min="6" step="1" value="10" aria-describedby="solidExperimentHint"></div>
+            <button type="button" class="secondary" data-tip="仅使用 X/Y 尺寸、双向曲面参数与实心层数导出双正弦实心实验 JSON（悬停左侧 i 查看层序细则）。" id="exportSolidDoubleSine">导出实心双正弦实验 JSON</button>
           </div>
         </section>
         <section class="panel materialBar" id="materialBar">
           <div class="materialHeading">
-            <h2>材料用量</h2>
+            <h2 data-tip="按动态局部层厚与纤维占位扣减实时估算本体理论耗材（不含裙边、预挤出、回抽及切丝损耗）。">材料用量</h2>
             <div class="materialSegmented" role="group" aria-label="材料计算构型">
-              <button type="button" id="materialKindPlanar" class="active">平面件</button>
-              <button type="button" id="materialKindConformal">曲面件</button>
+              <button type="button" id="materialKindPlanar">平面件</button>
+              <button type="button" id="materialKindConformal" class="active">曲面件</button>
             </div>
-            <label class="materialToggle"><input id="material_fiber_enabled" type="checkbox" checked> 包含纤维层</label>
+            <label class="materialToggle" data-tip="切换是否包含连续纤维层及对应树脂占位扣减。"><input id="material_fiber_enabled" type="checkbox" checked> 含纤维</label>
           </div>
-          <div id="materialEstimate" class="materialValue" role="status" aria-live="polite" aria-atomic="true">用料计算准备中…</div>
+          <div id="materialEstimate" class="materialValue" role="status" aria-live="polite" aria-atomic="true" data-tip="按动态局部层厚与纤维占位扣减实时理论估算（仅零件本体，不含裙边、预挤出、回抽及切丝损耗）。">用料计算准备中…</div>
           <p class="materialNote">按路径长度实时理论计算（树脂=长度×2 mm 宽×层高×倍率；纤维=长度×倍率），不对齐 NPZ。仅零件本体，不含裙边、预挤出、回抽及切丝损耗。</p>
         </section>
       </form>
@@ -1378,9 +1580,9 @@ def surface_preview_html() -> str:
             </div>
           </div>
           <div class="previewToolbar">
-            <div class="field"><label for="previewMode">预览模式</label><select id="previewMode"><option value="surface" selected>α=1 完整曲率层（物理 Z）</option><option value="solid_xz">实体层叠 / XZ 剖面</option></select></div>
-            <div class="field"><label for="surfaceZScale">三维视觉 Z 放大</label><select id="surfaceZScale"><option value="1">真实比例 ×1</option><option value="3">形态观察 ×3</option><option value="5" selected>形态观察 ×5</option><option value="10">形态观察 ×10</option></select></div>
-            <div class="field"><label for="sectionZScale">XZ 剖面视觉 Z 放大</label><select id="sectionZScale"><option value="1">真实比例 ×1</option><option value="3" selected>辅助观察 ×3</option><option value="5">辅助观察 ×5</option></select></div>
+            <div class="field"><label for="previewMode" data-tip="切换完整曲率层三维蜂窝预览与 XZ 对称层叠剖面预览。">模式</label><select id="previewMode"><option value="surface" selected>α=1 完整曲率层（物理 Z）</option><option value="solid_xz">实体层叠 / XZ 剖面</option></select></div>
+            <div class="field"><label for="surfaceZScale" data-tip="仅放大画布三维 Z 视觉比例便于观察起伏形态，不影响实际导出尺寸。">3D Z 放大</label><select id="surfaceZScale"><option value="1">真实 ×1</option><option value="3">观察 ×3</option><option value="5" selected>观察 ×5</option><option value="10">观察 ×10</option></select></div>
+            <div class="field"><label for="sectionZScale" data-tip="仅放大 XZ 剖面图的 Z 视觉比例便于观察层间过渡，不影响实际导出尺寸。">剖面 Z 放大</label><select id="sectionZScale"><option value="1">真实 ×1</option><option value="3" selected>观察 ×3</option><option value="5">观察 ×5</option></select></div>
           </div>
         </div>
         <canvas id="canvas" aria-label="蜂窝承载曲面预览"></canvas>
@@ -3124,13 +3326,11 @@ def surface_preview_html() -> str:
     function syncMaterialKindButtons() {
       const planar = document.getElementById('materialKindPlanar');
       const conformal = document.getElementById('materialKindConformal');
-      const conformalActive = !planar.classList.contains('active');
       const xInput = document.getElementById('curvature_x_enabled');
       const yInput = document.getElementById('curvature_y_enabled');
-      xInput.checked = !conformalActive;
-      yInput.checked = !conformalActive;
-      planar.classList.toggle('active', !conformalActive);
-      conformal.classList.toggle('active', conformalActive);
+      const isConformal = Boolean(xInput.checked || yInput.checked);
+      planar.classList.toggle('active', !isConformal);
+      conformal.classList.toggle('active', isConformal);
     }
     async function refreshMaterialEstimate() {
       if (materialBusy) return;
@@ -3140,9 +3340,16 @@ def surface_preview_html() -> str:
       const element = document.getElementById('materialEstimate');
       try {
         const query = conformalParameters();
-        const conformal = !document.getElementById('materialKindPlanar').classList.contains('active');
-        query.set('curvature_x_enabled', String(!conformal));
-        query.set('curvature_y_enabled', String(!conformal));
+        const conformal = document.getElementById('materialKindConformal').classList.contains('active');
+        if (!conformal) {
+          query.set('curvature_x_enabled', 'false');
+          query.set('curvature_y_enabled', 'false');
+        } else {
+          const xChecked = document.getElementById('curvature_x_enabled').checked;
+          const yChecked = document.getElementById('curvature_y_enabled').checked;
+          query.set('curvature_x_enabled', String(xChecked || !yChecked));
+          query.set('curvature_y_enabled', String(yChecked || !xChecked));
+        }
         query.set('material_fiber_enabled', String(document.getElementById('material_fiber_enabled').checked));
         const response = await fetch(`/api/material-estimate?${query.toString()}`);
         const result = await response.json();
@@ -3413,10 +3620,13 @@ def surface_preview_html() -> str:
       const layers = Number(layerInput.value);
       layerInput.setAttribute('aria-invalid', String(!Number.isInteger(layers) || layers < 1));
       if (!axesActive || !Number.isInteger(layers) || layers < 1) {
-        hint.className = 'designSummary error';
-        hint.textContent = !axesActive
+        const errMsg = !axesActive
           ? '实心双正弦实验要求同时启用 X/Y 曲率；请先勾选两个方向。'
           : '树脂总层数必须是大于等于 1 的整数。';
+        hint.className = 'designSummary error';
+        hint.textContent = errMsg;
+        statusEl.className = 'status error';
+        statusEl.textContent = errMsg;
         (axesActive ? layerInput : document.getElementById(
           document.getElementById('curvature_x_enabled').checked ? 'curvature_y_enabled' : 'curvature_x_enabled'
         )).focus();
@@ -3481,6 +3691,7 @@ def surface_preview_html() -> str:
       });
       document.getElementById('align_load_line').checked = false;
       syncSurfaceParameterControls();
+      syncMaterialKindButtons();
       syncTransitionStepInput({ restoreAutomatic: true });
       syncSpecimenVariantControls();
       syncInspectionPointControls();
@@ -3510,6 +3721,84 @@ def surface_preview_html() -> str:
       updateBendingFixtureSummary();
       refresh();
     }
+    function installSmartTooltips() {
+      const pad = 12;
+      const positionBubble = (wrap) => {
+        const btn = wrap.querySelector('.helpTip');
+        const bubble = wrap.querySelector('.tipBubble');
+        if (!btn || !bubble) return;
+        bubble.style.position = 'fixed';
+        bubble.style.right = 'auto';
+        bubble.style.bottom = 'auto';
+        const btnRect = btn.getBoundingClientRect();
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const bRect = bubble.getBoundingClientRect();
+        const bw = bRect.width || Math.min(350, vw - pad * 2);
+        const bh = bRect.height || 220;
+        let left = btnRect.right - bw;
+        if (left < pad) left = btnRect.left;
+        if (left + bw > vw - pad) left = vw - bw - pad;
+        left = Math.max(pad, left);
+        let top = btnRect.bottom + 8;
+        if (top + bh > vh - pad && btnRect.top - bh - 8 >= pad) {
+          top = btnRect.top - bh - 8;
+        } else if (top + bh > vh - pad) {
+          top = Math.max(pad, vh - bh - pad);
+        }
+        bubble.style.left = `${Math.round(left)}px`;
+        bubble.style.top = `${Math.round(top)}px`;
+      };
+      document.querySelectorAll('.helpTipWrap').forEach((wrap) => {
+        wrap.addEventListener('mouseenter', () => positionBubble(wrap));
+        wrap.addEventListener('focusin', () => positionBubble(wrap));
+      });
+
+      const fieldTip = document.createElement('div');
+      fieldTip.id = 'floatingFieldTip';
+      fieldTip.className = 'floatingFieldTip';
+      document.body.appendChild(fieldTip);
+      let activeTarget = null;
+      const showFieldTip = (target) => {
+        const text = target?.getAttribute('data-tip');
+        if (!text) return;
+        activeTarget = target;
+        fieldTip.textContent = text;
+        fieldTip.classList.add('visible');
+        const rect = target.getBoundingClientRect();
+        const tRect = fieldTip.getBoundingClientRect();
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        let left = rect.left + (rect.width - tRect.width) * 0.5;
+        left = Math.max(pad, Math.min(left, vw - tRect.width - pad));
+        let top = rect.top - tRect.height - 8;
+        if (top < pad) top = rect.bottom + 8;
+        if (top + tRect.height > vh - pad) top = Math.max(pad, vh - tRect.height - pad);
+        fieldTip.style.left = `${Math.round(left)}px`;
+        fieldTip.style.top = `${Math.round(top)}px`;
+      };
+      const hideFieldTip = () => {
+        activeTarget = null;
+        fieldTip.classList.remove('visible');
+      };
+      document.addEventListener('mouseover', (event) => {
+        const target = event.target?.closest?.('[data-tip]');
+        if (target) showFieldTip(target);
+        else if (activeTarget) hideFieldTip();
+      });
+      document.addEventListener('mouseout', (event) => {
+        if (!activeTarget) return;
+        const related = event.relatedTarget?.closest?.('[data-tip]');
+        if (related !== activeTarget) hideFieldTip();
+      });
+      document.addEventListener('focusin', (event) => {
+        const target = event.target?.closest?.('[data-tip]');
+        if (target) showFieldTip(target);
+      });
+      document.addEventListener('focusout', hideFieldTip);
+      window.addEventListener('scroll', hideFieldTip, { passive: true });
+    }
+    installSmartTooltips();
     initialiseDesigner();
   </script>
 </body>
