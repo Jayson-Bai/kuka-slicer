@@ -40,6 +40,50 @@ from .polynomial_interpolator import (
 _DEFAULT_SAMPLE_GLOBAL_CURVE_ITER = sample_global_curve_iter
 from .rsi_timing import RsiTimingAccumulator
 from .resin_coasting import ResinCoasting, validate_coasting_distance
+from .z_safety import validate_z_safety_arrays, validate_z_safety_npz
+
+
+def _command_print_max_z(cmd) -> Optional[float]:
+    """Return the maximum raw Z of a spatial PRINT/PRINT_FIT command, or None."""
+    if isinstance(cmd, MoveCommand):
+        if cmd.is_pure_state_change or cmd.type not in ("PRINT", "PRINT_FIT"):
+            return None
+        return max(float(cmd.start_pos.z), float(cmd.pos.z))
+    if isinstance(cmd, GlobalCurveCommand):
+        if cmd.type not in ("PRINT", "PRINT_FIT"):
+            return None
+        zs = [float(cmd.start_pos.z)]
+        zs.extend(float(cp.z) for cp in cmd.control_points)
+        return max(zs)
+    return None
+
+
+def _compute_post_cut_tool_change_safe_lift(
+    start_z: float,
+    printed_max_ref_z: Optional[float],
+    resin_z_offset: float,
+    tool_offset_z: float,
+    safe_lift_mm: float,
+) -> float:
+    """Compute extra Z lift when switching fiber -> resin directly after CUT.
+
+    Preserves the CUT high pose without stacking a redundant second lift when it
+    already clears the highest printed surface by ``safe_lift_mm`` for both the
+    departing fiber head and incoming resin head, while topping up the exact
+    shortfall on curved valleys, smaller ``cut_lift_mm``, or negative Z offsets.
+    """
+    safe_lift = max(0.0, float(safe_lift_mm))
+    ref_max_z = (
+        float(start_z) - float(tool_offset_z)
+        if printed_max_ref_z is None
+        else float(printed_max_ref_z) + float(resin_z_offset)
+    )
+    target_z = max(
+        float(start_z),
+        ref_max_z + safe_lift,
+        ref_max_z + float(tool_offset_z) + safe_lift,
+    )
+    return max(0.0, target_z - float(start_z))
 
 
 @dataclass(slots=True)
@@ -403,6 +447,9 @@ def export_npz(
     resin_layer_last_coast_distance_mm: float | None = None,
     _compress_npz: bool = True,
     _timing_target_layer: int | None = None,
+    _initial_printed_max_z: float | None = None,
+    _initial_at_cut_lifted: bool = False,
+    _validate_z_safety: bool = True,
 ) -> dict:
     """
     导出 npz（分片）.
@@ -567,12 +614,19 @@ def export_npz(
     }]
     injection_block_by_command_index = {}
     scan_tool = int(initial_tool_id)
+    scan_printed_max_z: Optional[float] = (
+        None if _initial_printed_max_z is None else float(_initial_printed_max_z)
+    )
+    scan_at_cut_lifted = bool(_initial_at_cut_lifted)
     for command_index, command in enumerate(parsed_commands):
         if isinstance(command, ToolChangeCommand):
             mapped_tool = _map_gcode_tool(command.tool)
             if mapped_tool != scan_tool:
                 block_id = len(injection_blocks) + 1
-                injection_blocks.append({
+                after_fiber_cut = (
+                    scan_tool == 1 and mapped_tool == 2 and scan_at_cut_lifted
+                )
+                block_entry = {
                     "id": block_id,
                     "kind": "tool_change",
                     "command_index": command_index,
@@ -592,9 +646,15 @@ def export_npz(
                         "tool_offset",
                         "tool_change_safe_lift_mm",
                     ],
-                })
+                }
+                if after_fiber_cut:
+                    block_entry["after_fiber_cut"] = True
+                    if scan_printed_max_z is not None:
+                        block_entry["printed_max_ref_z"] = float(scan_printed_max_z)
+                injection_blocks.append(block_entry)
                 injection_block_by_command_index[command_index] = block_id
                 scan_tool = mapped_tool
+                scan_at_cut_lifted = False
             continue
         if isinstance(command, MCommand) and command.code.upper() == "CUT":
             if _mcommand_to_event(command, scan_tool) is not None:
@@ -615,6 +675,22 @@ def export_npz(
                     ],
                 })
                 injection_block_by_command_index[command_index] = block_id
+                if scan_tool == 1:
+                    scan_at_cut_lifted = True
+            continue
+        cmd_print_z = _command_print_max_z(command)
+        if cmd_print_z is not None:
+            scan_printed_max_z = (
+                cmd_print_z
+                if scan_printed_max_z is None
+                else max(scan_printed_max_z, cmd_print_z)
+            )
+            scan_at_cut_lifted = False
+        elif (
+            (isinstance(command, MoveCommand) and not command.is_pure_state_change)
+            or isinstance(command, GlobalCurveCommand)
+        ):
+            scan_at_cut_lifted = False
 
     zero_machine_calibration = (
         all(abs(float(value)) <= 1e-12 for value in tool_offset)
@@ -858,7 +934,7 @@ def export_npz(
             else:
                 self._chunks[container_idx]["path_end_flag"][offset] = 1
 
-        def flush(self):
+        def flush(self, *, is_final_flush: bool = False):
             if self._row_count == 0:
                 return
             t0 = time.perf_counter()
@@ -879,6 +955,23 @@ def export_npz(
                     key: np.concatenate([chunk[key] for chunk in chunks])
                     for key in self._ROW_COL_KEYS
                 }
+
+            if (
+                _validate_z_safety
+                and not split_by_layer_type
+                and is_final_flush
+                and self.part == 0
+            ):
+                validate_z_safety_arrays(
+                    merged,
+                    move_type_vocab={v: k for k, v in move_type_map.items()},
+                    event_type_vocab={v: k for k, v in event_type_map.items()},
+                    role_vocab={v: k for k, v in injection_role_map.items()},
+                    manifest=core_injection_manifest,
+                    tool_offset=tool_offset,
+                    resin_z_print_compensation_mm=resin_z_print_compensation_mm,
+                    tool_change_safe_lift_mm=tool_change_safe_lift_mm,
+                )
 
             archive_payload = {
                 "seq": merged["seq"],
@@ -925,7 +1018,44 @@ def export_npz(
             timings["write_s"] += time.perf_counter() - t0
 
         def finalize(self):
-            self.flush()
+            self.flush(is_final_flush=True)
+            if (
+                _validate_z_safety
+                and not split_by_layer_type
+                and self.wrote_any
+                and self.part > 1
+            ):
+                part_paths = [
+                    f"{self.base_path}_part{part_idx:04d}.npz"
+                    for part_idx in range(self.part)
+                ]
+                merged_parts: dict[str, list[np.ndarray]] = {
+                    key: [] for key in self._ROW_COL_KEYS
+                }
+                for part_path in part_paths:
+                    with np.load(part_path, allow_pickle=False) as part_data:
+                        for key in self._ROW_COL_KEYS:
+                            merged_parts[key].append(part_data[key].copy())
+                combined = {
+                    key: np.concatenate(vals)
+                    for key, vals in merged_parts.items()
+                }
+                try:
+                    validate_z_safety_arrays(
+                        combined,
+                        move_type_vocab={v: k for k, v in move_type_map.items()},
+                        event_type_vocab={v: k for k, v in event_type_map.items()},
+                        role_vocab={v: k for k, v in injection_role_map.items()},
+                        manifest=core_injection_manifest,
+                        tool_offset=tool_offset,
+                        resin_z_print_compensation_mm=resin_z_print_compensation_mm,
+                        tool_change_safe_lift_mm=tool_change_safe_lift_mm,
+                    )
+                except Exception:
+                    for part_path in part_paths:
+                        if os.path.exists(part_path):
+                            os.remove(part_path)
+                    raise
             if self.wrote_any and self.part == 1:
                 only_part = f"{self.base_path}_part0000.npz"
                 final_path = f"{self.base_path}.npz"
@@ -2754,9 +2884,16 @@ def export_npz(
     if not delay_resin_z_compensation:
         _append_resin_z_print_compensation(0, 0)
 
+    printed_max_ref_z: Optional[float] = (
+        None if _initial_printed_max_z is None else float(_initial_printed_max_z)
+    )
+    at_cut_lifted_pose: bool = bool(_initial_at_cut_lifted)
+
     for idx, cmd in enumerate(parsed_commands):
         if progress_callback and total_cmds > 0 and idx % 200 == 0:
             progress_callback(idx / total_cmds)
+
+        raw_print_max_z = _command_print_max_z(cmd)
 
         # ---- 偏置补偿：对 Tool 1 的所有轨迹应用坐标偏置 ----
         ox = oy = oz = 0.0
@@ -2821,6 +2958,15 @@ def export_npz(
                             last_row.a, last_row.b, last_row.c,
                         )
                         safe_lift = max(0.0, float(tool_change_safe_lift_mm))
+                        effective_safe_lift = safe_lift
+                        if current_tool == 1 and mapped_tool == 2 and at_cut_lifted_pose:
+                            effective_safe_lift = _compute_post_cut_tool_change_safe_lift(
+                                start_p.z,
+                                printed_max_ref_z,
+                                resin_z_offset,
+                                float(tool_offset[2]),
+                                safe_lift,
+                            )
                         sign = 1.0 if mapped_tool == 1 else -1.0
                         horizontal_p = Position(
                             last_row.x + sign * float(tool_offset[0]),
@@ -2863,11 +3009,11 @@ def export_npz(
                                 injection_block_id=injection_block_id,
                                 injection_role=injection_role_map["tool_change_pre"],
                             )
-                        if safe_lift > 1e-9:
+                        if effective_safe_lift > 1e-9:
                             lifted_p = Position(
                                 horizontal_p.x,
                                 horizontal_p.y,
-                                horizontal_p.z + safe_lift,
+                                horizontal_p.z + effective_safe_lift,
                                 horizontal_p.a,
                                 horizontal_p.b,
                                 horizontal_p.c,
@@ -2896,6 +3042,7 @@ def export_npz(
                             )
 
                     current_tool = mapped_tool
+                    at_cut_lifted_pose = False
                     _emit_event(_PendingEvent(
                         event_type="tool_change_cf" if mapped_tool == 1 else "tool_change_resin",
                         payload=str(mapped_tool),
@@ -2949,6 +3096,8 @@ def export_npz(
                         _append_cut_sequence(cmd, cmd.layer, cmd.subtype, occ, idx)
                     finally:
                         in_cut_sequence = False
+                    if current_tool == 1 and _mcommand_to_event(cmd, current_tool) is not None:
+                        at_cut_lifted_pose = True
                 else:
                     ev = _mcommand_to_event(cmd, current_tool)
                     if ev:
@@ -2971,6 +3120,13 @@ def export_npz(
         if isinstance(cmd, MoveCommand):
             if cmd.is_pure_state_change:
                 continue
+            at_cut_lifted_pose = False
+            if raw_print_max_z is not None:
+                printed_max_ref_z = (
+                    raw_print_max_z
+                    if printed_max_ref_z is None
+                    else max(printed_max_ref_z, raw_print_max_z)
+                )
             if (
                 pending_tool_change_bridge is not None
                 and last_pose is not None
@@ -3073,6 +3229,13 @@ def export_npz(
 
         if isinstance(cmd, GlobalCurveCommand):
             # 如果上游已提供曲线，先冲掉当前 Move 段，再直接采样
+            at_cut_lifted_pose = False
+            if raw_print_max_z is not None:
+                printed_max_ref_z = (
+                    raw_print_max_z
+                    if printed_max_ref_z is None
+                    else max(printed_max_ref_z, raw_print_max_z)
+                )
             flush_moves()
             layer = getattr(cmd, "layer", 0)
             subtype = getattr(cmd, "subtype", "UNKNOWN")

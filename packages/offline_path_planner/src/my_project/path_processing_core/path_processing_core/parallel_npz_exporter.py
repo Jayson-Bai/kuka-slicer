@@ -25,11 +25,20 @@ import numpy as np
 
 from .npz_exporter import (
     _CUT_FIRMWARE_TIME_S,
+    _command_print_max_z,
     _map_gcode_tool,
+    _mcommand_to_event,
     _save_npz_compressed_fast,
     export_npz,
 )
-from .types import MCommand, MoveCommand, ResetECommand, ToolChangeCommand
+from .types import (
+    GlobalCurveCommand,
+    MCommand,
+    MoveCommand,
+    ResetECommand,
+    ToolChangeCommand,
+)
+from .z_safety import _decode_vocab, validate_z_safety_arrays
 
 
 _ROW_FIELDS = (
@@ -312,6 +321,45 @@ def _tool_before_indices(parsed_commands, initial_tool_id: int) -> dict[int, int
     return values
 
 
+def _cut_safety_state_before_indices(
+    parsed_commands,
+    initial_tool_id: int,
+) -> tuple[dict[int, float | None], dict[int, bool]]:
+    """Precompute ``(printed_max_ref_z, at_cut_lifted)`` before each command index."""
+    current_tool = int(initial_tool_id)
+    printed_max_z: float | None = None
+    at_cut_lifted = False
+    max_z_before: dict[int, float | None] = {}
+    at_cut_before: dict[int, bool] = {}
+    for index, command in enumerate(parsed_commands):
+        max_z_before[index] = printed_max_z
+        at_cut_before[index] = at_cut_lifted
+        if isinstance(command, ToolChangeCommand):
+            mapped = _map_gcode_tool(command.tool)
+            if mapped != current_tool:
+                current_tool = mapped
+                at_cut_lifted = False
+            continue
+        if isinstance(command, MCommand) and command.code.upper() == "CUT":
+            if _mcommand_to_event(command, current_tool) is not None and current_tool == 1:
+                at_cut_lifted = True
+            continue
+        cmd_print_z = _command_print_max_z(command)
+        if cmd_print_z is not None:
+            printed_max_z = (
+                cmd_print_z
+                if printed_max_z is None
+                else max(printed_max_z, cmd_print_z)
+            )
+            at_cut_lifted = False
+        elif (
+            (isinstance(command, MoveCommand) and not command.is_pure_state_change)
+            or isinstance(command, GlobalCurveCommand)
+        ):
+            at_cut_lifted = False
+    return max_z_before, at_cut_before
+
+
 def _read_manifest(path: Path) -> dict[str, Any]:
     with np.load(path, allow_pickle=False) as data:
         return json.loads(str(data["core_injection_manifest"].item()))
@@ -465,12 +513,17 @@ def export_npz_parallel_by_layer(
     initial_tool_id = int(export_kwargs.get("initial_tool_id", 2))
     tools = _initial_tools(chunks, initial_tool_id)
     tools_before_command = _tool_before_indices(parsed_commands, initial_tool_id)
+    printed_max_before_command, at_cut_before_command = (
+        _cut_safety_state_before_indices(parsed_commands, initial_tool_id)
+    )
+    validate_z_safety = bool(export_kwargs.get("_validate_z_safety", True))
     worker_kwargs = dict(export_kwargs)
     worker_kwargs.pop("progress_callback", None)
     worker_kwargs["chunk_size"] = max(1_000_000, int(worker_kwargs.get("chunk_size", 100_000)))
     worker_kwargs["split_by_layer_type"] = False
     worker_kwargs["plot_layer_xy"] = False
     worker_kwargs["_compress_npz"] = False
+    worker_kwargs["_validate_z_safety"] = False
 
     payloads = []
     for index, ((layer, start, _end, commands), tool) in enumerate(zip(chunks, tools)):
@@ -490,6 +543,8 @@ def export_npz_parallel_by_layer(
         kwargs = dict(worker_kwargs)
         kwargs["initial_tool_id"] = worker_tool
         kwargs["_timing_target_layer"] = int(layer)
+        kwargs["_initial_printed_max_z"] = printed_max_before_command.get(worker_start)
+        kwargs["_initial_at_cut_lifted"] = at_cut_before_command.get(worker_start, False)
         payloads.append((
             worker_start,
             layer,
@@ -712,6 +767,29 @@ def export_npz_parallel_by_layer(
             clock_before_row[1:] = planned_exact[:-1]
         clock = float(planned_exact[-1]) if total_rows else 0.0
         arrays["planned_time_s"] = planned_exact.astype(np.float32)
+
+        if validate_z_safety:
+            validate_z_safety_arrays(
+                arrays,
+                move_type_vocab=_decode_vocab(
+                    vocabs["move_type_vocab_keys"],
+                    vocabs["move_type_vocab_vals"],
+                ),
+                event_type_vocab=_decode_vocab(
+                    vocabs["event_type_vocab_keys"],
+                    vocabs["event_type_vocab_vals"],
+                ),
+                role_vocab=_decode_vocab(
+                    vocabs["core_injection_role_vocab_keys"],
+                    vocabs["core_injection_role_vocab_vals"],
+                ),
+                manifest=manifest,
+                tool_offset=tool_offset,
+                resin_z_print_compensation_mm=resin_z,
+                tool_change_safe_lift_mm=float(
+                    export_kwargs.get("tool_change_safe_lift_mm", 20.0)
+                ),
+            )
 
         write_started = time.perf_counter()
         _save_npz_compressed_fast(

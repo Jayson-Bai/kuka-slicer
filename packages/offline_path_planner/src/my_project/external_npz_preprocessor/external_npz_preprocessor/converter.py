@@ -124,6 +124,7 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
             source_travel_mode
             and layer.resin_paths
             and current_pose is not None
+            and current_tool == _RESIN_GCODE_TOOL
             and layer.index != first_layer_indexes.get("R")
         ):
             first_source_travel = _source_travel_for_resin_path(job, layer, 0)
@@ -134,7 +135,7 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
                     source_min_x=source_min_x,
                     source_min_y=source_min_y,
                 )
-                if abs(first_source_point.z - current_pose.z) > _EPS:
+                if first_source_point.z > current_pose.z + _EPS:
                     lift_target = Position(
                         x=current_pose.x,
                         y=current_pose.y,
@@ -153,12 +154,10 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
                         raw="external_npz_layer_lift",
                     )
                     current_pose = lift_target
-                # When fiber paths are present, the previous layer ends at the
-                # last fiber path rather than at the last resin path.  The
-                # source Prusa travel intentionally begins at the previous
-                # resin endpoint, so _append_source_travel_path() below adds
-                # the Core fallback bridge from the actual current pose to the
-                # source travel start before replaying the Prusa geometry.
+                # Only emit the pre-layer resin lift when the active head is
+                # already the resin head.  When returning from fiber after CUT,
+                # the tool change must occur directly from the CUT-lifted pose
+                # and bridge straight to the next resin path start.
         ordered_paths: list[MaterialPath] = []
         ordered_paths.extend(layer.resin_paths)
         ordered_paths.extend(layer.fiber_paths)
@@ -210,11 +209,15 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
                 and layer.index == first_layer_indexes.get("R")
                 and resin_path_number == 0
             )
+            switching_from_other_tool = (
+                current_tool is not None and current_tool != tool
+            )
             source_travel = (
                 _source_travel_for_resin_path(job, layer, resin_path_number)
                 if is_resin_source_path
                 and source_travel_mode
                 and not skip_prusa_initial_travel
+                and not switching_from_other_tool
                 else None
             )
             if is_fiber:
@@ -1004,9 +1007,9 @@ def _source_travel_for_resin_path(
     if not layer.travel_paths:
         return None
     motion_order = job.meta.get("motion_order", {})
-    records = motion_order.get(str(layer.index), []) if isinstance(motion_order, dict) else []
-    pending_travel: int | None = None
-    if isinstance(records, list):
+    records = motion_order.get(str(layer.index)) if isinstance(motion_order, dict) else None
+    if isinstance(records, list) and records:
+        pending_travel: int | None = None
         for record in records:
             if not isinstance(record, dict):
                 continue
@@ -1014,13 +1017,16 @@ def _source_travel_for_resin_path(
             index = record.get("index")
             if kind == "travel" and isinstance(index, int):
                 pending_travel = index
-            elif (
-                kind == "deposit"
-                and index == deposit_index
-                and pending_travel is not None
-                and 0 <= pending_travel < len(layer.travel_paths)
-            ):
-                return layer.travel_paths[pending_travel]
+            elif kind == "deposit":
+                if index == deposit_index:
+                    if (
+                        pending_travel is not None
+                        and 0 <= pending_travel < len(layer.travel_paths)
+                    ):
+                        return layer.travel_paths[pending_travel]
+                    return None
+                pending_travel = None
+        return None
     startup_count = _startup_travel_count(job) if layer.index == job.layers[0].index else 0
     fallback_index = deposit_index + startup_count
     if 0 <= fallback_index < len(layer.travel_paths):
