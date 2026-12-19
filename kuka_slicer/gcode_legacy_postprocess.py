@@ -43,7 +43,9 @@ def apply_legacy_resin_optimization(
     *,
     native_gcode: bytes | str | None = None,
     gcode_z_translation_mm: float = 0.0,
+    initial_start_xy=None,
     after_resin_layer_end_xy=None,
+    next_layer_exit_candidates=None,
 ):
     """Return a SourceJob with narrow, G-code-local resin cleanup applied.
 
@@ -113,7 +115,9 @@ def apply_legacy_resin_optimization(
             config,
             native_gcode=native_gcode,
             gcode_z_translation_mm=gcode_z_translation_mm,
+            initial_start_xy=initial_start_xy,
             after_resin_layer_end_xy=after_resin_layer_end_xy,
+            next_layer_exit_candidates=next_layer_exit_candidates,
         )
         zz_meta = working_job.meta.get("prusa_infill_zigzag_one_stroke")
         if isinstance(zz_meta, dict):
@@ -128,7 +132,9 @@ def apply_legacy_resin_optimization(
             working_job,
             planning_mesh,
             config,
+            initial_start_xy=initial_start_xy,
             after_resin_layer_end_xy=after_resin_layer_end_xy,
+            next_layer_exit_candidates=next_layer_exit_candidates,
         )
 
     updated_layers = []
@@ -187,7 +193,9 @@ def apply_legacy_resin_optimization(
         result_job,
         planning_mesh,
         config,
+        initial_start_xy=initial_start_xy,
         after_resin_layer_end_xy=after_resin_layer_end_xy,
+        next_layer_exit_candidates=next_layer_exit_candidates,
     )
 
 

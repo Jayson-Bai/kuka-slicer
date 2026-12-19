@@ -49,7 +49,7 @@ _PRUSA_FILL_ANGLE_SCHEDULES = {
     "zigzag_vertical": [90.0],
     "zigzag_plus45": [45.0],
     "zigzag_minus45": [-45.0],
-    "isotropic": [45.0, 0.0, -45.0, 90.0],
+    "isotropic": [90.0, 45.0, -45.0, 0.0],
 }
 
 
@@ -57,7 +57,9 @@ def slice_mesh_to_job_with_prusa(
     mesh: Mesh,
     config: SliceConfig,
     *,
+    initial_start_xy=None,
     after_resin_layer_end_xy=None,
+    next_layer_exit_candidates=None,
 ) -> ExternalSourceJob:
     """Return complete Prusa material and travel paths for a resin part.
 
@@ -141,7 +143,11 @@ def slice_mesh_to_job_with_prusa(
         xy_size_compensation=float(config.prusa_geometry.xy_size_compensation),
         elephant_foot_compensation=float(config.prusa_geometry.elephant_foot_compensation),
         avoid_crossing_max_detour=float(config.prusa_geometry.avoid_crossing_max_detour),
-        seam_position=config.prusa_geometry.seam_position,
+        seam_position=(
+            "nearest"
+            if config.prusa_geometry.min_travel
+            else config.prusa_geometry.seam_position
+        ),
         **native_options,
     )
 
@@ -232,7 +238,9 @@ def slice_mesh_to_job_with_prusa(
                 job,
                 oriented_mesh,
                 config,
+                initial_start_xy=initial_start_xy,
                 after_resin_layer_end_xy=after_resin_layer_end_xy,
+                next_layer_exit_candidates=next_layer_exit_candidates,
             )
         job = filter_short_prusa_infill_external_job(
             job,
@@ -246,7 +254,9 @@ def slice_mesh_to_job_with_prusa(
             oriented_mesh,
             config,
             route_boundary_travels=True,
+            initial_start_xy=initial_start_xy,
             after_resin_layer_end_xy=after_resin_layer_end_xy,
+            next_layer_exit_candidates=next_layer_exit_candidates,
         )
     return job
 

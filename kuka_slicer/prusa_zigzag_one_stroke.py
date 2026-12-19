@@ -30,6 +30,7 @@ Topological guarantee:
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 import heapq
 import importlib
@@ -88,7 +89,7 @@ ZIGZAG_ONE_STROKE_PATTERNS = frozenset(
     }
 )
 
-_ISOTROPIC_ANGLES_DEG = (45.0, 0.0, -45.0, 90.0)
+_ISOTROPIC_ANGLES_DEG = (90.0, 45.0, -45.0, 0.0)
 _FIXED_ANGLES_DEG = {
     "zigzag_horizontal": 0.0,
     "zigzag_vertical": 90.0,
@@ -496,10 +497,15 @@ def _resolve_layer_widths(
 
     line_w = float(config.line_width)
     geom = config.prusa_geometry
-    # Native bridge explicitly aligns first_layer_extrusion_width with line_width;
-    # when inspecting older G-code with a narrower emitted width, gcode_hint below
-    # overrides each role to match the actually printed track width.
-    first_default_w = max(line_w, 1e-3)
+    # Native bridge keeps Prusa's 200% * first_layer_height first-layer
+    # smoothing width when match_first_layer_fill is enabled, and aligns
+    # first_layer_extrusion_width with line_width otherwise.  When inspecting
+    # G-code with a different emitted width, gcode_hint below still overrides
+    # each role to match the actually printed track width.
+    if geom.match_first_layer_fill:
+        first_default_w = max(2.0 * float(first_layer_height_mm), 1e-3)
+    else:
+        first_default_w = max(line_w, 1e-3)
     if is_first_part_layer:
         ext_w = float(first_default_w)
         perim_w = float(first_default_w)
@@ -956,31 +962,37 @@ class _BoundaryConnectorRouter:
         end_pt: tuple[float, float],
         anchor_loc: tuple[int, float, float] | None = None,
     ) -> float:
-        """Return boundary-aware entry travel cost from ``anchor_pt`` to ``end_pt``.
+        """Return true safe entry travel distance from ``anchor_pt`` to ``end_pt``.
 
-        Measuring the entry move on the same boundary-arc scale as interior
-        zero-E connectors (with a gentle preference against separate air-travel
-        detours) prevents the DP from making an ~80-130 mm crossing just to
-        save a few millimetres of safe boundary-following connector length.
+        Never inflates safe interior chords with boundary-arc heuristics so
+        minimum-travel planning always chooses the genuinely nearest entry.
         """
+
+        direct_d = math.hypot(end_pt[0] - anchor_pt[0], end_pt[1] - anchor_pt[1])
+        if direct_d <= _DEDUP_EPS_MM:
+            return 0.0
+        if self._prep_expanded.covers(LineString((anchor_pt, end_pt))):
+            return float(direct_d)
 
         r_anc, s_anc, d_anc = (
             anchor_loc if anchor_loc is not None else self.locate_with_distance(anchor_pt)
         )
+        # If anchor_pt sits slightly outside infill_domain (typical for the
+        # outer/inner contour), test whether the chord from its projection onto
+        # the infill ring to end_pt stays completely inside the infill polygon.
+        if d_anc <= max(6.0 * self._spacing, 8.0):
+            q_anc = self._rings[r_anc].point_at(s_anc)
+            if self._prep_expanded.covers(LineString((q_anc, end_pt))):
+                return float(direct_d)
+
         r_ep, s_ep = self._endpoint_proj.get(end_pt) or self._locate(end_pt)
         ring = self._rings[r_anc]
-        if (
-            r_ep == r_anc
-            and d_anc <= max(4.0 * self._spacing, 6.0)
-            and ring.length > 1e-9
-        ):
+        if r_ep == r_anc and ring.length > 1e-9:
             fwd = (s_ep - s_anc) % ring.length
             arc = min(fwd, ring.length - fwd)
-            return float(1.15 * (d_anc + arc))
-        return float(
-            _INTER_RING_BRIDGE_PENALTY
-            * math.hypot(end_pt[0] - anchor_pt[0], end_pt[1] - anchor_pt[1])
-        )
+            return float(d_anc + arc)
+        q_anc = self._rings[r_anc].point_at(s_anc)
+        return float(d_anc + self.route(q_anc, end_pt)[1])
 
     def _build_multi_ring_graph(self, endpoints: list[tuple[float, float]]) -> None:
         ring_stations: list[list[tuple[float, tuple[float, float], bool]]] = [
@@ -1743,6 +1755,7 @@ class _BoundarySealRing:
         s_start: float,
         *,
         omit_final_spur_return: bool = False,
+        end_anchor_candidates: Sequence[tuple[float, float]] | None = None,
     ) -> tuple[list[tuple[tuple[float, float], float]], float, float, int]:
         """Sweep CW or CCW from ``s_start`` covering all remaining voids/spurs cleanly."""
 
@@ -1793,7 +1806,17 @@ class _BoundarySealRing:
             if db > dist_bwd:
                 dist_bwd = db
 
-        go_fwd = dist_fwd <= dist_bwd
+        if end_anchor_candidates:
+            def _end_dist(pt_xy: tuple[float, float]) -> float:
+                return min(
+                    math.hypot(float(cx) - pt_xy[0], float(cy) - pt_xy[1])
+                    for cx, cy in end_anchor_candidates
+                )
+            end_fwd_pt = self.point_at((s0 + dist_fwd) % ring_len)
+            end_bwd_pt = self.point_at((s0 - dist_bwd) % ring_len)
+            go_fwd = (dist_fwd + _end_dist(end_fwd_pt)) <= (dist_bwd + _end_dist(end_bwd_pt))
+        else:
+            go_fwd = dist_fwd <= dist_bwd
         total_span = dist_fwd if go_fwd else dist_bwd
         raw_steps: list[tuple[tuple[float, float], float]] = []
         seal_pos_len = 0.0
@@ -2258,8 +2281,12 @@ def _optimize_pocket_sequence(
     pockets: list[_MonotonePocket],
     router: _BoundaryConnectorRouter,
     anchor_start_xy: tuple[float, float] | None,
+    *,
+    exit_candidates: Sequence[tuple[float, float]] | None = None,
+    exit_cost_fn=None,
+    forced_start: tuple[int, int] | None = None,
 ) -> list[tuple[int, int]]:
-    """Return ``[(pocket_idx, variant), ...]`` minimizing zero-E connector length."""
+    """Return ``[(pocket_idx, variant), ...]`` minimizing total travel + connectors."""
 
     n = len(pockets)
     if n == 0:
@@ -2277,12 +2304,33 @@ def _optimize_pocket_sequence(
     )
 
     def lead_cost(p_idx: int, v: int) -> float:
+        if forced_start is not None and (p_idx, v) != forced_start:
+            return float("inf")
         if anchor_start_xy is None:
             return 0.0
         return router.lead_distance(anchor_start_xy, ends[p_idx][v][0], anchor_loc)
 
+    def exit_cost(p_idx: int, v: int) -> float:
+        ex = ends[p_idx][v][1]
+        if exit_cost_fn is not None:
+            return float(exit_cost_fn(ex))
+        if not exit_candidates:
+            return 0.0
+        return min(
+            math.hypot(float(cx) - ex[0], float(cy) - ex[1])
+            for cx, cy in exit_candidates
+        )
+
     if n == 1:
-        best_v = min(range(4), key=lambda v: lead_cost(0, v))
+        best_v = min(range(4), key=lambda v: lead_cost(0, v) + exit_cost(0, v))
+        best_tot = lead_cost(0, best_v) + exit_cost(0, best_v)
+        # Break near-ties (< 1.0 mm) in favor of the closer entry point so
+        # we never jump across the entire part to shave fractions of a mm.
+        tied = [
+            v for v in range(4)
+            if (lead_cost(0, v) + exit_cost(0, v)) <= best_tot + 1.0
+        ]
+        best_v = min(tied, key=lambda v: (lead_cost(0, v), lead_cost(0, v) + exit_cost(0, v)))
         return [(0, best_v)]
 
     if n <= _EXACT_DP_MAX_POCKETS:
@@ -2311,7 +2359,10 @@ def _optimize_pocket_sequence(
         for i in range(n):
             mask = 1 << i
             for v in range(4):
-                dp[mask][(i, v)] = lead_cost(i, v)
+                lc = lead_cost(i, v)
+                if lc == inf:
+                    continue
+                dp[mask][(i, v)] = lc
                 parent[mask][(i, v)] = None
         for mask in range(1, full_mask):
             cur_states = dp[mask]
@@ -2331,7 +2382,10 @@ def _optimize_pocket_sequence(
                         if cand < nxt_states.get(key, inf):
                             nxt_states[key] = cand
                             nxt_parent[key] = (i, vi)
-        best_state = min(dp[full_mask], key=lambda state: dp[full_mask][state])
+        best_state = min(
+            dp[full_mask],
+            key=lambda state: dp[full_mask][state] + exit_cost(state[0], state[1]),
+        )
         seq: list[tuple[int, int]] = []
         mask = full_mask
         state: tuple[int, int] | None = best_state
@@ -2362,32 +2416,43 @@ def _optimize_pocket_sequence(
                         cur_back[vj] = vi
             prev_cost = cur_cost
             back.append(cur_back)
-        last_v = min(range(4), key=lambda v: prev_cost[v])
-        total = prev_cost[last_v]
+        last_v = min(range(4), key=lambda v: prev_cost[v] + exit_cost(order[-1], v))
+        total = prev_cost[last_v] + exit_cost(order[-1], last_v)
         chosen = [last_v]
         for cur_back in reversed(back):
             chosen.append(cur_back[chosen[-1]])
         chosen.reverse()
         return chosen, total
 
-    start_candidates = list(range(min(n, 8)))
-    if anchor_start_xy is not None:
-        by_lead = sorted(range(n), key=lambda i: min(lead_cost(i, v) for v in range(4)))
-        merged_starts: list[int] = []
-        for idx in (*by_lead[:4], *start_candidates):
-            if idx not in merged_starts:
-                merged_starts.append(idx)
-            if len(merged_starts) >= 8:
-                break
-        start_candidates = merged_starts
+    if forced_start is not None:
+        start_candidates = [forced_start[0]]
+    else:
+        start_candidates = list(range(min(n, 8)))
+        if anchor_start_xy is not None:
+            by_lead = sorted(range(n), key=lambda i: min(lead_cost(i, v) for v in range(4)))
+            merged_starts: list[int] = []
+            for idx in (*by_lead[:4], *start_candidates):
+                if idx not in merged_starts:
+                    merged_starts.append(idx)
+                if len(merged_starts) >= 8:
+                    break
+            start_candidates = merged_starts
 
-    best_order: list[int] = list(range(n))
+    best_order: list[int] = (
+        [forced_start[0]] + [i for i in range(n) if i != forced_start[0]]
+        if forced_start is not None
+        else list(range(n))
+    )
     best_vars, best_cost = best_variants_for_order(best_order)
     for start_i in start_candidates:
         remaining = set(range(n))
         remaining.remove(start_i)
         order = [start_i]
-        cur_v = min(range(4), key=lambda v: lead_cost(start_i, v))
+        cur_v = (
+            forced_start[1]
+            if forced_start is not None and start_i == forced_start[0]
+            else min(range(4), key=lambda v: lead_cost(start_i, v))
+        )
         cur_end = ends[start_i][cur_v][1]
         while remaining:
             nxt_i = -1
@@ -2411,10 +2476,11 @@ def _optimize_pocket_sequence(
     if n <= 48:
         improved = True
         passes = 0
+        start_i_lo = 1 if forced_start is not None else 0
         while improved and passes < 4:
             improved = False
             passes += 1
-            for i in range(n - 1):
+            for i in range(start_i_lo, n - 1):
                 for j in range(i + 2, n + 1):
                     cand_order = best_order[:i] + list(reversed(best_order[i:j])) + best_order[j:]
                     cand_vars, cand_cost = best_variants_for_order(cand_order)
@@ -2495,6 +2561,10 @@ def build_polygon_one_stroke_zigzag(
     start_e: float = 0.0,
     tolerance_mm: float = 5e-4,
     anchor_start_xy: tuple[float, float] | None = None,
+    anchor_end_candidates: Sequence[tuple[float, float]] | None = None,
+    exit_wipe_mm: float = 0.0,
+    exit_y_bounds: tuple[float, float] | None = None,
+    min_travel: bool = True,
     sub_regions: list[tuple[Polygon, float] | tuple[Polygon, float, bool]] | None = None,
     fit_solid_spacing: bool = False,
     fill_width_mm: float | None = None,
@@ -2607,9 +2677,13 @@ def build_polygon_one_stroke_zigzag(
         spacing_mm=float(spacing_mm),
     )
 
-    seal_plan: _BoundarySealPlan | None = None
-    if seal_boundary and not sub_regions:
-        eff_fill_w = float(fill_width_mm) if fill_width_mm is not None and fill_width_mm > 0.0 else float(spacing_mm)
+    rot_solid = None
+    rot_p_vol = None
+    rot_p_vis = None
+    rot_safe = None
+    eff_fill_w = float(fill_width_mm) if fill_width_mm is not None and fill_width_mm > 0.0 else float(spacing_mm)
+    use_seal = bool(seal_boundary and not sub_regions)
+    if use_seal:
         rot_solid = (
             affinity.rotate(solid_mask, -float(angle_deg), origin=origin)
             if solid_mask is not None and not solid_mask.is_empty
@@ -2630,163 +2704,413 @@ def build_polygon_one_stroke_zigzag(
             if safe_zone is not None and not safe_zone.is_empty
             else None
         )
-        seal_plan = _BoundarySealPlan(
-            rot_poly,
-            pockets,
-            fill_width_mm=eff_fill_w,
-            solid_spacing_mm=float(spacing_mm),
-            e_per_mm=e_per_mm,
-            rot_solid_mask=rot_solid,
-            rot_perim_vol_cov=rot_p_vol,
-            rot_perim_vis_cov=rot_p_vis,
-            rot_safe_zone=rot_safe,
-        )
 
     rot_anchor: tuple[float, float] | None = None
     if anchor_start_xy is not None:
         ra = affinity.rotate(Point(anchor_start_xy), -float(angle_deg), origin=origin)
         rot_anchor = (float(ra.x), float(ra.y))
 
-    sequence = _optimize_pocket_sequence(pockets, router, rot_anchor)
+    rot_end_candidates: list[tuple[float, float]] | None = None
+    if anchor_end_candidates:
+        rot_end_candidates = []
+        for cand_xy in anchor_end_candidates:
+            rc = affinity.rotate(Point((float(cand_xy[0]), float(cand_xy[1]))), -float(angle_deg), origin=origin)
+            rot_end_candidates.append((float(rc.x), float(rc.y)))
 
-    combined_xy: list[tuple[float, float]] = []
-    combined_e: list[float] = []
-    cur_e = float(start_e)
-    rate = 0.0 if e_per_mm is None else float(e_per_mm)
-    connector_count = 0
-    zero_e_length = 0.0
-    boundary_seal_len = 0.0
-    boundary_seal_e = 0.0
-    residual_spurs = 0
+    def _entry_dist(pt_xy: tuple[float, float]) -> float:
+        if rot_anchor is None:
+            return 0.0
+        return math.hypot(pt_xy[0] - rot_anchor[0], pt_xy[1] - rot_anchor[1])
 
-    def append_zero_e_route(target_pt: tuple[float, float]) -> None:
-        nonlocal connector_count, zero_e_length
-        gap_dist = math.hypot(
-            target_pt[0] - combined_xy[-1][0],
-            target_pt[1] - combined_xy[-1][1],
-        )
-        if gap_dist <= _DEDUP_EPS_MM:
-            return
-        conn_pts, _ = router.route(combined_xy[-1], target_pt)
-        if seal_plan is not None and len(conn_pts) >= 2:
-            raw_conn = [(q, 0.0) for q in conn_pts[1:]]
-            raw_conn.append((target_pt, 0.0))
-            compact_conn = _collapse_micro_steps(
-                combined_xy[-1], raw_conn, min_step_mm=_BOUNDARY_SEAL_MIN_EDGE_MM
+    def _exit_dist(pt_xy: tuple[float, float]) -> float:
+        if not anchor_end_candidates:
+            return 0.0
+        if exit_wipe_mm > 0.0 and exit_y_bounds is not None:
+            # Map back to part XY frame so Y-wipe direction matches Core converter.
+            rad_b = math.radians(float(angle_deg))
+            cos_b = math.cos(rad_b)
+            sin_b = math.sin(rad_b)
+            dx_b = pt_xy[0] - origin[0]
+            dy_b = pt_xy[1] - origin[1]
+            wx = origin[0] + dx_b * cos_b - dy_b * sin_b
+            wy = origin[1] + dx_b * sin_b + dy_b * cos_b
+            low_y, high_y = float(exit_y_bounds[0]), float(exit_y_bounds[1])
+            direction = -1.0 if abs(wy - low_y) < abs(high_y - wy) else 1.0
+            wy_after = wy + direction * float(exit_wipe_mm)
+            return min(
+                math.hypot(float(cx) - wx, float(cy) - wy_after)
+                for cx, cy in anchor_end_candidates
             )
-            conn_pts = [q for q, _ in compact_conn]
-        conn_len = 0.0
-        for q in conn_pts:
-            seg_d = math.hypot(q[0] - combined_xy[-1][0], q[1] - combined_xy[-1][1])
-            if seg_d > _DEDUP_EPS_MM:
-                combined_xy.append(q)
-                combined_e.append(cur_e)  # zero-E boundary connector
-                conn_len += seg_d
-        tail_d = math.hypot(
-            target_pt[0] - combined_xy[-1][0],
-            target_pt[1] - combined_xy[-1][1],
+        assert rot_end_candidates is not None
+        return min(math.hypot(cx - pt_xy[0], cy - pt_xy[1]) for cx, cy in rot_end_candidates)
+
+    def _collect_endpoints(cand_pockets: list[_MonotonePocket]) -> list[tuple[float, float]]:
+        eps: list[tuple[float, float]] = []
+        seen: set[tuple[float, float]] = set()
+        for pocket in cand_pockets:
+            for seg in (pocket.segments[0], pocket.segments[-1]):
+                for ep in ((seg.x0, seg.y), (seg.x1, seg.y)):
+                    if ep not in seen:
+                        seen.add(ep)
+                        eps.append(ep)
+        return eps
+
+    def _materialize_candidate(
+        cand_pockets: list[_MonotonePocket],
+        cand_router: _BoundaryConnectorRouter,
+        *,
+        forced_start: tuple[int, int] | None = None,
+    ) -> tuple[
+        list[tuple[float, float]],
+        list[float],
+        int,
+        int,
+        float,
+        float,
+        float,
+        int,
+        float,
+        float,
+    ] | None:
+        cand_seal: _BoundarySealPlan | None = None
+        if use_seal:
+            cand_seal = _BoundarySealPlan(
+                rot_poly,
+                cand_pockets,
+                fill_width_mm=eff_fill_w,
+                solid_spacing_mm=float(spacing_mm),
+                e_per_mm=e_per_mm,
+                rot_solid_mask=rot_solid,
+                rot_perim_vol_cov=rot_p_vol,
+                rot_perim_vis_cov=rot_p_vis,
+                rot_safe_zone=rot_safe,
+            )
+
+        sequence = _optimize_pocket_sequence(
+            cand_pockets,
+            cand_router,
+            rot_anchor,
+            exit_candidates=rot_end_candidates,
+            exit_cost_fn=(_exit_dist if anchor_end_candidates else None),
+            forced_start=forced_start,
         )
-        if tail_d > _DEDUP_EPS_MM:
-            combined_xy.append(target_pt)
-            combined_e.append(cur_e)
-            conn_len += tail_d
-        if conn_len > _DEDUP_EPS_MM:
-            connector_count += 1
-            zero_e_length += conn_len
 
-    for p_idx, variant in sequence:
-        pocket_rate = rate * float(pockets[p_idx].rate_scale)
-        p_start, pocket_steps = _materialize_pocket_variant(
-            pockets[p_idx],
-            variant,
-            router,
-            pocket_rate=pocket_rate,
-            seal_plan=seal_plan,
-        )
-        if p_start is None or not pocket_steps:
-            continue
-        if not combined_xy:
-            combined_xy.append(p_start)
-            combined_e.append(cur_e)
-        else:
-            append_zero_e_route(p_start)
-
-        for q, de in pocket_steps:
-            seg_d = math.hypot(q[0] - combined_xy[-1][0], q[1] - combined_xy[-1][1])
-            if seg_d <= _DEDUP_EPS_MM:
-                if de > 0.0 and len(combined_e) >= 2:
-                    cur_e += float(de)
-                    combined_e[-1] = cur_e
-                continue
-            cur_e += max(0.0, float(de))
-            combined_xy.append(q)
-            combined_e.append(cur_e)
-
-    # Closing ironing-style boundary seal pass across all rings with remaining void.
-    if seal_plan is not None and combined_xy and seal_plan.has_pending():
+        c_xy: list[tuple[float, float]] = []
+        c_e: list[float] = []
+        cur_e = float(start_e)
+        rate = 0.0 if e_per_mm is None else float(e_per_mm)
+        conn_cnt = 0
+        ze_len = 0.0
+        b_seal_len = 0.0
+        b_seal_e = 0.0
+        r_spurs = 0
         ring_tol = max(0.05 * float(spacing_mm), 0.02)
-        swept_rings: set[int] = set()
-        while True:
-            pending = [idx for idx in seal_plan.pending_ring_indices() if idx not in swept_rings]
-            if not pending:
-                break
-            cur_pt = combined_xy[-1]
-            cur_r, cur_s, cur_d = seal_plan.locate_ring(cur_pt)
-            if cur_r in pending and cur_d <= ring_tol:
-                chosen_r = cur_r
-                entry_s = cur_s
-            else:
-                best_r = pending[0]
-                best_entry: tuple[float, float] = cur_pt
-                best_s = 0.0
-                best_cost = float("inf")
-                for r_idx in pending:
-                    entry = seal_plan.rings[r_idx].nearest_active_entry(cur_pt)
-                    if entry is None:
-                        continue
-                    e_pt, e_s = entry
-                    cost = router.distance(cur_pt, e_pt)
-                    if cost < best_cost:
-                        best_cost = cost
-                        best_r = r_idx
-                        best_entry = e_pt
-                        best_s = e_s
-                append_zero_e_route(best_entry)
-                chosen_r = best_r
-                entry_s = best_s
 
-            swept_rings.add(chosen_r)
-            is_last_ring = len(pending) == 1
-            sweep_steps, pos_len, pos_e, n_spurs = seal_plan.rings[chosen_r].emit_minimal_sweep(
-                combined_xy[-1],
-                entry_s,
-                omit_final_spur_return=is_last_ring,
-            )
-            boundary_seal_len += pos_len
-            if not seal_plan.e_is_none:
-                boundary_seal_e += pos_e
-            residual_spurs += n_spurs
-
-            in_zero_run = False
-            for q, de in sweep_steps:
-                seg_d = math.hypot(q[0] - combined_xy[-1][0], q[1] - combined_xy[-1][1])
-                eff_de = 0.0 if seal_plan.e_is_none else max(0.0, float(de))
-                if seg_d <= _DEDUP_EPS_MM:
-                    if eff_de > 0.0 and len(combined_e) >= 2:
-                        cur_e += eff_de
-                        combined_e[-1] = cur_e
-                    continue
-                if not seal_plan.e_is_none:
-                    if eff_de <= 0.0:
-                        if not in_zero_run:
-                            connector_count += 1
-                            in_zero_run = True
-                        zero_e_length += seg_d
-                    else:
+        def append_connector(target_pt: tuple[float, float]) -> None:
+            nonlocal conn_cnt, ze_len, b_seal_len, b_seal_e, cur_e
+            start_pt = c_xy[-1]
+            gap_dist = math.hypot(target_pt[0] - start_pt[0], target_pt[1] - start_pt[1])
+            if gap_dist <= _DEDUP_EPS_MM:
+                return
+            conn_pts, _ = cand_router.route(start_pt, target_pt)
+            # On solid boundary-seal layers, consume pending seal budget directly
+            # along any single-ring boundary connector so splitting a diagonal
+            # pocket never retraces the same boundary edge twice.
+            if cand_seal is not None and len(conn_pts) >= 2:
+                r0, s0, d0 = cand_seal.locate_ring(start_pt)
+                r1, s1, d1 = cand_seal.locate_ring(target_pt)
+                if r0 == r1 and d0 <= ring_tol and d1 <= ring_tol:
+                    seal_ring = cand_seal.rings[r0]
+                    if seal_ring.has_pending() and all(
+                        float(seal_ring.line.distance(Point(q))) <= max(ring_tol * 2.0, 0.05)
+                        for q in conn_pts
+                    ):
+                        arc_steps = seal_ring.consume_arc(
+                            start_pt,
+                            target_pt,
+                            s0=s0,
+                            s1=s1,
+                            share=1.0,
+                        )
                         in_zero_run = False
-                cur_e += eff_de
-                combined_xy.append(q)
-                combined_e.append(cur_e)
+                        for q, de in arc_steps:
+                            seg_d = math.hypot(q[0] - c_xy[-1][0], q[1] - c_xy[-1][1])
+                            eff_de = 0.0 if cand_seal.e_is_none else max(0.0, float(de))
+                            if seg_d <= _DEDUP_EPS_MM:
+                                if eff_de > 0.0 and len(c_e) >= 2:
+                                    cur_e += eff_de
+                                    c_e[-1] = cur_e
+                                continue
+                            if not cand_seal.e_is_none:
+                                if eff_de <= 0.0:
+                                    if not in_zero_run:
+                                        conn_cnt += 1
+                                        in_zero_run = True
+                                    ze_len += seg_d
+                                else:
+                                    in_zero_run = False
+                                    b_seal_len += seg_d
+                                    b_seal_e += eff_de
+                            else:
+                                b_seal_len += seg_d
+                            cur_e += eff_de
+                            c_xy.append(q)
+                            c_e.append(cur_e)
+                        tail_d = math.hypot(target_pt[0] - c_xy[-1][0], target_pt[1] - c_xy[-1][1])
+                        if tail_d > _DEDUP_EPS_MM:
+                            c_xy.append(target_pt)
+                            c_e.append(cur_e)
+                            ze_len += tail_d
+                            conn_cnt += 1
+                        return
+            if cand_seal is not None and len(conn_pts) >= 2:
+                raw_conn = [(q, 0.0) for q in conn_pts[1:]]
+                raw_conn.append((target_pt, 0.0))
+                compact_conn = _collapse_micro_steps(
+                    start_pt, raw_conn, min_step_mm=_BOUNDARY_SEAL_MIN_EDGE_MM
+                )
+                conn_pts = [q for q, _ in compact_conn]
+            conn_len = 0.0
+            for q in conn_pts:
+                seg_d = math.hypot(q[0] - c_xy[-1][0], q[1] - c_xy[-1][1])
+                if seg_d > _DEDUP_EPS_MM:
+                    c_xy.append(q)
+                    c_e.append(cur_e)
+                    conn_len += seg_d
+            tail_d = math.hypot(target_pt[0] - c_xy[-1][0], target_pt[1] - c_xy[-1][1])
+            if tail_d > _DEDUP_EPS_MM:
+                c_xy.append(target_pt)
+                c_e.append(cur_e)
+                conn_len += tail_d
+            if conn_len > _DEDUP_EPS_MM:
+                conn_cnt += 1
+                ze_len += conn_len
+
+        for p_idx, variant in sequence:
+            pocket_rate = rate * float(cand_pockets[p_idx].rate_scale)
+            p_start, pocket_steps = _materialize_pocket_variant(
+                cand_pockets[p_idx],
+                variant,
+                cand_router,
+                pocket_rate=pocket_rate,
+                seal_plan=cand_seal,
+            )
+            if p_start is None or not pocket_steps:
+                continue
+            if not c_xy:
+                c_xy.append(p_start)
+                c_e.append(cur_e)
+            else:
+                append_connector(p_start)
+
+            for q, de in pocket_steps:
+                seg_d = math.hypot(q[0] - c_xy[-1][0], q[1] - c_xy[-1][1])
+                if seg_d <= _DEDUP_EPS_MM:
+                    if de > 0.0 and len(c_e) >= 2:
+                        cur_e += float(de)
+                        c_e[-1] = cur_e
+                    continue
+                cur_e += max(0.0, float(de))
+                c_xy.append(q)
+                c_e.append(cur_e)
+
+        # Closing ironing-style boundary seal pass across all rings with remaining void.
+        if cand_seal is not None and c_xy and cand_seal.has_pending():
+            swept_rings: set[int] = set()
+            while True:
+                pending = [idx for idx in cand_seal.pending_ring_indices() if idx not in swept_rings]
+                if not pending:
+                    break
+                cur_pt = c_xy[-1]
+                cur_r, cur_s, cur_d = cand_seal.locate_ring(cur_pt)
+                if cur_r in pending and cur_d <= ring_tol:
+                    chosen_r = cur_r
+                    entry_s = cur_s
+                else:
+                    best_r = pending[0]
+                    best_entry: tuple[float, float] = cur_pt
+                    best_s = 0.0
+                    best_cost = float("inf")
+                    for r_idx in pending:
+                        entry = cand_seal.rings[r_idx].nearest_active_entry(cur_pt)
+                        if entry is None:
+                            continue
+                        e_pt, e_s = entry
+                        cost = cand_router.distance(cur_pt, e_pt)
+                        if cost < best_cost:
+                            best_cost = cost
+                            best_r = r_idx
+                            best_entry = e_pt
+                            best_s = e_s
+                    append_connector(best_entry)
+                    chosen_r = best_r
+                    entry_s = best_s
+
+                swept_rings.add(chosen_r)
+                is_last_ring = len(pending) == 1
+                sweep_steps, pos_len, pos_e, n_spurs = cand_seal.rings[chosen_r].emit_minimal_sweep(
+                    c_xy[-1],
+                    entry_s,
+                    omit_final_spur_return=is_last_ring,
+                    end_anchor_candidates=(rot_end_candidates if is_last_ring else None),
+                )
+                b_seal_len += pos_len
+                if not cand_seal.e_is_none:
+                    b_seal_e += pos_e
+                r_spurs += n_spurs
+
+                in_zero_run = False
+                for q, de in sweep_steps:
+                    seg_d = math.hypot(q[0] - c_xy[-1][0], q[1] - c_xy[-1][1])
+                    eff_de = 0.0 if cand_seal.e_is_none else max(0.0, float(de))
+                    if seg_d <= _DEDUP_EPS_MM:
+                        if eff_de > 0.0 and len(c_e) >= 2:
+                            cur_e += eff_de
+                            c_e[-1] = cur_e
+                        continue
+                    if not cand_seal.e_is_none:
+                        if eff_de <= 0.0:
+                            if not in_zero_run:
+                                conn_cnt += 1
+                                in_zero_run = True
+                            ze_len += seg_d
+                        else:
+                            in_zero_run = False
+                    cur_e += eff_de
+                    c_xy.append(q)
+                    c_e.append(cur_e)
+
+        if len(c_xy) < 2:
+            return None
+        entry_len = _entry_dist(c_xy[0])
+        exit_len = _exit_dist(c_xy[-1])
+        return (
+            c_xy,
+            c_e,
+            len(cand_pockets),
+            conn_cnt,
+            float(ze_len),
+            float(b_seal_len),
+            float(b_seal_e),
+            int(r_spurs),
+            float(entry_len),
+            float(exit_len),
+        )
+
+    best_res = _materialize_candidate(pockets, router)
+    if best_res is None:
+        return None
+
+    # Minimum-travel interior-row entry splitting: diagonal infill angles (e.g.
+    # ±45° on a rectangle) place pocket extreme rows at only two opposite
+    # corners, forcing 70–140 mm detours when the preceding perimeter finishes at
+    # one of the other corners. Evaluate splitting the nearest pocket at the
+    # scanline row closest to rot_anchor and accept only when total measured
+    # travel strictly improves without redundant boundary retracing.
+    if min_travel and rot_anchor is not None:
+        extreme_min = min(
+            _entry_dist(_pocket_variant_endpoints(pocket, v)[0])
+            for pocket in pockets
+            for v in range(4)
+        )
+        best_row_dist = extreme_min
+        best_row_hit: tuple[int, int, bool] | None = None
+        for p_idx, pocket in enumerate(pockets):
+            segs = pocket.segments
+            if len(segs) < 3:
+                continue
+            for k in range(1, len(segs) - 1):
+                seg = segs[k]
+                d_left = _entry_dist((seg.x0, seg.y))
+                if d_left < best_row_dist:
+                    best_row_dist = d_left
+                    best_row_hit = (p_idx, k, False)
+                d_right = _entry_dist((seg.x1, seg.y))
+                if d_right < best_row_dist:
+                    best_row_dist = d_right
+                    best_row_hit = (p_idx, k, True)
+
+        split_gain_thresh = max(2.0 * float(spacing_mm), 3.0)
+        if best_row_hit is not None and best_row_dist + split_gain_thresh < extreme_min:
+            tp_idx, tk, t_right = best_row_hit
+            target_pocket = pockets[tp_idx]
+            segs = target_pocket.segments
+            # Two complementary splits that both start at row tk on side t_right:
+            #   (a) [0..tk-1] and [tk..M-1] starting at upper[0] (row tk)
+            #   (b) [0..tk] and [tk+1..M-1] starting at lower[-1] (row tk)
+            split_specs = [
+                (
+                    _MonotonePocket(segs[:tk], target_pocket.rate_scale, target_pocket.effective_spacing, target_pocket.is_solid),
+                    _MonotonePocket(segs[tk:], target_pocket.rate_scale, target_pocket.effective_spacing, target_pocket.is_solid),
+                    1,
+                    1 if t_right else 0,
+                ),
+                (
+                    _MonotonePocket(segs[: tk + 1], target_pocket.rate_scale, target_pocket.effective_spacing, target_pocket.is_solid),
+                    _MonotonePocket(segs[tk + 1 :], target_pocket.rate_scale, target_pocket.effective_spacing, target_pocket.is_solid),
+                    0,
+                    3 if t_right else 2,
+                ),
+            ]
+            base_score = best_res[4] + best_res[8] + best_res[9]  # zero_e + entry + exit
+            base_total_extra = base_score + best_res[5]  # + boundary_seal_len
+            base_zero_e = best_res[4]
+            best_score = base_score
+            best_extra = base_total_extra
+
+            for part_a, part_b, forced_local, forced_var in split_specs:
+                if not part_a.segments or not part_b.segments:
+                    continue
+                cand_pockets = (
+                    pockets[:tp_idx]
+                    + [part_a, part_b]
+                    + pockets[tp_idx + 1 :]
+                )
+                forced_idx = tp_idx + forced_local
+                if len(router._rings) > 1:
+                    cand_router = _BoundaryConnectorRouter(
+                        rot_poly,
+                        _collect_endpoints(cand_pockets),
+                        spacing_mm=float(spacing_mm),
+                    )
+                else:
+                    cand_router = router
+                cand_res = _materialize_candidate(
+                    cand_pockets,
+                    cand_router,
+                    forced_start=(forced_idx, forced_var),
+                )
+                if cand_res is None:
+                    continue
+                cand_score = cand_res[4] + cand_res[8] + cand_res[9]
+                cand_extra = cand_score + cand_res[5]
+                if use_seal:
+                    if (
+                        cand_score + 1.0 < best_score
+                        and cand_extra <= base_total_extra + 1.0
+                        and cand_res[4] <= base_zero_e + max(float(spacing_mm), 2.0)
+                    ):
+                        best_res = cand_res
+                        best_score = cand_score
+                        best_extra = cand_extra
+                else:
+                    if cand_score + 1.0 < best_score:
+                        best_res = cand_res
+                        best_score = cand_score
+                        best_extra = cand_extra
+
+    (
+        combined_xy,
+        combined_e,
+        out_pocket_count,
+        connector_count,
+        zero_e_length,
+        boundary_seal_len,
+        boundary_seal_e,
+        residual_spurs,
+        _,
+        _,
+    ) = best_res
 
     if len(combined_xy) < 2:
         return None
@@ -2798,8 +3122,8 @@ def build_polygon_one_stroke_zigzag(
     # Balance long scanline chord lengths against dense boundary-seal segments
     # so downstream Core uniform-knot centripetal B-spline fitting never sees
     # empty knot spans and stays in true PRINT_FIT mode without overshooting.
-    if seal_plan is not None:
-        max_chord = max(_BOUNDARY_SEAL_MAX_CHORD_FACTOR * seal_plan.fill_width_mm, 10.0)
+    if use_seal:
+        max_chord = max(_BOUNDARY_SEAL_MAX_CHORD_FACTOR * eff_fill_w, 10.0)
         xy_rot, e_arr = _subdivide_long_chords_with_e(xy_rot, e_arr, max_chord_mm=max_chord)
 
     if seal_stats is not None:
@@ -2819,7 +3143,7 @@ def build_polygon_one_stroke_zigzag(
     return (
         xy_out,
         None if e_per_mm is None else e_arr,
-        len(pockets),
+        out_pocket_count,
         connector_count,
         float(zero_e_length),
     )
@@ -3164,6 +3488,9 @@ def _rebuild_leading_travel_only(
     line_width: float,
     tolerance: float,
     prev_layer_end_xy: np.ndarray,
+    solid=None,
+    perimeter_count: int = 1,
+    shortest_safe: bool = False,
 ) -> PrusaLayerMotion:
     """Update only the layer's leading cross-layer travel when previous end moved."""
 
@@ -3191,8 +3518,18 @@ def _rebuild_leading_travel_only(
 
     target_pt = np.asarray(layer.paths[first_dep][0], dtype=np.float64)
     tz = float(target_pt[2])
-    router = _build_layer_router(oriented_mesh, tz, line_width, tolerance)
-    rebuilt = _route_xy_points(prev_layer_end_xy, target_pt[:2], tz, target_pt, router)
+    if solid is not None and not solid.is_empty:
+        travel_ctx = LayerTravelContext(
+            solid,
+            line_width=line_width,
+            tolerance=tolerance,
+            perimeter_count=perimeter_count,
+            shortest_safe=shortest_safe,
+        )
+        rebuilt, _ = travel_ctx.route_points(prev_layer_end_xy, target_pt[:2], tz, target_pt)
+    else:
+        router = _build_layer_router(oriented_mesh, tz, line_width, tolerance)
+        rebuilt = _route_xy_points(prev_layer_end_xy, target_pt[:2], tz, target_pt, router)
 
     leading_set = set(leading_travels)
     new_travel: list[np.ndarray] = [rebuilt]
@@ -3238,7 +3575,9 @@ def apply_prusa_infill_zigzag_one_stroke_layers(
     config,
     native_gcode: bytes | str | None = None,
     gcode_z_translation_mm: float = 0.0,
+    initial_start_xy: tuple[float, float] | np.ndarray | None = None,
     after_resin_layer_end_xy=None,
+    next_layer_exit_candidates=None,
 ) -> tuple[list[PrusaLayerMotion], PrusaZigzagOneStrokeReport]:
     """Replace eligible Prusa zigzag/rectilinear infill layers with one-stroke zigzag."""
 
@@ -3330,6 +3669,11 @@ def apply_prusa_infill_zigzag_one_stroke_layers(
 
     prev_layer_end_xy: np.ndarray | None = None
     prev_layer_end_changed = False
+    seed_start_xy: np.ndarray | None = (
+        None
+        if initial_start_xy is None
+        else np.asarray([float(initial_start_xy[0]), float(initial_start_xy[1])], dtype=np.float64)
+    )
 
     for raw_layer in layers:
         raw_deposit_count = len(raw_layer.paths)
@@ -3408,11 +3752,17 @@ def apply_prusa_infill_zigzag_one_stroke_layers(
                 prev_layer_end_changed = False
 
         # Re-anchor perimeter seams & stacks to the actual previous-layer end
-        # BEFORE computing infill so one-stroke zigzag starts next to the live
-        # seam rather than Prusa's stale native seam on the opposite side.
+        # (or Layer 0 startup anchor) BEFORE computing infill so one-stroke
+        # zigzag starts next to the live seam rather than Prusa's stale seam.
+        anchor_for_reanchor = prev_layer_end_xy if prev_layer_end_xy is not None else seed_start_xy
+        layer_exit_candidates = (
+            next_layer_exit_candidates(raw_layer.layer_index, ordered_part_layers)
+            if (min_travel and next_layer_exit_candidates is not None)
+            else None
+        )
         layer, _ = reanchor_layer_perimeters(
             raw_layer,
-            prev_layer_end_xy=prev_layer_end_xy,
+            prev_layer_end_xy=(prev_layer_end_xy if prev_layer_end_xy is not None else seed_start_xy),
             solid=solid,
             line_width=float(config.line_width),
             tolerance=tol,
@@ -3432,6 +3782,9 @@ def apply_prusa_infill_zigzag_one_stroke_layers(
                     line_width=float(config.line_width),
                     tolerance=tol,
                     prev_layer_end_xy=prev_layer_end_xy,
+                    solid=solid,
+                    perimeter_count=perimeter_count,
+                    shortest_safe=min_travel,
                 )
                 if prev_layer_end_changed and prev_layer_end_xy is not None and layer is raw_layer
                 else layer
@@ -3478,6 +3831,9 @@ def apply_prusa_infill_zigzag_one_stroke_layers(
                     line_width=float(config.line_width),
                     tolerance=tol,
                     prev_layer_end_xy=prev_layer_end_xy,
+                    solid=solid,
+                    perimeter_count=perimeter_count,
+                    shortest_safe=min_travel,
                 )
                 if prev_layer_end_changed and prev_layer_end_xy is not None and layer is raw_layer
                 else layer
@@ -3560,6 +3916,9 @@ def apply_prusa_infill_zigzag_one_stroke_layers(
             comp: Polygon,
             comp_anchor_xy: tuple[float, float] | None,
             sibling_comps: list[Polygon],
+            *,
+            comp_end_candidates: Sequence[tuple[float, float]] | None = None,
+            comp_exit_y_bounds: tuple[float, float] | None = None,
         ) -> tuple[np.ndarray, np.ndarray | None, tuple[float, float]] | None:
             nonlocal running_e, layer_pockets, layer_conns, layer_zero_e_len
             nonlocal layer_seal_len, layer_seal_e, layer_spurs
@@ -3593,6 +3952,10 @@ def apply_prusa_infill_zigzag_one_stroke_layers(
                 start_e=running_e,
                 tolerance_mm=tol,
                 anchor_start_xy=comp_anchor_xy,
+                anchor_end_candidates=comp_end_candidates,
+                exit_wipe_mm=(5.0 if comp_end_candidates else 0.0),
+                exit_y_bounds=comp_exit_y_bounds,
+                min_travel=min_travel,
                 sub_regions=sub_regions,
                 fit_solid_spacing=bool(comp_is_solid and sub_regions is None),
                 fill_width_mm=fill_w,
@@ -3634,6 +3997,12 @@ def apply_prusa_infill_zigzag_one_stroke_layers(
             layer.roles[i] in _SETUP_ROLES for i in range(setup_prefix_end, deposit_count)
         )
 
+        raw_y_vals = [p[:, 1] for p in layer.paths if len(p) > 0]
+        layer_exit_y_bounds = (
+            (float(min(arr.min() for arr in raw_y_vals)), float(max(arr.max() for arr in raw_y_vals)))
+            if raw_y_vals
+            else None
+        )
         # Multi-island layers: keep each island's perimeters paired with its
         # own replacement infill and chain islands greedily from prev_layer_end_xy
         # so consecutive layers never jump back across empty gaps.
@@ -3655,14 +4024,14 @@ def apply_prusa_infill_zigzag_one_stroke_layers(
                     )
                     comps_by_poly[owner].append(comp)
 
-                allow_seam_rotate = seam_position == "nearest" and min_travel
+                allow_seam_rotate = min_travel
                 island_start_xy: tuple[float, float] | None = (
                     (float(layer.paths[setup_prefix_end - 1][-1, 0]), float(layer.paths[setup_prefix_end - 1][-1, 1]))
                     if setup_prefix_end > 0
                     else (
-                        None
-                        if prev_layer_end_xy is None
-                        else (float(prev_layer_end_xy[0]), float(prev_layer_end_xy[1]))
+                        (float(anchor_for_reanchor[0]), float(anchor_for_reanchor[1]))
+                        if anchor_for_reanchor is not None
+                        else None
                     )
                 )
                 ordered_islands = (
@@ -3689,7 +4058,8 @@ def apply_prusa_infill_zigzag_one_stroke_layers(
                     mi_roles.append(layer.roles[idx])
 
                 cur_xy = island_start_xy
-                for poly_idx, isl_indices in ordered_islands:
+                for isl_pos, (poly_idx, isl_indices) in enumerate(ordered_islands):
+                    is_last_island_here = (isl_pos == len(ordered_islands) - 1) and not comps_by_poly
                     isl_comps = list(comps_by_poly.pop(poly_idx, []))
                     isl_infill_set = {i for i in isl_indices if layer.roles[i] == "infill"}
                     infill_inserted = False
@@ -3734,7 +4104,17 @@ def apply_prusa_infill_zigzag_one_stroke_layers(
                                         ap = Point(cur_xy)
                                         ci = min(range(len(rem)), key=lambda k: float(rem[k].distance(ap)))
                                     comp = rem.pop(ci)
-                                    res = _build_single_component(comp, cur_xy, components)
+                                    res = _build_single_component(
+                                        comp,
+                                        cur_xy,
+                                        components,
+                                        comp_end_candidates=(
+                                            layer_exit_candidates
+                                            if (is_last_island_here and not rem)
+                                            else None
+                                        ),
+                                        comp_exit_y_bounds=layer_exit_y_bounds,
+                                    )
                                     if res is not None:
                                         pts_out, ext_out, cur_xy = res
                                         built_here.append((pts_out, ext_out))
@@ -3871,11 +4251,32 @@ def apply_prusa_infill_zigzag_one_stroke_layers(
                         break
                     if 0 <= idx < deposit_count:
                         prev_dep_idx = idx
-            if prev_dep_idx is not None:
+            # On an unanchored first layer (no prior layer, no setup Brim/Raft,
+            # no startup nozzle anchor) whose only predecessor is a rotatable
+            # perimeter, do not let Prusa's arbitrary native seam pin the infill
+            # entry corner when a downstream fiber target exists.
+            prev_is_free_perimeter = (
+                anchor_for_reanchor is None
+                and setup_prefix_end == 0
+                and layer_exit_candidates is not None
+                and prev_dep_idx is not None
+                and all(
+                    layer.roles[m["index"]] in _PERIMETER_ROLES
+                    for m in motions
+                    if m.get("kind") == "deposit"
+                    and isinstance(m.get("index"), int)
+                    and 0 <= m["index"] < deposit_count
+                    and m["index"] != first_infill_old
+                    and m["index"] < first_infill_old
+                )
+            )
+            if prev_is_free_perimeter:
+                anchor_xy = None
+            elif prev_dep_idx is not None:
                 p_end = layer.paths[prev_dep_idx][-1]
                 anchor_xy = (float(p_end[0]), float(p_end[1]))
-            elif prev_layer_end_xy is not None:
-                anchor_xy = (float(prev_layer_end_xy[0]), float(prev_layer_end_xy[1]))
+            elif anchor_for_reanchor is not None:
+                anchor_xy = (float(anchor_for_reanchor[0]), float(anchor_for_reanchor[1]))
 
             # Greedily select each disconnected infill component from the actual
             # exit endpoint of the previously built stroke (not its centroid).
@@ -3893,7 +4294,13 @@ def apply_prusa_infill_zigzag_one_stroke_layers(
                         key=lambda idx: float(remaining_comps[idx].distance(ap)),
                     )
                 comp = remaining_comps.pop(chosen_idx)
-                res = _build_single_component(comp, comp_anchor, components)
+                res = _build_single_component(
+                    comp,
+                    comp_anchor,
+                    components,
+                    comp_end_candidates=(layer_exit_candidates if not remaining_comps else None),
+                    comp_exit_y_bounds=layer_exit_y_bounds,
+                )
                 if res is None:
                     continue
                 pts_out, ext_out, comp_anchor = res
@@ -3909,6 +4316,9 @@ def apply_prusa_infill_zigzag_one_stroke_layers(
                         line_width=float(config.line_width),
                         tolerance=tol,
                         prev_layer_end_xy=prev_layer_end_xy,
+                        solid=solid,
+                        perimeter_count=perimeter_count,
+                        shortest_safe=min_travel,
                     )
                     if prev_layer_end_changed and prev_layer_end_xy is not None and layer is raw_layer
                     else layer
@@ -4007,7 +4417,9 @@ def apply_prusa_infill_zigzag_one_stroke_external_job(
     oriented_mesh: Mesh | None,
     config,
     *,
+    initial_start_xy=None,
     after_resin_layer_end_xy=None,
+    next_layer_exit_candidates=None,
 ) -> ExternalSourceJob:
     """Apply Prusa one-stroke zigzag infill to an ``ExternalSourceJob``."""
 
@@ -4055,7 +4467,9 @@ def apply_prusa_infill_zigzag_one_stroke_external_job(
         config=config,
         native_gcode=job.native_gcode,
         gcode_z_translation_mm=z_trans,
+        initial_start_xy=initial_start_xy,
         after_resin_layer_end_xy=after_resin_layer_end_xy,
+        next_layer_exit_candidates=next_layer_exit_candidates,
     )
     if not report.changed_layers:
         return job
@@ -4129,7 +4543,9 @@ def apply_prusa_infill_zigzag_one_stroke_source_job(
     *,
     native_gcode: bytes | str | None = None,
     gcode_z_translation_mm: float = 0.0,
+    initial_start_xy=None,
     after_resin_layer_end_xy=None,
+    next_layer_exit_candidates=None,
 ):
     """Apply Prusa one-stroke zigzag infill to an ``external_npz_preprocessor.SourceJob``."""
 
@@ -4175,7 +4591,9 @@ def apply_prusa_infill_zigzag_one_stroke_source_job(
         config=config,
         native_gcode=native_gcode,
         gcode_z_translation_mm=gcode_z_translation_mm,
+        initial_start_xy=initial_start_xy,
         after_resin_layer_end_xy=after_resin_layer_end_xy,
+        next_layer_exit_candidates=next_layer_exit_candidates,
     )
     if not report.changed_layers:
         return job

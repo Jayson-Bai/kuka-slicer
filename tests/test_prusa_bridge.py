@@ -203,7 +203,7 @@ def test_native_bridge_accepts_advanced_geometry_and_path_controls() -> None:
 
 @pytest.mark.parametrize("match_first_layer_fill", [False, True])
 def test_native_bridge_aligns_first_layer_width_with_line_width(match_first_layer_fill: bool) -> None:
-    """Layer 0 must use line_width instead of Prusa's 200% * first_layer_height default."""
+    """Normal mode aligns Layer 0 width with line_width; match_first_layer_fill restores Prusa's 200% smoothing width."""
 
     bridge = importlib.import_module("kuka_slicer.prusa_bridge")
     native = bridge.require_native()
@@ -239,20 +239,43 @@ def test_native_bridge_aligns_first_layer_width_with_line_width(match_first_laye
         brim_width=6.0,
         match_first_layer_fill=match_first_layer_fill,
     )
+    def _e_rate(width_mm: float, height_mm: float = 0.5) -> float:
+        return ((width_mm - height_mm) * height_mm + np.pi * (height_mm / 2.0) ** 2) / (
+            np.pi * (1.75 / 2.0) ** 2
+        )
+
     layer0 = result["layers"][0]
-    expected_rate = ((2.0 - 0.5) * 0.5 + np.pi * 0.25**2) / (np.pi * (1.75 / 2.0) ** 2)
+    expected_l0_width = 1.0 if match_first_layer_fill else 2.0
+    expected_l0_rate = _e_rate(expected_l0_width)
     perim_idx = layer0["roles"].index("outer_contour")
     perim_pts = np.asarray(layer0["paths"][perim_idx], dtype=np.float64)
     perim_e = np.asarray(layer0["extrusion"][perim_idx], dtype=np.float64)
     perim_len = float(np.linalg.norm(np.diff(perim_pts[:, :2], axis=0), axis=1).sum())
-    assert (perim_e[-1] - perim_e[0]) / perim_len == pytest.approx(expected_rate, rel=0.02)
-    # 2.0 mm perimeter centerline is inset 1.0 mm from the 30x40 box boundary (not 0.5 mm).
-    assert float(perim_pts[:, 0].max() - perim_pts[:, 0].min()) == pytest.approx(28.0, abs=0.05)
+    assert (perim_e[-1] - perim_e[0]) / perim_len == pytest.approx(expected_l0_rate, rel=0.02)
+    # Centerline is inset by 0.5 * expected_l0_width on each side of the 30x40 box.
+    assert float(perim_pts[:, 0].max() - perim_pts[:, 0].min()) == pytest.approx(
+        30.0 - expected_l0_width, abs=0.05
+    )
     brim_idx = layer0["roles"].index("brim")
     brim_pts = np.asarray(layer0["paths"][brim_idx], dtype=np.float64)
     brim_e = np.asarray(layer0["extrusion"][brim_idx], dtype=np.float64)
     brim_len = float(np.linalg.norm(np.diff(brim_pts[:, :2], axis=0), axis=1).sum())
-    assert (brim_e[-1] - brim_e[0]) / brim_len == pytest.approx(expected_rate, rel=0.02)
+    assert (brim_e[-1] - brim_e[0]) / brim_len == pytest.approx(expected_l0_rate, rel=0.02)
+
+    # Layer 1 retains full line_width for its outer perimeter, while its infill
+    # follows the 1.0 mm smoothing width when match_first_layer_fill is enabled.
+    layer1 = result["layers"][1]
+    l1_perim_idx = layer1["roles"].index("outer_contour")
+    l1_perim_pts = np.asarray(layer1["paths"][l1_perim_idx], dtype=np.float64)
+    l1_perim_e = np.asarray(layer1["extrusion"][l1_perim_idx], dtype=np.float64)
+    l1_perim_len = float(np.linalg.norm(np.diff(l1_perim_pts[:, :2], axis=0), axis=1).sum())
+    assert (l1_perim_e[-1] - l1_perim_e[0]) / l1_perim_len == pytest.approx(_e_rate(2.0), rel=0.02)
+    assert float(l1_perim_pts[:, 0].max() - l1_perim_pts[:, 0].min()) == pytest.approx(28.0, abs=0.05)
+    l1_infill_idx = layer1["roles"].index("infill")
+    l1_infill_pts = np.asarray(layer1["paths"][l1_infill_idx], dtype=np.float64)
+    l1_infill_e = np.asarray(layer1["extrusion"][l1_infill_idx], dtype=np.float64)
+    l1_infill_len = float(np.linalg.norm(np.diff(l1_infill_pts[:, :2], axis=0), axis=1).sum())
+    assert (l1_infill_e[-1] - l1_infill_e[0]) / l1_infill_len == pytest.approx(expected_l0_rate, rel=0.03)
 
 
 def _hollow_box_triangles() -> np.ndarray:

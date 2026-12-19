@@ -531,8 +531,15 @@ def _nearest_on_ring(
     target_xy: tuple[float, float],
     *,
     line_width: float,
+    tolerance: float = 1e-4,
+    snap_to_vertex: bool = False,
 ) -> tuple[bool, int, float, float]:
-    """Return ``(split_edge, index, t, distance)`` for nearest point on ring."""
+    """Return ``(split_edge, index, t, distance)`` for nearest point on ring.
+
+    Under minimum-travel planning ``snap_to_vertex`` is False so the loop enters
+    at the true geometric projection instead of detouring up to ~1 mm to a
+    corner vertex.
+    """
 
     tx, ty = float(target_xy[0]), float(target_xy[1])
     m = int(ring_pts.shape[0])
@@ -554,11 +561,16 @@ def _nearest_on_ring(
     best_e_dist = float(e_dists[best_e_idx])
     best_t = float(t_arr[best_e_idx])
 
-    vertex_snap_gain = min(0.5 * float(line_width), 1.0)
-    if best_v_dist <= best_e_dist + vertex_snap_gain:
-        return False, best_v_idx, 0.0, best_v_dist
+    if snap_to_vertex:
+        vertex_snap_gain = min(0.5 * float(line_width), 1.0)
+        if best_v_dist <= best_e_dist + vertex_snap_gain:
+            return False, best_v_idx, 0.0, best_v_dist
+        end_margin = max(0.25 * float(line_width), 0.2)
+    else:
+        if best_v_dist <= best_e_dist + 1e-9:
+            return False, best_v_idx, 0.0, best_v_dist
+        end_margin = max(float(tolerance) * 10.0, 0.01)
     edge_len = float(ring_lens[best_e_idx])
-    end_margin = max(0.25 * float(line_width), 0.2)
     if best_t * edge_len <= end_margin:
         return False, best_e_idx, 0.0, float(v_dists[best_e_idx])
     if (1.0 - best_t) * edge_len <= end_margin:
@@ -567,36 +579,17 @@ def _nearest_on_ring(
     return True, best_e_idx, best_t, best_e_dist
 
 
-def rotate_contour_loop_near_xy(
-    points: np.ndarray,
-    extrusion: np.ndarray | None,
-    target_xy: tuple[float, float] | np.ndarray,
+def _materialize_rotated_ring(
+    ring_pts: np.ndarray,
+    ring_de: np.ndarray | None,
+    orig_gap: float,
+    orig_points: np.ndarray,
+    orig_extrusion: np.ndarray | None,
     *,
-    line_width: float,
-    tolerance: float,
+    split_edge: bool,
+    idx: int,
+    t_val: float,
 ) -> tuple[np.ndarray, np.ndarray | None, bool]:
-    """Rotate a closed or seam-gap contour loop to start nearest ``target_xy``.
-
-    Preserves winding direction, total printed arc length, seam gap length,
-    and per-segment extrusion rate ``dE/dL``.  Returns ``(points, extrusion,
-    False)`` untouched if the path is open, degenerate, or already optimal.
-    """
-
-    parsed = _parse_closed_or_seam_gap_ring(
-        points, extrusion, line_width=line_width, tolerance=tolerance
-    )
-    if parsed is None:
-        return points, extrusion, False
-    ring_pts, ring_de, ring_lens, orig_gap = parsed
-    tx, ty = float(target_xy[0]), float(target_xy[1])
-    orig_dist = math.hypot(float(points[0, 0]) - tx, float(points[0, 1]) - ty)
-    split_edge, idx, t_val, best_dist = _nearest_on_ring(
-        ring_pts, ring_lens, (tx, ty), line_width=line_width
-    )
-    min_gain = max(float(tolerance) * 10.0, 0.05)
-    if best_dist >= orig_dist - min_gain:
-        return points, extrusion, False
-
     m = int(ring_pts.shape[0])
     if not split_edge:
         order = list(range(idx, m)) + list(range(0, idx))
@@ -635,14 +628,14 @@ def rotate_contour_loop_near_xy(
             )
             if seg_l <= _MIN_SEG_MM:
                 if len(pts_list) <= 2:
-                    return points, extrusion, False
+                    return orig_points, orig_extrusion, False
                 pts_list.pop()
                 if de_list is not None:
                     de_list.pop()
                 continue
             if remaining >= seg_l - 1e-5:
                 if len(pts_list) <= 3:
-                    return points, extrusion, False
+                    return orig_points, orig_extrusion, False
                 pts_list.pop()
                 if de_list is not None:
                     de_list.pop()
@@ -657,19 +650,221 @@ def rotate_contour_loop_near_xy(
         out_de = None if de_list is None else np.asarray(de_list, dtype=np.float64)
 
     if out_pts.shape[0] < 3:
-        return points, extrusion, False
+        return orig_points, orig_extrusion, False
     check_lens = np.hypot(np.diff(out_pts[:, 0]), np.diff(out_pts[:, 1]))
     if bool(np.any(check_lens <= _MIN_SEG_MM)):
-        return points, extrusion, False
+        return orig_points, orig_extrusion, False
     if out_de is not None:
         if out_de.shape[0] != out_pts.shape[0] - 1 or bool(np.any(out_de < -1e-9)):
-            return points, extrusion, False
+            return orig_points, orig_extrusion, False
         out_de = np.maximum(out_de, 0.0)
-        start_e = float(extrusion[0]) if extrusion is not None else 0.0
+        start_e = float(orig_extrusion[0]) if orig_extrusion is not None else 0.0
         out_ext = start_e + np.concatenate(([0.0], np.cumsum(out_de)))
     else:
         out_ext = None
     return out_pts, out_ext, True
+
+
+def _best_between_on_ring(
+    ring_pts: np.ndarray,
+    ring_lens: np.ndarray,
+    prev_xy: tuple[float, float],
+    next_xy: tuple[float, float],
+    *,
+    tolerance: float,
+) -> tuple[bool, int, float, float]:
+    """Find ``S`` on ring minimizing ``|prev_xy - S| + |S - next_xy|``."""
+
+    ax, ay = float(prev_xy[0]), float(prev_xy[1])
+    bx, by = float(next_xy[0]), float(next_xy[1])
+    m = int(ring_pts.shape[0])
+    a = ring_pts[:, :2]
+    b = np.roll(a, -1, axis=0)
+    ab = b - a
+
+    # Evaluate true convex minimum on each edge via golden-section search
+    # seeded with endpoints, projections of A/B, and chord intersection if any.
+    best_e_idx = 0
+    best_t = 0.0
+    best_cost = float("inf")
+    phi = 0.5 * (math.sqrt(5.0) - 1.0)
+    ab_dx = bx - ax
+    ab_dy = by - ay
+
+    for i in range(m):
+        p0x, p0y = float(a[i, 0]), float(a[i, 1])
+        dx, dy = float(ab[i, 0]), float(ab[i, 1])
+        len2 = dx * dx + dy * dy
+        if len2 <= 1e-18:
+            c = math.hypot(p0x - ax, p0y - ay) + math.hypot(bx - p0x, by - p0y)
+            if c < best_cost:
+                best_cost = c
+                best_e_idx = i
+                best_t = 0.0
+            continue
+
+        def _f(t: float) -> float:
+            qx = p0x + t * dx
+            qy = p0y + t * dy
+            return math.hypot(qx - ax, qy - ay) + math.hypot(bx - qx, by - qy)
+
+        # Check exact chord-edge intersection first (achieves lower bound |AB|).
+        denom = dx * ab_dy - dy * ab_dx
+        if abs(denom) > 1e-12:
+            rx, ry = ax - p0x, ay - p0y
+            t_hit = (rx * ab_dy - ry * ab_dx) / denom
+            u_hit = (rx * dy - ry * dx) / denom
+            if -1e-9 <= t_hit <= 1.0 + 1e-9 and -1e-9 <= u_hit <= 1.0 + 1e-9:
+                t_c = min(1.0, max(0.0, t_hit))
+                c = _f(t_c)
+                if c < best_cost:
+                    best_cost = c
+                    best_e_idx = i
+                    best_t = t_c
+                continue
+
+        # Golden-section search on strictly/weakly convex distance sum.
+        lo, hi = 0.0, 1.0
+        c1 = hi - phi * (hi - lo)
+        c2 = lo + phi * (hi - lo)
+        f1 = _f(c1)
+        f2 = _f(c2)
+        for _ in range(18):
+            if f1 <= f2:
+                hi = c2
+                c2 = c1
+                f2 = f1
+                c1 = hi - phi * (hi - lo)
+                f1 = _f(c1)
+            else:
+                lo = c1
+                c1 = c2
+                f1 = f2
+                c2 = lo + phi * (hi - lo)
+                f2 = _f(c2)
+        t_cand = 0.5 * (lo + hi)
+        c_cand = _f(t_cand)
+        for t_end in (0.0, 1.0):
+            c_end = _f(t_end)
+            if c_end <= c_cand:
+                c_cand = c_end
+                t_cand = t_end
+        if c_cand < best_cost:
+            best_cost = c_cand
+            best_e_idx = i
+            best_t = t_cand
+
+    edge_len = float(ring_lens[best_e_idx])
+    end_margin = max(float(tolerance) * 10.0, 0.01)
+    if best_t * edge_len <= end_margin:
+        p0x, p0y = float(a[best_e_idx, 0]), float(a[best_e_idx, 1])
+        c0 = math.hypot(p0x - ax, p0y - ay) + math.hypot(bx - p0x, by - p0y)
+        return False, best_e_idx, 0.0, c0
+    if (1.0 - best_t) * edge_len <= end_margin:
+        nxt = (best_e_idx + 1) % m
+        p1x, p1y = float(a[nxt, 0]), float(a[nxt, 1])
+        c1 = math.hypot(p1x - ax, p1y - ay) + math.hypot(bx - p1x, by - p1y)
+        return False, nxt, 0.0, c1
+    return True, best_e_idx, best_t, best_cost
+
+
+def rotate_contour_loop_near_xy(
+    points: np.ndarray,
+    extrusion: np.ndarray | None,
+    target_xy: tuple[float, float] | np.ndarray,
+    *,
+    line_width: float,
+    tolerance: float,
+    snap_to_vertex: bool = False,
+) -> tuple[np.ndarray, np.ndarray | None, bool]:
+    """Rotate a closed or seam-gap contour loop to start nearest ``target_xy``.
+
+    Preserves winding direction, total printed arc length, seam gap length,
+    and per-segment extrusion rate ``dE/dL``.  Returns ``(points, extrusion,
+    False)`` untouched if the path is open, degenerate, or already optimal.
+    """
+
+    parsed = _parse_closed_or_seam_gap_ring(
+        points, extrusion, line_width=line_width, tolerance=tolerance
+    )
+    if parsed is None:
+        return points, extrusion, False
+    ring_pts, ring_de, ring_lens, orig_gap = parsed
+    tx, ty = float(target_xy[0]), float(target_xy[1])
+    orig_dist = math.hypot(float(points[0, 0]) - tx, float(points[0, 1]) - ty)
+    split_edge, idx, t_val, best_dist = _nearest_on_ring(
+        ring_pts,
+        ring_lens,
+        (tx, ty),
+        line_width=line_width,
+        tolerance=tolerance,
+        snap_to_vertex=snap_to_vertex,
+    )
+    min_gain = max(float(tolerance) * 10.0, 0.01)
+    if best_dist >= orig_dist - min_gain:
+        return points, extrusion, False
+    return _materialize_rotated_ring(
+        ring_pts,
+        ring_de,
+        orig_gap,
+        points,
+        extrusion,
+        split_edge=split_edge,
+        idx=idx,
+        t_val=t_val,
+    )
+
+
+def rotate_closed_loop_for_between(
+    points: np.ndarray,
+    extrusion: np.ndarray | None,
+    prev_xy: tuple[float, float] | np.ndarray | None,
+    next_xy: tuple[float, float] | np.ndarray | None,
+    *,
+    line_width: float,
+    tolerance: float,
+) -> tuple[np.ndarray, np.ndarray | None, bool]:
+    """Rotate a closed loop to minimize ``|prev_xy - S| + |S - next_xy|``."""
+
+    if prev_xy is None and next_xy is None:
+        return points, extrusion, False
+    if prev_xy is None:
+        assert next_xy is not None
+        return rotate_contour_loop_near_xy(
+            points, extrusion, next_xy, line_width=line_width, tolerance=tolerance
+        )
+    if next_xy is None:
+        return rotate_contour_loop_near_xy(
+            points, extrusion, prev_xy, line_width=line_width, tolerance=tolerance
+        )
+    parsed = _parse_closed_or_seam_gap_ring(
+        points, extrusion, line_width=line_width, tolerance=tolerance
+    )
+    if parsed is None:
+        return points, extrusion, False
+    ring_pts, ring_de, ring_lens, orig_gap = parsed
+    ax, ay = float(prev_xy[0]), float(prev_xy[1])
+    bx, by = float(next_xy[0]), float(next_xy[1])
+    orig_cost = (
+        math.hypot(float(points[0, 0]) - ax, float(points[0, 1]) - ay)
+        + math.hypot(float(points[-1, 0]) - bx, float(points[-1, 1]) - by)
+    )
+    split_edge, idx, t_val, best_cost = _best_between_on_ring(
+        ring_pts, ring_lens, (ax, ay), (bx, by), tolerance=tolerance
+    )
+    min_gain = max(float(tolerance) * 10.0, 0.01)
+    if best_cost >= orig_cost - min_gain:
+        return points, extrusion, False
+    return _materialize_rotated_ring(
+        ring_pts,
+        ring_de,
+        orig_gap,
+        points,
+        extrusion,
+        split_edge=split_edge,
+        idx=idx,
+        t_val=t_val,
+    )
 
 
 def reverse_open_path_with_extrusion(
@@ -703,7 +898,14 @@ def _loop_nearest_distance(
     if parsed is None:
         return None
     ring_pts, _, ring_lens, _ = parsed
-    _, _, _, dist = _nearest_on_ring(ring_pts, ring_lens, target_xy, line_width=line_width)
+    _, _, _, dist = _nearest_on_ring(
+        ring_pts,
+        ring_lens,
+        target_xy,
+        line_width=line_width,
+        tolerance=tolerance,
+        snap_to_vertex=False,
+    )
     return float(dist)
 
 
@@ -818,6 +1020,7 @@ def order_islands_nearest(
     line_width: float,
     tolerance: float,
     allow_seam_rotate: bool,
+    allow_reverse_open: bool = False,
 ) -> list[tuple[int, list[int]]]:
     """Order multi-island deposit buckets greedily from ``start_xy``."""
 
@@ -829,32 +1032,66 @@ def order_islands_nearest(
     while remaining:
         if cur_xy is None:
             chosen_pos = 0
+            predicted_exit = (
+                float(paths[remaining[0][1][-1]][-1, 0]),
+                float(paths[remaining[0][1][-1]][-1, 1]),
+            )
         else:
-            def _island_dist(item: tuple[int, list[int]]) -> float:
+            def _island_dist_and_exit(item: tuple[int, list[int]]) -> tuple[float, tuple[float, float]]:
                 dep_list = item[1]
                 best = float("inf")
+                best_exit = (
+                    float(paths[dep_list[-1]][-1, 0]),
+                    float(paths[dep_list[-1]][-1, 1]),
+                )
                 for dep_idx in dep_list:
                     p = paths[dep_idx]
                     r = roles[dep_idx]
                     e = extrusion[dep_idx] if dep_idx < len(extrusion) else None
-                    if allow_seam_rotate and r in _PERIMETER_ROLES:
-                        ld = _loop_nearest_distance(
-                            p, e, cur_xy, line_width=line_width, tolerance=tolerance
+                    if allow_seam_rotate and r not in _SETUP_ROLES:
+                        parsed = _parse_closed_or_seam_gap_ring(
+                            p, e, line_width=line_width, tolerance=tolerance
                         )
-                        if ld is not None:
-                            best = min(best, ld)
+                        if parsed is not None:
+                            ring_pts, _, ring_lens, _ = parsed
+                            sp, ri, tv, ld = _nearest_on_ring(
+                                ring_pts,
+                                ring_lens,
+                                cur_xy,
+                                line_width=line_width,
+                                tolerance=tolerance,
+                                snap_to_vertex=False,
+                            )
+                            if ld < best:
+                                best = ld
+                                if not sp:
+                                    ex_pt = ring_pts[ri]
+                                else:
+                                    nxt = (ri + 1) % int(ring_pts.shape[0])
+                                    ex_pt = (1.0 - tv) * ring_pts[ri] + tv * ring_pts[nxt]
+                                # If the island only contains this loop, exit == rotated seam.
+                                if len(dep_list) == 1:
+                                    best_exit = (float(ex_pt[0]), float(ex_pt[1]))
                             continue
-                    best = min(
-                        best,
-                        math.hypot(float(p[0, 0]) - cur_xy[0], float(p[0, 1]) - cur_xy[1]),
-                    )
-                return best
+                    d_fwd = math.hypot(float(p[0, 0]) - cur_xy[0], float(p[0, 1]) - cur_xy[1])
+                    if d_fwd < best:
+                        best = d_fwd
+                        if len(dep_list) == 1:
+                            best_exit = (float(p[-1, 0]), float(p[-1, 1]))
+                    if allow_reverse_open and r not in _PERIMETER_ROLES and _can_reverse_extrusion(e, len(p)):
+                        d_rev = math.hypot(float(p[-1, 0]) - cur_xy[0], float(p[-1, 1]) - cur_xy[1])
+                        if d_rev + 1e-6 < best:
+                            best = d_rev
+                            if len(dep_list) == 1:
+                                best_exit = (float(p[0, 0]), float(p[0, 1]))
+                return best, best_exit
 
-            chosen_pos = min(range(len(remaining)), key=lambda i: _island_dist(remaining[i]))
+            scored = [_island_dist_and_exit(item) for item in remaining]
+            chosen_pos = min(range(len(remaining)), key=lambda i: scored[i][0])
+            predicted_exit = scored[chosen_pos][1]
         chosen = remaining.pop(chosen_pos)
         ordered.append(chosen)
-        last_p = paths[chosen[1][-1]]
-        cur_xy = (float(last_p[-1, 0]), float(last_p[-1, 1]))
+        cur_xy = predicted_exit
     return ordered
 
 
@@ -922,6 +1159,7 @@ def _optimize_perimeter_run(
     line_width: float,
     tolerance: float,
     allow_seam_rotate: bool,
+    next_target_xy: tuple[float, float] | None = None,
 ) -> tuple[list[int], dict[int, tuple[np.ndarray, np.ndarray | None]], tuple[float, float] | None, int, bool]:
     """Order nested perimeter stacks and rotate seams toward active nozzle."""
 
@@ -950,13 +1188,21 @@ def _optimize_perimeter_run(
 
             chosen_pos = min(range(len(remaining)), key=lambda i: _stack_entry_dist(remaining[i]))
         stack = remaining.pop(chosen_pos)
-        for dep_idx in stack:
+        is_last_stack = not remaining
+        for pos_in_stack, dep_idx in enumerate(stack):
             p = paths[dep_idx]
             e = extrusions[dep_idx] if dep_idx < len(extrusions) else None
-            if allow_seam_rotate and cur_xy is not None:
-                rp, re_, did_rot = rotate_contour_loop_near_xy(
-                    p, e, cur_xy, line_width=line_width, tolerance=tolerance
-                )
+            is_last_in_run = is_last_stack and (pos_in_stack == len(stack) - 1)
+            if allow_seam_rotate and (cur_xy is not None or (is_last_in_run and next_target_xy is not None)):
+                if is_last_in_run and next_target_xy is not None:
+                    rp, re_, did_rot = rotate_closed_loop_for_between(
+                        p, e, cur_xy, next_target_xy, line_width=line_width, tolerance=tolerance
+                    )
+                else:
+                    assert cur_xy is not None
+                    rp, re_, did_rot = rotate_contour_loop_near_xy(
+                        p, e, cur_xy, line_width=line_width, tolerance=tolerance
+                    )
                 if did_rot:
                     updates[dep_idx] = (rp, re_)
                     p = rp
@@ -977,26 +1223,57 @@ def _optimize_infill_run(
     line_width: float,
     tolerance: float,
     allow_reverse_and_rotate: bool,
+    exit_candidates: Sequence[tuple[float, float]] | None = None,
 ) -> tuple[list[int], dict[int, tuple[np.ndarray, np.ndarray | None]], tuple[float, float] | None, int, bool]:
-    """Greedily order a contiguous infill run when it materially reduces travel."""
+    """Optimize ordering and orientation of a contiguous infill run for min travel."""
 
     if not run_indices:
         return [], {}, start_xy, 0, False
 
-    min_gain = max(0.5 * float(line_width), 0.5)
+    min_gain = max(float(tolerance) * 10.0, 0.01)
+
+    def _exit_cost(pt_xy: tuple[float, float]) -> float:
+        if not exit_candidates:
+            return 0.0
+        return min(math.hypot(float(cx) - pt_xy[0], float(cy) - pt_xy[1]) for cx, cy in exit_candidates)
+
     if len(run_indices) == 1:
         dep_idx = run_indices[0]
         p = paths[dep_idx]
         e = extrusions[dep_idx] if dep_idx < len(extrusions) else None
-        if allow_reverse_and_rotate and start_xy is not None:
-            rp, re_, did_rot = rotate_contour_loop_near_xy(
-                p, e, start_xy, line_width=line_width, tolerance=tolerance
+        if allow_reverse_and_rotate and (start_xy is not None or exit_candidates):
+            parsed = _parse_closed_or_seam_gap_ring(
+                p, e, line_width=line_width, tolerance=tolerance
             )
-            if did_rot:
-                return [dep_idx], {dep_idx: (rp, re_)}, (float(rp[-1, 0]), float(rp[-1, 1])), 1, False
-            d_fwd = math.hypot(float(p[0, 0]) - start_xy[0], float(p[0, 1]) - start_xy[1])
-            d_rev = math.hypot(float(p[-1, 0]) - start_xy[0], float(p[-1, 1]) - start_xy[1])
-            if d_rev + min_gain < d_fwd and _can_reverse_extrusion(e, len(p)):
+            if parsed is not None:
+                if exit_candidates:
+                    best_exit_pt = min(
+                        exit_candidates,
+                        key=lambda c: (
+                            (math.hypot(float(c[0]) - start_xy[0], float(c[1]) - start_xy[1]) if start_xy else 0.0)
+                            + (_loop_nearest_distance(p, e, (float(c[0]), float(c[1])), line_width=line_width, tolerance=tolerance) or 0.0)
+                        ),
+                    )
+                    rp, re_, did_rot = rotate_closed_loop_for_between(
+                        p, e, start_xy, best_exit_pt, line_width=line_width, tolerance=tolerance
+                    )
+                else:
+                    assert start_xy is not None
+                    rp, re_, did_rot = rotate_contour_loop_near_xy(
+                        p, e, start_xy, line_width=line_width, tolerance=tolerance
+                    )
+                if did_rot:
+                    return [dep_idx], {dep_idx: (rp, re_)}, (float(rp[-1, 0]), float(rp[-1, 1])), 1, True
+                return [dep_idx], {}, (float(p[-1, 0]), float(p[-1, 1])), 0, False
+            c_fwd = (
+                (math.hypot(float(p[0, 0]) - start_xy[0], float(p[0, 1]) - start_xy[1]) if start_xy is not None else 0.0)
+                + _exit_cost((float(p[-1, 0]), float(p[-1, 1])))
+            )
+            c_rev = (
+                (math.hypot(float(p[-1, 0]) - start_xy[0], float(p[-1, 1]) - start_xy[1]) if start_xy is not None else 0.0)
+                + _exit_cost((float(p[0, 0]), float(p[0, 1])))
+            )
+            if c_rev + min_gain < c_fwd and _can_reverse_extrusion(e, len(p)):
                 rv_p, rv_e = reverse_open_path_with_extrusion(p, e)
                 return [dep_idx], {dep_idx: (rv_p, rv_e)}, (float(rv_p[-1, 0]), float(rv_p[-1, 1])), 0, True
         return [dep_idx], {}, (float(p[-1, 0]), float(p[-1, 1])), 0, False
@@ -1013,26 +1290,27 @@ def _optimize_infill_run(
             if pos == 0:
                 orig_first = d
         prev_pt = (float(p[-1, 0]), float(p[-1, 1]))
+    if prev_pt is not None:
+        orig_cost += _exit_cost(prev_pt)
 
-    # Use exact Held-Karp DP for small open-path runs to guarantee the global
-    # minimum total travel instead of a locally greedy ordering.
+    all_open_reversible = all(
+        _can_reverse_extrusion(
+            extrusions[idx] if idx < len(extrusions) else None, len(paths[idx])
+        )
+        and _parse_closed_or_seam_gap_ring(
+            paths[idx],
+            extrusions[idx] if idx < len(extrusions) else None,
+            line_width=line_width,
+            tolerance=tolerance,
+        )
+        is None
+        for idx in run_indices
+    )
     can_exact_dp = (
         allow_reverse_and_rotate
         and start_xy is not None
         and 2 <= len(run_indices) <= 10
-        and all(
-            _can_reverse_extrusion(
-                extrusions[idx] if idx < len(extrusions) else None, len(paths[idx])
-            )
-            and _loop_nearest_distance(
-                paths[idx],
-                extrusions[idx] if idx < len(extrusions) else None,
-                start_xy,
-                line_width=line_width,
-                tolerance=tolerance,
-            ) is None
-            for idx in run_indices
-        )
+        and all_open_reversible
     )
 
     cand_order: list[int] = []
@@ -1102,8 +1380,9 @@ def _optimize_infill_run(
         best_end = (0, 0)
         for i in range(m):
             for di in (0, 1):
-                if dp[full_mask][i][di] + 1e-6 < best_cost:
-                    best_cost = dp[full_mask][i][di]
+                total_c = dp[full_mask][i][di] + _exit_cost(exits[i][di])
+                if total_c + 1e-6 < best_cost:
+                    best_cost = total_c
                     best_end = (i, di)
         seq: list[tuple[int, bool]] = []
         mask = full_mask
@@ -1131,6 +1410,8 @@ def _optimize_infill_run(
             cand_cost += step_d
             cand_order.append(dep_idx)
             cur_xy = (float(p[-1, 0]), float(p[-1, 1]))
+        if cur_xy is not None:
+            cand_cost += _exit_cost(cur_xy)
     else:
         remaining = list(run_indices)
         while remaining:
@@ -1188,6 +1469,83 @@ def _optimize_infill_run(
             cand_cost += step_d
             cand_order.append(dep_idx)
             cur_xy = (float(p[-1, 0]), float(p[-1, 1]))
+        if cur_xy is not None:
+            cand_cost += _exit_cost(cur_xy)
+
+        # Bounded 2-opt orientation-aware refinement for larger (>10) open runs.
+        if (
+            allow_reverse_and_rotate
+            and all_open_reversible
+            and 10 < len(cand_order) <= 80
+            and start_xy is not None
+        ):
+            def _best_orient(order_list: list[int]) -> tuple[list[bool], float]:
+                inf_v = float("inf")
+                prev_c = [
+                    math.hypot(float(paths[order_list[0]][0, 0]) - start_xy[0], float(paths[order_list[0]][0, 1]) - start_xy[1]),
+                    math.hypot(float(paths[order_list[0]][-1, 0]) - start_xy[0], float(paths[order_list[0]][-1, 1]) - start_xy[1]),
+                ]
+                backs: list[list[int]] = []
+                for idx_a, idx_b in zip(order_list, order_list[1:]):
+                    pa, pb = paths[idx_a], paths[idx_b]
+                    exa = ((float(pa[-1, 0]), float(pa[-1, 1])), (float(pa[0, 0]), float(pa[0, 1])))
+                    enb = ((float(pb[0, 0]), float(pb[0, 1])), (float(pb[-1, 0]), float(pb[-1, 1])))
+                    cc = [inf_v, inf_v]
+                    bb = [0, 0]
+                    for db in (0, 1):
+                        for da in (0, 1):
+                            val = prev_c[da] + math.hypot(enb[db][0] - exa[da][0], enb[db][1] - exa[da][1])
+                            if val < cc[db]:
+                                cc[db] = val
+                                bb[db] = da
+                    prev_c = cc
+                    backs.append(bb)
+                last_p = paths[order_list[-1]]
+                end_costs = [
+                    prev_c[0] + _exit_cost((float(last_p[-1, 0]), float(last_p[-1, 1]))),
+                    prev_c[1] + _exit_cost((float(last_p[0, 0]), float(last_p[0, 1]))),
+                ]
+                cur_d = 0 if end_costs[0] <= end_costs[1] else 1
+                total = end_costs[cur_d]
+                dirs = [bool(cur_d)]
+                for bb in reversed(backs):
+                    cur_d = bb[cur_d]
+                    dirs.append(bool(cur_d))
+                dirs.reverse()
+                return dirs, total
+
+            best_order = list(cand_order)
+            best_dirs, best_total = _best_orient(best_order)
+            improved = True
+            passes = 0
+            while improved and passes < 3:
+                improved = False
+                passes += 1
+                n_ord = len(best_order)
+                for i in range(n_ord - 1):
+                    for j in range(i + 2, n_ord + 1):
+                        trial = best_order[:i] + list(reversed(best_order[i:j])) + best_order[j:]
+                        t_dirs, t_cost = _best_orient(trial)
+                        if t_cost + 1e-4 < best_total:
+                            best_order = trial
+                            best_dirs = t_dirs
+                            best_total = t_cost
+                            improved = True
+            if best_total + 1e-4 < cand_cost:
+                cand_order = best_order
+                cand_updates = {}
+                cand_cost = best_total
+                cur_xy = start_xy
+                for pos_i, (dep_idx, rev) in enumerate(zip(cand_order, best_dirs)):
+                    p = paths[dep_idx]
+                    e = extrusions[dep_idx] if dep_idx < len(extrusions) else None
+                    if rev:
+                        rp, re_ = reverse_open_path_with_extrusion(p, e)
+                        cand_updates[dep_idx] = (rp, re_)
+                        p = rp
+                    if pos_i == 0:
+                        cand_first = math.hypot(float(p[0, 0]) - start_xy[0], float(p[0, 1]) - start_xy[1])
+                    cur_xy = (float(p[-1, 0]), float(p[-1, 1]))
 
     entry_improved = (
         start_xy is not None
@@ -1299,7 +1657,7 @@ def _rebuild_layer_with_order(
             # and reroute any existing polyline that leaves the solid or crosses a hole.
             orig_len = _existing_travel_length(t_indices)
             if inside_solid and hole_safe:
-                return orig_len > direct_len + max(0.5 * float(line_width), 0.5)
+                return orig_len > direct_len + max(float(tolerance) * 10.0, 0.05)
             for t_idx in t_indices:
                 arr = np.asarray(layer.travel[t_idx], dtype=np.float64)
                 if arr.ndim != 2 or arr.shape[0] < 2:
@@ -1311,7 +1669,7 @@ def _rebuild_layer_with_order(
                     hr = travel_ctx._get_hole_router()
                     if hr is not None and not hr.allows(t_line):
                         return True
-            return orig_len > direct_len + max(float(line_width), 1.0)
+            return orig_len > direct_len + max(float(tolerance) * 10.0, 0.05)
         if len(t_indices) != 1:
             return False
         t_pts = np.asarray(layer.travel[t_indices[0]], dtype=np.float64)
@@ -1340,13 +1698,27 @@ def _rebuild_layer_with_order(
             )
             if prev_layer_end_xy is None:
                 # Layer 0 (or first resin layer): preserve external startup
-                # travel untouched unless the very first deposit start moved.
+                # travel untouched unless the very first deposit start moved or
+                # shortest_safe can safely straighten an internal detour.
                 if leading_travels:
-                    if not first_moved:
-                        _copy_travels(leading_travels)
+                    lead_start_xy = (
+                        float(layer.travel[leading_travels[0]][0, 0]),
+                        float(layer.travel[leading_travels[0]][0, 1]),
+                    )
+                    if first_moved:
+                        _emit_routed(lead_start_xy, target_pt)
+                    elif shortest_safe and _should_reroute_existing(leading_travels, lead_start_xy, target_xy):
+                        cand_xy, used_boundary = travel_ctx.route_xy(lead_start_xy, target_xy)  # type: ignore[union-attr]
+                        if _polyline_xy_length(cand_xy) + 1e-4 < _existing_travel_length(leading_travels):
+                            new_motions.append({"kind": "travel", "index": len(new_travel)})
+                            new_travel.append(_xy_tuples_to_array(cand_xy, float(target_pt[2]), target_pt))
+                            travels_changed = True
+                            if used_boundary:
+                                boundary_routed_count += 1
+                        else:
+                            _copy_travels(leading_travels)
                     else:
-                        lead_start = np.asarray(layer.travel[leading_travels[0]][0, :2], dtype=np.float64)
-                        _emit_routed((float(lead_start[0]), float(lead_start[1])), target_pt)
+                        _copy_travels(leading_travels)
             else:
                 prev_xy = (float(prev_layer_end_xy[0]), float(prev_layer_end_xy[1]))
                 gap = math.hypot(target_xy[0] - prev_xy[0], target_xy[1] - prev_xy[1])
@@ -1504,9 +1876,8 @@ def reanchor_layer_perimeters(
 ) -> tuple[PrusaLayerMotion, bool]:
     """Re-order perimeter stacks and rotate contour seams on one layer.
 
-    Intended to run *before* one-stroke zigzag infill generation so the layer's
-    infill anchors directly to the newly rotated perimeter seam instead of a
-    stale native Prusa seam on the opposite side of the part.
+    When ``min_travel`` is enabled, it acts as the lowest-level routing rule and
+    always permits seam rotation regardless of ``seam_position``.
     """
 
     if not min_travel:
@@ -1515,7 +1886,7 @@ def reanchor_layer_perimeters(
     if deposit_count == 0 or len(layer.roles) != deposit_count:
         return layer, False
 
-    allow_seam_rotate = str(seam_position) == "nearest"
+    allow_seam_rotate = True
     dep_order, leading_t, between_t, trailing_t = _deposit_execution_order(layer)
     solid_polys = extract_solid_polygons(solid)
     spans = _split_setup_and_part_spans(dep_order, layer.roles)
@@ -1528,11 +1899,24 @@ def reanchor_layer_perimeters(
     new_dep_order: list[int] = []
     updates: dict[int, tuple[np.ndarray, np.ndarray | None]] = {}
 
-    for is_setup, span_indices in spans:
+    for span_pos, (is_setup, span_indices) in enumerate(spans):
         if is_setup:
-            new_dep_order.extend(span_indices)
-            last_p = layer.paths[span_indices[-1]]
-            cur_xy = (float(last_p[-1, 0]), float(last_p[-1, 1]))
+            for setup_pos, dep_idx in enumerate(span_indices):
+                p = layer.paths[dep_idx]
+                e = layer.extrusion[dep_idx] if dep_idx < len(layer.extrusion) else None
+                if allow_seam_rotate and cur_xy is not None:
+                    next_pt = None
+                    if setup_pos + 1 < len(span_indices):
+                        np_arr = layer.paths[span_indices[setup_pos + 1]]
+                        next_pt = (float(np_arr[0, 0]), float(np_arr[0, 1]))
+                    rp, re_, did_rot = rotate_closed_loop_for_between(
+                        p, e, cur_xy, next_pt, line_width=line_width, tolerance=tolerance
+                    )
+                    if did_rot:
+                        updates[dep_idx] = (rp, re_)
+                        p = rp
+                new_dep_order.append(dep_idx)
+                cur_xy = (float(p[-1, 0]), float(p[-1, 1]))
             continue
         islands = assign_paths_to_solid_polygons(layer.paths, span_indices, solid_polys)
         islands = order_islands_nearest(
@@ -1545,7 +1929,7 @@ def reanchor_layer_perimeters(
             tolerance=tolerance,
             allow_seam_rotate=allow_seam_rotate,
         )
-        for _, island_indices in islands:
+        for isl_pos, (_, island_indices) in enumerate(islands):
             pos = 0
             while pos < len(island_indices):
                 dep_idx = island_indices[pos]
@@ -1554,6 +1938,10 @@ def reanchor_layer_perimeters(
                     while end_pos < len(island_indices) and layer.roles[island_indices[end_pos]] in _PERIMETER_ROLES:
                         end_pos += 1
                     run = island_indices[pos:end_pos]
+                    next_target_xy: tuple[float, float] | None = None
+                    if end_pos < len(island_indices) and layer.roles[island_indices[end_pos]] != "infill":
+                        np_arr = layer.paths[island_indices[end_pos]]
+                        next_target_xy = (float(np_arr[0, 0]), float(np_arr[0, 1]))
                     ord_run, run_upd, cur_xy, _, _ = _optimize_perimeter_run(
                         run,
                         layer.paths,
@@ -1563,6 +1951,7 @@ def reanchor_layer_perimeters(
                         line_width=line_width,
                         tolerance=tolerance,
                         allow_seam_rotate=allow_seam_rotate,
+                        next_target_xy=next_target_xy,
                     )
                     new_dep_order.extend(ord_run)
                     updates.update(run_upd)
@@ -1626,10 +2015,17 @@ def optimize_prusa_layer_continuity_layers(
     oriented_mesh: Mesh | None,
     config,
     zigzag_replaced_layers: set[int] | frozenset[int] = frozenset(),
+    zigzag_sealed_layers: set[int] | frozenset[int] = frozenset(),
     route_boundary_travels: bool = True,
+    initial_start_xy: tuple[float, float] | np.ndarray | None = None,
     after_resin_layer_end_xy: Callable[
         [int, np.ndarray | None, tuple[float, float] | None, Sequence[int]],
         np.ndarray | None,
+    ]
+    | None = None,
+    next_layer_exit_candidates: Callable[
+        [int, Sequence[int]],
+        Sequence[tuple[float, float]] | None,
     ]
     | None = None,
 ) -> tuple[list[PrusaLayerMotion], PrusaLayerContinuityReport]:
@@ -1648,7 +2044,9 @@ def optimize_prusa_layer_continuity_layers(
     min_travel = bool(getattr(geom, "min_travel", True))
     nom_lh = first_lh if geom.match_first_layer_fill else float(config.layer_height)
     perimeter_count = int(config.perimeter_count if config.print_perimeters else 0)
-    allow_seam_rotate = str(geom.seam_position) == "nearest"
+    # Minimum-travel is the lowest-level routing rule: when enabled it always
+    # rotates closed loops to the nearest point regardless of seam_position.
+    allow_seam_rotate = bool(min_travel)
     endpoint_tol = max(tolerance * 10.0, 1e-4)
 
     max_before = _max_interlayer_jump_mm(layers)
@@ -1689,6 +2087,11 @@ def optimize_prusa_layer_continuity_layers(
 
     prev_layer_end_xy: np.ndarray | None = None
     prev_layer_end_changed = False
+    seed_start_xy: tuple[float, float] | None = (
+        None
+        if initial_start_xy is None
+        else (float(initial_start_xy[0]), float(initial_start_xy[1]))
+    )
 
     for layer in layers:
         deposit_count = len(layer.paths)
@@ -1728,9 +2131,15 @@ def optimize_prusa_layer_continuity_layers(
         )
 
         is_zigzag_replaced = layer.layer_index in zigzag_replaced_layers
+        is_zigzag_sealed = layer.layer_index in zigzag_sealed_layers
+        layer_exit_candidates = (
+            next_layer_exit_candidates(layer.layer_index, ordered_part_layers)
+            if next_layer_exit_candidates is not None
+            else None
+        )
         spans = _split_setup_and_part_spans(dep_order, layer.roles)
         cur_xy: tuple[float, float] | None = (
-            None
+            seed_start_xy
             if prev_layer_end_xy is None
             else (float(prev_layer_end_xy[0]), float(prev_layer_end_xy[1]))
         )
@@ -1739,11 +2148,43 @@ def optimize_prusa_layer_continuity_layers(
         layer_rotated = 0
         layer_reordered = False
 
-        for is_setup, span_indices in spans:
+        for span_pos, (is_setup, span_indices) in enumerate(spans):
             if is_setup:
-                new_dep_order.extend(span_indices)
-                last_p = layer.paths[span_indices[-1]]
-                cur_xy = (float(last_p[-1, 0]), float(last_p[-1, 1]))
+                for setup_pos, dep_idx in enumerate(span_indices):
+                    p = layer.paths[dep_idx]
+                    e = layer.extrusion[dep_idx] if dep_idx < len(layer.extrusion) else None
+                    if allow_seam_rotate and cur_xy is not None:
+                        next_pt: tuple[float, float] | None = None
+                        if setup_pos + 1 < len(span_indices):
+                            np_arr = layer.paths[span_indices[setup_pos + 1]]
+                            next_pt = (float(np_arr[0, 0]), float(np_arr[0, 1]))
+                        elif span_pos + 1 < len(spans) and spans[span_pos + 1][1]:
+                            # Peek the nearest entry on the following part span.
+                            nxt_span = spans[span_pos + 1][1]
+                            best_d = float("inf")
+                            for cand_i in nxt_span:
+                                cp = layer.paths[cand_i]
+                                ce = layer.extrusion[cand_i] if cand_i < len(layer.extrusion) else None
+                                ld = _loop_nearest_distance(
+                                    cp, ce, cur_xy, line_width=line_width, tolerance=tolerance
+                                )
+                                if ld is not None and ld < best_d:
+                                    best_d = ld
+                                    next_pt = (float(cp[0, 0]), float(cp[0, 1]))
+                                else:
+                                    df = math.hypot(float(cp[0, 0]) - cur_xy[0], float(cp[0, 1]) - cur_xy[1])
+                                    if df < best_d:
+                                        best_d = df
+                                        next_pt = (float(cp[0, 0]), float(cp[0, 1]))
+                        rp, re_, did_rot = rotate_closed_loop_for_between(
+                            p, e, cur_xy, next_pt, line_width=line_width, tolerance=tolerance
+                        )
+                        if did_rot:
+                            updates[dep_idx] = (rp, re_)
+                            p = rp
+                            layer_rotated += 1
+                    new_dep_order.append(dep_idx)
+                    cur_xy = (float(p[-1, 0]), float(p[-1, 1]))
                 continue
             islands = assign_paths_to_solid_polygons(layer.paths, span_indices, solid_polys)
             ordered_islands = order_islands_nearest(
@@ -1755,10 +2196,12 @@ def optimize_prusa_layer_continuity_layers(
                 line_width=line_width,
                 tolerance=tolerance,
                 allow_seam_rotate=allow_seam_rotate,
+                allow_reverse_open=(not is_zigzag_sealed),
             )
             if [p_i for p_i, _ in ordered_islands] != [p_i for p_i, _ in islands]:
                 layer_reordered = True
-            for _, island_indices in ordered_islands:
+            for isl_pos, (_, island_indices) in enumerate(ordered_islands):
+                is_last_island = (span_pos == len(spans) - 1) and (isl_pos == len(ordered_islands) - 1)
                 pos = 0
                 while pos < len(island_indices):
                     role = layer.roles[island_indices[pos]]
@@ -1770,6 +2213,34 @@ def optimize_prusa_layer_continuity_layers(
                         ):
                             end_pos += 1
                         run = island_indices[pos:end_pos]
+                        next_target_xy: tuple[float, float] | None = None
+                        if end_pos < len(island_indices):
+                            nxt_idx = island_indices[end_pos]
+                            nxt_p = layer.paths[nxt_idx]
+                            nxt_e = layer.extrusion[nxt_idx] if nxt_idx < len(layer.extrusion) else None
+                            nxt_role = layer.roles[nxt_idx]
+                            if nxt_role == "infill" and is_zigzag_replaced:
+                                # Zigzag single-stroke entry is fixed once built;
+                                # anchor the perimeter seam strictly between
+                                # cur_xy and that real infill start.
+                                next_target_xy = (float(nxt_p[0, 0]), float(nxt_p[0, 1]))
+                            elif nxt_role == "infill" and cur_xy is not None:
+                                # Choose the nearest feasible endpoint of the
+                                # next infill stroke as a joint seam target.
+                                if end_pos + 1 == len(island_indices) and _can_reverse_extrusion(nxt_e, len(nxt_p)):
+                                    d0 = math.hypot(float(nxt_p[0, 0]) - cur_xy[0], float(nxt_p[0, 1]) - cur_xy[1])
+                                    d1 = math.hypot(float(nxt_p[-1, 0]) - cur_xy[0], float(nxt_p[-1, 1]) - cur_xy[1])
+                                    next_target_xy = (
+                                        (float(nxt_p[-1, 0]), float(nxt_p[-1, 1]))
+                                        if d1 < d0
+                                        else (float(nxt_p[0, 0]), float(nxt_p[0, 1]))
+                                    )
+                        elif is_last_island and layer_exit_candidates and cur_xy is not None:
+                            best_exit = min(
+                                layer_exit_candidates,
+                                key=lambda c: math.hypot(float(c[0]) - cur_xy[0], float(c[1]) - cur_xy[1]),
+                            )
+                            next_target_xy = (float(best_exit[0]), float(best_exit[1]))
                         ord_run, run_upd, cur_xy, n_rot, did_reord = _optimize_perimeter_run(
                             run,
                             layer.paths,
@@ -1779,6 +2250,7 @@ def optimize_prusa_layer_continuity_layers(
                             line_width=line_width,
                             tolerance=tolerance,
                             allow_seam_rotate=allow_seam_rotate,
+                            next_target_xy=next_target_xy,
                         )
                         new_dep_order.extend(ord_run)
                         updates.update(run_upd)
@@ -1793,11 +2265,16 @@ def optimize_prusa_layer_continuity_layers(
                         ):
                             end_pos += 1
                         run = island_indices[pos:end_pos]
-                        # One-stroke zigzag paths are already built against the
-                        # rotated perimeter seam with the closing boundary-seal
-                        # sweep intentionally placed at the stroke tail: reorder
-                        # multiple disconnected islands if needed, but never
-                        # reverse a single-stroke zigzag path.
+                        # One-stroke *sealed* zigzag paths place their closing
+                        # boundary-seal sweep at the stroke tail; preserve their
+                        # direction while allowing island reordering. Non-sealed
+                        # zigzag strokes and all ordinary infill can freely flip
+                        # or rotate to achieve true minimum travel.
+                        run_exit = (
+                            layer_exit_candidates
+                            if (is_last_island and end_pos == len(island_indices))
+                            else None
+                        )
                         ord_run, run_upd, cur_xy, n_rot, did_reord = _optimize_infill_run(
                             run,
                             layer.paths,
@@ -1805,7 +2282,8 @@ def optimize_prusa_layer_continuity_layers(
                             cur_xy,
                             line_width=line_width,
                             tolerance=tolerance,
-                            allow_reverse_and_rotate=(not is_zigzag_replaced),
+                            allow_reverse_and_rotate=(not is_zigzag_sealed),
+                            exit_candidates=run_exit,
                         )
                         new_dep_order.extend(ord_run)
                         updates.update(run_upd)
@@ -1820,6 +2298,11 @@ def optimize_prusa_layer_continuity_layers(
                         ):
                             end_pos += 1
                         run = island_indices[pos:end_pos]
+                        run_exit = (
+                            layer_exit_candidates
+                            if (is_last_island and end_pos == len(island_indices))
+                            else None
+                        )
                         ord_run, run_upd, cur_xy, n_rot, did_reord = _optimize_infill_run(
                             run,
                             layer.paths,
@@ -1828,6 +2311,7 @@ def optimize_prusa_layer_continuity_layers(
                             line_width=line_width,
                             tolerance=tolerance,
                             allow_reverse_and_rotate=True,
+                            exit_candidates=run_exit,
                         )
                         new_dep_order.extend(ord_run)
                         updates.update(run_upd)
@@ -1914,15 +2398,47 @@ def _zigzag_replaced_layer_set(meta: dict[str, object]) -> set[int]:
     return set()
 
 
+def _zigzag_sealed_layer_set(meta: dict[str, object]) -> set[int]:
+    """Return layer indices whose one-stroke zigzag actually emitted boundary seal."""
+
+    zz_meta = meta.get("prusa_infill_zigzag_one_stroke")
+    if not isinstance(zz_meta, dict):
+        return set()
+    by_layer = zz_meta.get("by_layer")
+    if isinstance(by_layer, dict) and by_layer:
+        sealed: set[int] = set()
+        for key, item in by_layer.items():
+            if not isinstance(item, dict):
+                continue
+            try:
+                seal_len = float(item.get("boundary_seal_length_mm", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                seal_len = 0.0
+            if seal_len > 1e-6:
+                try:
+                    sealed.add(int(key))
+                except (TypeError, ValueError):
+                    continue
+        return sealed
+    # Fallback for synthetic metadata carrying only changed_layers (no by_layer stats).
+    return _zigzag_replaced_layer_set(meta)
+
+
 def optimize_prusa_layer_continuity_external_job(
     job: ExternalSourceJob,
     oriented_mesh: Mesh | None,
     config,
     *,
     route_boundary_travels: bool = True,
+    initial_start_xy: tuple[float, float] | np.ndarray | None = None,
     after_resin_layer_end_xy: Callable[
         [int, np.ndarray | None, tuple[float, float] | None, Sequence[int]],
         np.ndarray | None,
+    ]
+    | None = None,
+    next_layer_exit_candidates: Callable[
+        [int, Sequence[int]],
+        Sequence[tuple[float, float]] | None,
     ]
     | None = None,
 ) -> ExternalSourceJob:
@@ -1966,8 +2482,11 @@ def optimize_prusa_layer_continuity_external_job(
         oriented_mesh=oriented_mesh,
         config=config,
         zigzag_replaced_layers=_zigzag_replaced_layer_set(job.meta),
+        zigzag_sealed_layers=_zigzag_sealed_layer_set(job.meta),
         route_boundary_travels=route_boundary_travels,
+        initial_start_xy=initial_start_xy,
         after_resin_layer_end_xy=after_resin_layer_end_xy,
+        next_layer_exit_candidates=next_layer_exit_candidates,
     )
     if not report.changed_layers:
         return job
@@ -2040,9 +2559,15 @@ def optimize_prusa_layer_continuity_source_job(
     config,
     *,
     route_boundary_travels: bool = True,
+    initial_start_xy: tuple[float, float] | np.ndarray | None = None,
     after_resin_layer_end_xy: Callable[
         [int, np.ndarray | None, tuple[float, float] | None, Sequence[int]],
         np.ndarray | None,
+    ]
+    | None = None,
+    next_layer_exit_candidates: Callable[
+        [int, Sequence[int]],
+        Sequence[tuple[float, float]] | None,
     ]
     | None = None,
 ):
@@ -2099,8 +2624,11 @@ def optimize_prusa_layer_continuity_source_job(
         oriented_mesh=planning_mesh,
         config=config,
         zigzag_replaced_layers=_zigzag_replaced_layer_set(job.meta),
+        zigzag_sealed_layers=_zigzag_sealed_layer_set(job.meta),
         route_boundary_travels=route_boundary_travels,
+        initial_start_xy=initial_start_xy,
         after_resin_layer_end_xy=after_resin_layer_end_xy,
+        next_layer_exit_candidates=next_layer_exit_candidates,
     )
     if not report.changed_layers:
         return job
@@ -2172,9 +2700,15 @@ def route_prusa_contour_travels(
     planning_mesh: Mesh,
     config,
     *,
+    initial_start_xy: tuple[float, float] | np.ndarray | None = None,
     after_resin_layer_end_xy: Callable[
         [int, np.ndarray | None, tuple[float, float] | None, Sequence[int]],
         np.ndarray | None,
+    ]
+    | None = None,
+    next_layer_exit_candidates: Callable[
+        [int, Sequence[int]],
+        Sequence[tuple[float, float]] | None,
     ]
     | None = None,
 ):
@@ -2185,7 +2719,9 @@ def route_prusa_contour_travels(
         planning_mesh,
         config,
         route_boundary_travels=True,
+        initial_start_xy=initial_start_xy,
         after_resin_layer_end_xy=after_resin_layer_end_xy,
+        next_layer_exit_candidates=next_layer_exit_candidates,
     )
 
 

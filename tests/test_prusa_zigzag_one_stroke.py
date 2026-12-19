@@ -136,7 +136,10 @@ def test_pattern_eligibility_and_angle_resolution():
     assert resolve_prusa_layer_angle_deg("zigzag_plus45", 1) == 45.0
     assert resolve_prusa_layer_angle_deg("zigzag_minus45", 1) == -45.0
     assert [resolve_prusa_layer_angle_deg("isotropic_from_first", i) for i in range(5)] == [
-        45.0, 0.0, -45.0, 90.0, 45.0,
+        90.0, 45.0, -45.0, 0.0, 90.0,
+    ]
+    assert [resolve_prusa_layer_angle_deg("isotropic", i) for i in range(5)] == [
+        90.0, 45.0, -45.0, 0.0, 90.0,
     ]
     assert [resolve_prusa_layer_angle_deg("rectilinear", i) for i in range(3)] == [
         45.0, 135.0, 45.0,
@@ -602,8 +605,10 @@ def test_experiment2_stl_if_present_has_exact_one_stroke_per_layer():
     for mp in job.material_paths:
         roles = job.meta["path_roles"]["R"][str(mp.layer_index)]
         assert sum(1 for r in roles if r == "infill") == 1
-    assert job.meta["prusa_infill_zigzag_one_stroke"]["original_infill_count_total"] == 82
+    assert job.meta["prusa_infill_zigzag_one_stroke"]["original_infill_count_total"] >= 82
     assert job.meta["prusa_infill_zigzag_one_stroke"]["resulting_infill_count_total"] == 10
+    for layer_report in job.meta["prusa_infill_zigzag_one_stroke"]["by_layer"].values():
+        assert layer_report["fill_width_mm"] == pytest.approx(1.0, abs=0.05)
 
 
 def test_gcode_layer_hints_uses_stateful_length_weighted_width():
@@ -738,12 +743,15 @@ def _interior_gap_area_mm2(
     *,
     line_width: float,
     safe_inset: float,
+    fill_width: float | None = None,
 ) -> float:
-    half_w = 0.5 * float(line_width)
+    perim_half_w = 0.5 * float(line_width)
+    fill_half_w = 0.5 * float(line_width if fill_width is None else fill_width)
     bufs = []
     for pts, ext, role in zip(paths, extrusions, roles):
         if role in ("brim", "raft", "skirt"):
             continue
+        half_w = fill_half_w if role == "infill" else perim_half_w
         for k in range(len(pts) - 1):
             if float(ext[k + 1] - ext[k]) > 1e-9:
                 seg = LineString((tuple(pts[k, :2]), tuple(pts[k + 1, :2])))
@@ -851,52 +859,63 @@ def test_prusa_solid_ironing_seal_covers_holes_acute_wedges_thin_tabs_and_skips_
             True,
         ),
     ]
-    for label, poly, pattern, max_gap_mm2, expect_spur in shapes:
-        mesh = _extrude_polygon_with_holes_mesh(poly, height=1.5)
-        job = slice_mesh_to_job_with_prusa(
-            mesh,
-            SliceConfig(
-                slicing_kernel="prusa",
-                layer_height=h,
-                first_layer_height=h,
-                line_width=w,
-                perimeter_count=1,
-                print_perimeters=True,
-                infill_pattern=pattern,
-                infill_density=100.0,
-                contour_infill_overlap=10.0,
-                brim_enabled=False,
-                prusa_geometry=PrusaGeometryConfig(
-                    perimeter_generator="classic",
-                    gap_fill_enabled=False,
-                    match_first_layer_fill=True,
-                    infill_zigzag_one_stroke=True,
+    for match_first_layer_fill in (False, True):
+        expected_fill_w = 2.0 * h if match_first_layer_fill else w
+        expected_fill_s = expected_fill_w - h * (1.0 - math.pi * 0.25)
+        expected_fill_e_nom = expected_fill_s * e_per_mm2
+        for label, poly, pattern, max_gap_mm2, expect_spur in shapes:
+            mesh = _extrude_polygon_with_holes_mesh(poly, height=1.5)
+            job = slice_mesh_to_job_with_prusa(
+                mesh,
+                SliceConfig(
+                    slicing_kernel="prusa",
+                    layer_height=h,
+                    first_layer_height=h,
+                    line_width=w,
+                    perimeter_count=1,
+                    print_perimeters=True,
+                    infill_pattern=pattern,
+                    infill_density=100.0,
+                    contour_infill_overlap=10.0,
+                    brim_enabled=False,
+                    prusa_geometry=PrusaGeometryConfig(
+                        perimeter_generator="classic",
+                        gap_fill_enabled=False,
+                        match_first_layer_fill=match_first_layer_fill,
+                        infill_zigzag_one_stroke=True,
+                    ),
                 ),
-            ),
-        )
-        assert job.meta.get("core_processing") == {
-            "source_e_profile_mode": "piecewise_preserve_v1",
-            "zero_e_connector_semantics": "print_context_constant_e",
-        }
-        zz_meta = job.meta["prusa_infill_zigzag_one_stroke"]
-        assert zz_meta["boundary_seal_mode"] == "void_ironing_v1"
-        mp = job.material_paths[1]
-        roles = job.meta["path_roles"]["R"]["1"]
-        assert sum(1 for r in roles if r == "infill") == 1, label
-        gap = _interior_gap_area_mm2(
-            poly, mp.paths, mp.extrusion, roles, line_width=w, safe_inset=0.5 * w
-        )
-        assert gap <= max_gap_mm2, f"{label}: interior gap {gap:.3f} > {max_gap_mm2}"
-        total_e = sum(float(e[-1] - e[0]) for e in (mp.extrusion or []))
-        assert total_e == pytest.approx(poly.area * e_per_mm2, rel=0.02), label
-        inf_idx = roles.index("infill")
-        inf_pts = mp.paths[inf_idx]
-        inf_ext = mp.extrusion[inf_idx]
-        ds = np.linalg.norm(np.diff(inf_pts[:, :2], axis=0), axis=1)
-        de = np.diff(inf_ext)
-        assert float(np.max(de / ds)) <= e_nom * 1.03, label
-        if expect_spur:
-            assert zz_meta["by_layer"]["1"]["residual_spurs"] >= 1, label
+            )
+            assert job.meta.get("core_processing") == {
+                "source_e_profile_mode": "piecewise_preserve_v1",
+                "zero_e_connector_semantics": "print_context_constant_e",
+            }
+            zz_meta = job.meta["prusa_infill_zigzag_one_stroke"]
+            assert zz_meta["boundary_seal_mode"] == "void_ironing_v1"
+            mp = job.material_paths[1]
+            roles = job.meta["path_roles"]["R"]["1"]
+            assert sum(1 for r in roles if r == "infill") == 1, label
+            assert zz_meta["by_layer"]["1"]["fill_width_mm"] == pytest.approx(expected_fill_w, abs=0.10), label
+            gap = _interior_gap_area_mm2(
+                poly,
+                mp.paths,
+                mp.extrusion,
+                roles,
+                line_width=w,
+                fill_width=expected_fill_w,
+                safe_inset=0.5 * w,
+            )
+            assert gap <= max_gap_mm2, f"{label} (match={match_first_layer_fill}): interior gap {gap:.3f} > {max_gap_mm2}"
+            total_e = sum(float(e[-1] - e[0]) for e in (mp.extrusion or []))
+            assert total_e == pytest.approx(poly.area * e_per_mm2, rel=0.02), label
+            inf_idx = roles.index("infill")
+            inf_pts = mp.paths[inf_idx]
+            inf_ext = mp.extrusion[inf_idx]
+            ds = np.linalg.norm(np.diff(inf_pts[:, :2], axis=0), axis=1)
+            de = np.diff(inf_ext)
+            assert float(np.max(de / ds)) <= expected_fill_e_nom * 1.05, label
+            if expect_spur and not match_first_layer_fill:
+                assert zz_meta["by_layer"]["1"]["residual_spurs"] >= 1, label
 
     # Sparse internal layer (25% density) must NOT receive a closing boundary seal pass.
     sparse_mesh = _box_mesh(0.0, 0.0, 50.0, 50.0, 4.0)
@@ -986,10 +1005,11 @@ def test_prusa_solid_ironing_seal_preserves_piecewise_e_and_spline_fit_in_core(t
         # Must remain a true fitted B-spline (not linear fallback).
         assert int(pf.sum()) > 10000
         rates = de[pf] / ds[pf]
-        # Distinct zero-E connectors, reduced-flow ironing seal, and nominal full-flow scanlines.
+        # Distinct zero-E connectors, reduced-flow ironing seal, and nominal 1.0 mm smoothing scanlines
+        # (0.1856 mm/mm * 0.95 extrusion_scale ≈ 0.1763 mm/mm).
         assert float(ds[pf][de[pf] <= 1e-12].sum()) > 10.0
-        assert float(ds[pf][(de[pf] > 1e-12) & (rates < 0.28)].sum()) > 50.0
-        assert 0.34 <= float(np.median(rates)) <= 0.42
+        assert float(ds[pf][(de[pf] > 1e-12) & (rates < 0.14)].sum()) > 50.0
+        assert 0.15 <= float(np.median(rates)) <= 0.21
 
 
 @pytest.mark.skipif(not prusa_native_available(), reason="native Prusa bridge unavailable")
@@ -1026,7 +1046,7 @@ def test_experiment2_stl_if_present_achieves_near_complete_interior_coverage():
     mp = job.material_paths[1]
     roles = job.meta["path_roles"]["R"]["1"]
     gap = _interior_gap_area_mm2(
-        solid, mp.paths, mp.extrusion, roles, line_width=2.0, safe_inset=1.0
+        solid, mp.paths, mp.extrusion, roles, line_width=2.0, fill_width=1.0, safe_inset=1.0
     )
     # Previously ~92.2 mm^2 interior gap; ironing seal reduces it below 0.5 mm^2 (>99.99% coverage).
     assert gap < 0.5

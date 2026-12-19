@@ -558,7 +558,9 @@ def slice_mesh_to_job(
     mesh: Mesh,
     config: SliceConfig,
     *,
+    initial_start_xy=None,
     after_resin_layer_end_xy=None,
+    next_layer_exit_candidates=None,
 ) -> ExternalSourceJob:
     # Covers direct Python and command-line slicing.  The UI adds an outer
     # guard so its Core export phase is limited too; the limiter is re-entrant.
@@ -574,7 +576,9 @@ def _slice_mesh_to_job_limited(
     mesh: Mesh,
     config: SliceConfig,
     *,
+    initial_start_xy=None,
     after_resin_layer_end_xy=None,
+    next_layer_exit_candidates=None,
 ) -> ExternalSourceJob:
     if config.infill_pattern == "isotropic":
         _validate_isotropic_infill_schedule(mesh, config)
@@ -595,7 +599,9 @@ def _slice_mesh_to_job_limited(
         job = slice_mesh_to_job_with_prusa(
             mesh,
             config,
+            initial_start_xy=initial_start_xy,
             after_resin_layer_end_xy=after_resin_layer_end_xy,
+            next_layer_exit_candidates=next_layer_exit_candidates,
         )
         if config.honeycomb_pathing.enabled:
             # This stays after the native boundary: the add-on consumes a
@@ -6596,6 +6602,168 @@ def _connect_zigzag_infill_paths(
     )
 
 
+def _subdivide_long_xy_chords(
+    path: np.ndarray,
+    max_chord: float,
+) -> np.ndarray:
+    """Insert collinear points on segments longer than ``max_chord``, keeping all vertices."""
+
+    pts = np.asarray(path, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[0] < 2 or pts.shape[1] < 2 or max_chord <= 0.0:
+        return np.asarray(path, dtype=np.float32)
+    xy = pts[:, :2]
+    deltas = np.diff(xy, axis=0)
+    lens = np.hypot(deltas[:, 0], deltas[:, 1])
+    if not bool(np.any(lens > max_chord)):
+        return np.asarray(xy, dtype=np.float32)
+    out: list[tuple[float, float]] = [(float(xy[0, 0]), float(xy[0, 1]))]
+    for i, seg_len in enumerate(lens):
+        x0, y0 = float(xy[i, 0]), float(xy[i, 1])
+        x1, y1 = float(xy[i + 1, 0]), float(xy[i + 1, 1])
+        if seg_len > max_chord:
+            n_sub = int(math.ceil(float(seg_len) / max_chord))
+            for step_i in range(1, n_sub):
+                t = step_i / n_sub
+                out.append((x0 + (x1 - x0) * t, y0 + (y1 - y0) * t))
+        out.append((x1, y1))
+    return np.asarray(out, dtype=np.float32)
+
+
+def _connect_closed_brim_loops_in_corridor(
+    paths: list[np.ndarray],
+    corridor,
+    line_width: float,
+    tolerance: float,
+) -> list[np.ndarray]:
+    """Join nested closed Brim rings inside the same corridor polygon into one stroke."""
+
+    if len(paths) < 2 or corridor.is_empty:
+        return paths
+
+    if isinstance(corridor, Polygon):
+        corridor_polys = [corridor]
+    elif isinstance(corridor, MultiPolygon):
+        corridor_polys = list(corridor.geoms)
+    elif isinstance(corridor, GeometryCollection):
+        corridor_polys = [geom for geom in corridor.geoms if isinstance(geom, Polygon)]
+    else:
+        return paths
+    if not corridor_polys:
+        return paths
+
+    safe_corridor = corridor.buffer(max(tolerance * 10.0, 1e-7), join_style="round")
+    closed_tol = max(tolerance * 20.0, 1e-3)
+    max_bridge = max(line_width * 4.0, tolerance * 50.0)
+
+    grouped: dict[int, list[int]] = defaultdict(list)
+    ungrouped: list[int] = []
+    for idx, raw in enumerate(paths):
+        arr = np.asarray(raw, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[0] < 4 or not _is_closed_path(arr, closed_tol):
+            ungrouped.append(idx)
+            continue
+        probe = Point(float(arr[0, 0]), float(arr[0, 1]))
+        assigned = None
+        for poly_idx, poly in enumerate(corridor_polys):
+            if poly.buffer(max(tolerance * 10.0, 1e-6)).covers(probe):
+                assigned = poly_idx
+                break
+        if assigned is None:
+            ungrouped.append(idx)
+        else:
+            grouped[assigned].append(idx)
+
+    if not any(len(indices) >= 2 for indices in grouped.values()):
+        return paths
+
+    result: list[np.ndarray] = [paths[idx] for idx in ungrouped]
+    for indices in grouped.values():
+        if len(indices) < 2:
+            result.extend(paths[idx] for idx in indices)
+            continue
+
+        def _ring_rank(path_idx: int) -> tuple[float, float]:
+            arr = np.asarray(paths[path_idx], dtype=np.float64)[:, :2]
+            line = LineString(arr)
+            area = 0.0
+            try:
+                poly = Polygon(arr)
+                area = abs(float(poly.area)) if poly.is_valid else abs(float(poly.buffer(0).area))
+            except Exception:
+                area = 0.0
+            return (area, float(line.length))
+
+        ordered = sorted(indices, key=_ring_rank, reverse=True)
+        ring_lines = {idx: LineString(np.asarray(paths[idx], dtype=np.float64)[:, :2]) for idx in ordered}
+
+        stitched_parts: list[np.ndarray] = []
+        first_ring = np.asarray(paths[ordered[0]], dtype=np.float64)[:, :2]
+        stitched_parts.append(first_ring)
+        prev_end = first_ring[-1]
+        prev_dir = first_ring[-1] - first_ring[-2]
+        prev_norm = float(np.linalg.norm(prev_dir))
+        if prev_norm > 1e-12:
+            prev_dir = prev_dir / prev_norm
+        else:
+            prev_dir = None
+
+        all_joined = True
+        for step_pos, next_idx in enumerate(ordered[1:], start=1):
+            ring = np.asarray(paths[next_idx], dtype=np.float64)[:, :2]
+            open_ring = ring[:-1]
+            if len(open_ring) < 3:
+                all_joined = False
+                break
+            dists = np.linalg.norm(open_ring - prev_end, axis=1)
+            start_i = int(np.argmin(dists))
+            bridge_len = float(dists[start_i])
+            if bridge_len > max_bridge:
+                all_joined = False
+                break
+            bridge = LineString([
+                (float(prev_end[0]), float(prev_end[1])),
+                (float(open_ring[start_i, 0]), float(open_ring[start_i, 1])),
+            ])
+            if not safe_corridor.covers(bridge):
+                all_joined = False
+                break
+            prev_ring_idx = ordered[step_pos - 1]
+            crossed_other = False
+            for other_idx, other_line in ring_lines.items():
+                if other_idx in (prev_ring_idx, next_idx):
+                    continue
+                if bridge.crosses(other_line) or bridge.intersects(other_line):
+                    crossed_other = True
+                    break
+            if crossed_other:
+                all_joined = False
+                break
+
+            rotated_fwd = np.vstack((open_ring[start_i:], open_ring[: start_i + 1]))
+            chosen = rotated_fwd
+            if prev_dir is not None and len(rotated_fwd) >= 2:
+                fwd_vec = rotated_fwd[1] - rotated_fwd[0]
+                fwd_norm = float(np.linalg.norm(fwd_vec))
+                if fwd_norm > 1e-12 and float(np.dot(fwd_vec / fwd_norm, prev_dir)) < 0.0:
+                    rev_open = open_ring[::-1]
+                    rev_start = (len(open_ring) - 1) - start_i
+                    chosen = np.vstack((rev_open[rev_start:], rev_open[: rev_start + 1]))
+
+            stitched_parts.append(chosen)
+            prev_end = chosen[-1]
+            end_vec = chosen[-1] - chosen[-2]
+            end_norm = float(np.linalg.norm(end_vec))
+            prev_dir = end_vec / end_norm if end_norm > 1e-12 else prev_dir
+
+        if all_joined and stitched_parts:
+            merged = _dedupe_consecutive(np.vstack(stitched_parts), tolerance)
+            result.append(np.asarray(merged, dtype=np.float32))
+        else:
+            result.extend(paths[idx] for idx in indices)
+
+    return result
+
+
 def _connect_brim_paths_one_stroke(
     paths: list[np.ndarray],
     line_width: float,
@@ -6641,8 +6809,19 @@ def _connect_brim_paths_one_stroke(
         adjacent_scanlines_only=False,
         follow_boundaries=True,
     )
+    if len(connected) > 1:
+        connected = _connect_closed_brim_loops_in_corridor(
+            connected,
+            corridor,
+            line_width=line_width,
+            tolerance=tolerance,
+        )
+
+    # Balance long straight Brim chords against dense rounded-corner segments
+    # while keeping every original vertex intact for provenance matching.
+    max_chord = max(float(line_width) * 4.0, 8.0)
     return [
-        np.asarray(path, dtype=np.float32)
+        _subdivide_long_xy_chords(np.asarray(path, dtype=np.float32), max_chord)
         for path in connected
         if np.asarray(path).ndim == 2 and np.asarray(path).shape[0] >= 2
     ]

@@ -38,9 +38,9 @@ def test_isotropic_schedule_is_forwarded_as_explicit_prusa_fill_angles(monkeypat
     )
 
     assert received["infill_pattern"] == "rectilinear"
-    assert received["fill_angle_schedule"] == [45.0, 0.0, -45.0, 90.0]
+    assert received["fill_angle_schedule"] == [90.0, 45.0, -45.0, 0.0]
     assert received["perimeter_infill_overlap"] == 2.0
-    assert job.meta["slicing"]["prusa_fill_angle_schedule"] == [45.0, 0.0, -45.0, 90.0]
+    assert job.meta["slicing"]["prusa_fill_angle_schedule"] == [90.0, 45.0, -45.0, 0.0]
 
 
 def test_prusa_old_isotropic_still_rejects_a_four_mm_part():
@@ -59,7 +59,7 @@ def test_prusa_old_isotropic_still_rejects_a_four_mm_part():
 @pytest.mark.parametrize(
     ("pattern", "native_pattern", "angles"),
     [
-        ("isotropic_from_first", "rectilinear", [45.0, 0.0, -45.0, 90.0]),
+        ("isotropic_from_first", "rectilinear", [90.0, 45.0, -45.0, 0.0]),
         ("zigzag_vertical", "rectilinear", [90.0]),
         ("concentric", "concentric", []),
     ],
@@ -291,6 +291,7 @@ def test_prusa_backend_forwards_native_geometry_and_path_controls(monkeypatch):
         elephant_foot_compensation=0.05,
         avoid_crossing_max_detour=12.0,
         seam_position="rear",
+        min_travel=False,
     )
     job = slice_mesh_to_job_with_prusa(
         Mesh(_cube_triangles(10.0)),
@@ -315,6 +316,31 @@ def test_prusa_backend_forwards_native_geometry_and_path_controls(monkeypatch):
     assert received["avoid_crossing_max_detour"] == 12.0
     assert received["seam_position"] == "rear"
     assert job.meta["slicing"]["prusa_geometry"] == geometry.to_metadata()
+
+
+def test_prusa_backend_min_travel_overrides_native_seam_position(monkeypatch):
+    received: dict[str, object] = {}
+
+    class Native:
+        def slice_print_paths(self, vertices, faces, **kwargs):
+            received.update(kwargs)
+            return {"layers": []}
+
+    monkeypatch.setattr("kuka_slicer.prusa_backend.require_native", lambda: Native())
+    for seam in ("random", "aligned", "rear", "nearest"):
+        received.clear()
+        geometry = PrusaGeometryConfig(seam_position=seam, min_travel=True)
+        slice_mesh_to_job_with_prusa(
+            Mesh(_cube_triangles(10.0)),
+            SliceConfig(
+                slicing_kernel="prusa",
+                layer_height=0.5,
+                first_layer_height=0.5,
+                line_width=2.0,
+                prusa_geometry=geometry,
+            ),
+        )
+        assert received["seam_position"] == "nearest"
 
 
 def _cube_triangles(size: float) -> np.ndarray:
