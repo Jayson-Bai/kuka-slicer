@@ -141,7 +141,9 @@ class RsiTimingAccumulator:
         unquantified = sum(
             self.event_counts.get(name, 0)
             for name in (
-                "heat_cf", "heat_resin",
+                "heat_cf",
+                "heat_resin",
+                "pause_material_change",
             )
         )
         return {

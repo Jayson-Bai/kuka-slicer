@@ -15,10 +15,15 @@ from .stl_io import Mesh
 from .prusa_contour_travel import optimize_prusa_layer_continuity_external_job
 from .prusa_short_infill import filter_short_prusa_infill_external_job
 from .prusa_zigzag_one_stroke import apply_prusa_infill_zigzag_one_stroke_external_job
+from .soluble_support_staging import (
+    assemble_staged_soluble_support_job,
+    split_soluble_support_from_job,
+)
 from .slicer import (
     DEFAULT_MATERIAL_PROCESS,
     SliceConfig,
     _connect_brim_paths_one_stroke,
+    effective_support_body_spacing_mm,
     orient_mesh_for_build_axis,
 )
 
@@ -99,11 +104,56 @@ def slice_mesh_to_job_with_prusa(
     faces = np.arange(vertices.shape[0], dtype=np.int32).reshape(-1, 3)
 
     native = require_native()
-    native_options: dict[str, bool] = {}
+    native_options: dict[str, object] = {}
     if config.prusa_geometry.match_first_layer_fill:
         if not getattr(native, "supports_match_first_layer_fill", False):
             raise PrusaBridgeUnavailable("按首层参数打印需要重新构建并加载 Prusa 原生桥接")
         native_options["match_first_layer_fill"] = True
+    if config.prusa_support.enabled:
+        if not getattr(native, "supports_soluble_support", False):
+            raise PrusaBridgeUnavailable("水溶支撑功能需要重新构建并加载 Prusa 原生桥接")
+        support_lw = (
+            float(config.prusa_support.extrusion_width_mm)
+            if float(config.prusa_support.extrusion_width_mm) > 0.0
+            else float(config.line_width)
+        )
+        eff_center_spacing = effective_support_body_spacing_mm(
+            float(config.prusa_support.spacing_mm),
+            support_lw,
+        )
+        # PrusaSlicer ``support_material_spacing`` specifies clear gap between adjacent support
+        # extrusions (pitch = support_material_spacing + extrusion_width).  Convert from our
+        # unified center-to-center spacing (capped at <= 2 * line_width) so 2.5D supports match
+        # freeform curved supports with <= 1 * line_width clear gap and zero bridging sag.
+        prusa_clear_gap = max(0.5, eff_center_spacing - support_lw)
+        native_options.update(
+            {
+                "support_material": True,
+                "support_material_auto": True,
+                "support_material_buildplate_only": bool(config.prusa_support.buildplate_only),
+                "support_material_style": str(config.prusa_support.style),
+                "support_material_contact_distance": float(config.prusa_support.contact_distance_mm),
+                "support_material_bottom_contact_distance": float(
+                    config.prusa_support.contact_distance_mm
+                ),
+                "support_material_synchronize_layers": bool(
+                    config.prusa_support.synchronize_layers
+                ),
+                "support_material_extrusion_width": float(config.prusa_support.extrusion_width_mm),
+                "support_material_pattern": str(config.prusa_support.pattern),
+                "support_material_spacing": float(prusa_clear_gap),
+                "support_material_with_sheath": bool(config.prusa_support.with_sheath),
+                "support_material_interface_layers": int(config.prusa_support.interface_layers),
+                "support_material_bottom_interface_layers": -1,
+                "support_material_interface_pattern": str(config.prusa_support.interface_pattern),
+                "support_material_interface_spacing": float(
+                    config.prusa_support.interface_spacing_mm
+                ),
+                "support_material_xy_spacing": float(config.prusa_support.xy_spacing_mm),
+                "support_material_threshold": int(config.prusa_support.threshold_deg),
+                "support_material_closing_radius": float(config.prusa_support.closing_radius_mm),
+            }
+        )
     result = native.slice_print_paths(
         vertices,
         faces,
@@ -232,6 +282,9 @@ def slice_mesh_to_job_with_prusa(
         ),
         native_gcode_translation_mm=tuple(float(value) for value in -placement),
     )
+    extracted_support_layers = []
+    if config.prusa_support.enabled and config.prusa_support.stage_before_part:
+        extracted_support_layers, job = split_soluble_support_from_job(job)
     if not config.honeycomb_pathing.enabled:
         if config.prusa_geometry.infill_zigzag_one_stroke:
             job = apply_prusa_infill_zigzag_one_stroke_external_job(
@@ -257,6 +310,16 @@ def slice_mesh_to_job_with_prusa(
             initial_start_xy=initial_start_xy,
             after_resin_layer_end_xy=after_resin_layer_end_xy,
             next_layer_exit_candidates=next_layer_exit_candidates,
+        )
+    if config.prusa_support.enabled and config.prusa_support.stage_before_part:
+        job = assemble_staged_soluble_support_job(
+            extracted_support_layers,
+            job,
+            support_config=config.prusa_support,
+            line_width_mm=float(config.line_width),
+            layer_height_mm=float(config.layer_height),
+            optimize_travel=bool(config.prusa_geometry.min_travel),
+            one_stroke_connect=bool(config.prusa_geometry.infill_zigzag_one_stroke),
         )
     return job
 
@@ -490,6 +553,7 @@ def _prusa_metadata(
             "travel_source": "prusa_avoid_crossing_perimeters",
             "source_layer_count": len(source_layers),
             "prusa_raft": config.prusa_raft.to_metadata(),
+            "prusa_support": config.prusa_support.to_metadata(),
             "prusa_brim": {
                 "enabled": config.brim_enabled,
                 "width": config.brim_width_mm,

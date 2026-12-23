@@ -262,40 +262,61 @@ def validate_z_safety_arrays(
     tc_resin_ev = _code_of(event_type_vocab, "tool_change_resin")
     tc_cf_ev = _code_of(event_type_vocab, "tool_change_cf")
     cut_ev = _code_of(event_type_vocab, "cut")
+    pause_mc_ev = _code_of(event_type_vocab, "pause_material_change")
 
-    # 1. Planar monotonic global floor check: if deposited print geometry itself
-    # never steps downward in Z, NO active motion after printing starts may ever
-    # dip below the highest already-printed Z.
+    # 1. Planar monotonic floor check: when pause_material_change splits a
+    # multi-stage job (e.g. Stage 0 PVA support followed by Stage 1 PLA part),
+    # validate monotonicity independently inside each stage so intentional
+    # cross-stage descent back to Stage 1 Layer 0 is allowed while intra-stage
+    # dips remain strictly blocked.
+    stage_bounds: list[tuple[int, int]] = []
+    if pause_mc_ev is not None:
+        pause_indices = np.flatnonzero((event_flag != 0) & (event_type == pause_mc_ev))
+        prev_start = 0
+        for pause_idx in pause_indices.tolist():
+            stage_bounds.append((prev_start, int(pause_idx)))
+            prev_start = int(pause_idx) + 1
+        stage_bounds.append((prev_start, n))
+    else:
+        stage_bounds.append((0, n))
+
     planar_monotonic = False
-    if has_print:
-        print_idx = np.flatnonzero(spatial_print)
-        print_diffs = part_z[print_idx] - running_printed_max[print_idx]
-        planar_monotonic = bool(np.all(print_diffs >= -tol_mm))
-        check_start_idx: int | None = int(print_idx[0]) if planar_monotonic else None
-        if not planar_monotonic:
-            # Handle the edge case where an isolated layer-0 primeline sits
-            # slightly above a hand-crafted layer-0 fixture while all part
-            # print paths themselves are strictly planar and monotonic.
+    stage_monotonic_flags: list[bool] = []
+    for stage_start, stage_end in stage_bounds:
+        if stage_end <= stage_start:
+            continue
+        stage_spatial_print = np.zeros(n, dtype=bool)
+        stage_spatial_print[stage_start:stage_end] = spatial_print[stage_start:stage_end]
+        if not np.any(stage_spatial_print):
+            continue
+        stage_signal = np.where(stage_spatial_print, part_z, -np.inf)
+        stage_running_max = np.maximum.accumulate(stage_signal)
+        print_idx = np.flatnonzero(stage_spatial_print)
+        print_diffs = part_z[print_idx] - stage_running_max[print_idx]
+        stage_planar_monotonic = bool(np.all(print_diffs >= -tol_mm))
+        check_start_idx: int | None = int(print_idx[0]) if stage_planar_monotonic else None
+        if not stage_planar_monotonic:
             first_pid = int(path_id[int(print_idx[0])])
             part_print_idx = print_idx[path_id[print_idx] != first_pid]
             if part_print_idx.size > 0:
                 sub_printed = np.where(
-                    spatial_print & (path_id != first_pid), part_z, -np.inf
+                    stage_spatial_print & (path_id != first_pid), part_z, -np.inf
                 )
                 sub_running_max = np.maximum.accumulate(sub_printed)
                 if bool(
                     np.all(part_z[part_print_idx] - sub_running_max[part_print_idx] >= -tol_mm)
                 ):
-                    planar_monotonic = True
+                    stage_planar_monotonic = True
                     check_start_idx = int(part_print_idx[0])
-                    running_printed_max = sub_running_max
-        if planar_monotonic and check_start_idx is not None:
+                    stage_running_max = sub_running_max
+        stage_monotonic_flags.append(stage_planar_monotonic)
+        if stage_planar_monotonic and check_start_idx is not None:
             check_mask = np.zeros(n, dtype=bool)
-            check_mask[check_start_idx:] = True
+            check_mask[check_start_idx:stage_end] = True
             if comp_code is not None:
                 check_mask &= role != comp_code
             below = np.flatnonzero(
-                check_mask & (part_z < running_printed_max - tol_mm)
+                check_mask & (part_z < stage_running_max - tol_mm)
             )
             if below.size > 0:
                 idx = int(below[0])
@@ -303,8 +324,10 @@ def validate_z_safety_arrays(
                     "Core Z safety boundary violated: active tool dipped below "
                     f"printed height at seq={int(seq[idx])}, layer={int(layer_index[idx])}, "
                     f"tool_id={int(tool_id[idx])}, part_z={part_z[idx]:.4f}mm < "
-                    f"printed_max_z={running_printed_max[idx]:.4f}mm"
+                    f"printed_max_z={stage_running_max[idx]:.4f}mm"
                 )
+    if stage_monotonic_flags:
+        planar_monotonic = all(stage_monotonic_flags)
 
     # 2. Universal (planar + curved) fiber CUT -> tool_change_resin checks:
     #    - Never descend between CUT peak and tool_change_resin event;

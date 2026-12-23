@@ -1,0 +1,585 @@
+"""Route-B freeform curved soluble-support (PVA) tests and Core NPZ verification."""
+
+from __future__ import annotations
+
+from collections import Counter
+import io
+import json
+from pathlib import Path
+import struct
+
+import numpy as np
+import pytest
+
+from kuka_slicer.curved_soluble_support import build_freeform_curved_soluble_support_job
+from kuka_slicer.extrusion_compensator import compensate_extrusion
+from kuka_slicer.prusa_bridge import require_native
+from kuka_slicer.slicer import PrusaGeometryConfig, PrusaSupportConfig, SliceConfig
+from kuka_slicer.stl_io import Mesh
+from kuka_slicer.surface_mapper.contracts import SourceNPZ, SurfaceTarget
+from kuka_slicer.surface_mapper.mesh_heightfield import (
+    extract_mesh_bottom_heightfield,
+    extrude_footprint_prism_mesh,
+    unwarp_mesh_by_heightfield,
+)
+from kuka_slicer.surface_mapper.progression import LayerProgression
+
+
+def _make_pitched_airfoil_wing_mesh(
+    chord_mm: float = 55.0,
+    span_mm: float = 80.0,
+    thickness_ratio: float = 0.14,
+    pitch_deg: float = 8.0,
+    n_chord: int = 28,
+) -> Mesh:
+    """Build a watertight 3-D pitched NACA-like cambered wing mesh for tests."""
+
+    # Cosine spacing along chord for smooth leading edge.
+    beta = np.linspace(0.0, np.pi, n_chord)
+    xc = 0.5 * (1.0 - np.cos(beta))
+    yt = 5.0 * thickness_ratio * (
+        0.2969 * np.sqrt(np.maximum(xc, 0.0))
+        - 0.1260 * xc
+        - 0.3516 * xc**2
+        + 0.2843 * xc**3
+        - 0.1036 * xc**4
+    )
+    # Mild camber + nose-up pitch gives a realistic curved bottom airfoil surface.
+    yc = 0.03 * np.sin(np.pi * xc)
+    zu = (yc + yt) * chord_mm
+    zl = (yc - yt) * chord_mm
+    x_pts = xc * chord_mm
+
+    # Rotate around leading edge by -pitch_deg so trailing edge sits lower.
+    rad = np.radians(pitch_deg)
+    ca, sa = np.cos(rad), np.sin(rad)
+
+    # Build closed 2-D profile loop (upper LE->TE, then lower TE->LE excluding duplicates).
+    upper = np.column_stack((x_pts, zu))
+    lower = np.column_stack((x_pts[-2:0:-1], zl[-2:0:-1]))
+    loop_2d = np.vstack((upper, lower))
+    rx = loop_2d[:, 0] * ca + loop_2d[:, 1] * sa
+    rz = -loop_2d[:, 0] * sa + loop_2d[:, 1] * ca
+    rx -= rx.min()
+    rz -= rz.min()
+    n = len(rx)
+
+    tris: list[list[list[float]]] = []
+    # Side skin along Y in [0, span_mm].
+    for i in range(n):
+        j = (i + 1) % n
+        p00 = [float(rx[i]), 0.0, float(rz[i])]
+        p10 = [float(rx[j]), 0.0, float(rz[j])]
+        p01 = [float(rx[i]), span_mm, float(rz[i])]
+        p11 = [float(rx[j]), span_mm, float(rz[j])]
+        tris.append([p00, p10, p11])
+        tris.append([p00, p11, p01])
+
+    # End caps at y=0 and y=span_mm (fan from interior centroid).
+    cx = float(np.mean(rx))
+    cz = float(np.mean(rz))
+    for i in range(n):
+        j = (i + 1) % n
+        tris.append([[cx, 0.0, cz], [float(rx[j]), 0.0, float(rz[j])], [float(rx[i]), 0.0, float(rz[i])]])
+        tris.append([[cx, span_mm, cz], [float(rx[i]), span_mm, float(rz[i])], [float(rx[j]), span_mm, float(rz[j])]])
+
+    return Mesh(triangles=np.asarray(tris, dtype=np.float32))
+
+
+def _edge_degree_counts(triangles: np.ndarray) -> dict[int, int]:
+    v = np.round(triangles, 4)
+    edges: Counter[tuple[tuple[float, float, float], tuple[float, float, float]]] = Counter()
+    for tri in v:
+        pts = [tuple(tri[0]), tuple(tri[1]), tuple(tri[2])]
+        for a, b in ((pts[0], pts[1]), (pts[1], pts[2]), (pts[2], pts[0])):
+            edges[tuple(sorted((a, b)))] += 1
+    return dict(Counter(edges.values()))
+
+
+def _mesh_to_binary_stl_bytes(mesh: Mesh) -> bytes:
+    buf = io.BytesIO()
+    tris = np.asarray(mesh.triangles, dtype=np.float64)
+    buf.write(b"Test pitched wing STL".ljust(80, b" "))
+    buf.write(struct.pack("<I", len(tris)))
+    for tri in tris:
+        v0, v1, v2 = tri[0], tri[1], tri[2]
+        n = np.cross(v1 - v0, v2 - v0)
+        norm = np.linalg.norm(n)
+        n = n / norm if norm > 1e-12 else np.zeros(3)
+        buf.write(
+            struct.pack(
+                "<12fH",
+                float(n[0]), float(n[1]), float(n[2]),
+                float(v0[0]), float(v0[1]), float(v0[2]),
+                float(v1[0]), float(v1[1]), float(v1[2]),
+                float(v2[0]), float(v2[1]), float(v2[2]),
+                0,
+            )
+        )
+    return buf.getvalue()
+
+
+def test_mesh_heightfield_extraction_unwarp_and_prism_watertight() -> None:
+    wing = _make_pitched_airfoil_wing_mesh()
+    assert _edge_degree_counts(wing.triangles) == {2: len(wing.triangles) * 3 // 2}
+
+    extracted = extract_mesh_bottom_heightfield(
+        wing.triangles,
+        grid_step_mm=1.0,
+        smooth_sigma_mm=2.0,
+        max_slope_deg=25.0,
+    )
+    surface = extracted.surface
+    assert surface.max_height_mm > 3.0
+    assert surface.max_slope_deg <= 25.0 + 1e-6
+    assert surface.cavity_fraction == pytest.approx(0.0)
+    assert surface.rms_smoothing_residual_mm < 0.5
+
+    # Continuous bilinear height & gradient evaluation on arrays and scalars.
+    xs = np.linspace(0.0, extracted.size_xyz_mm[0], 15)
+    ys = np.full_like(xs, 0.5 * extracted.size_xyz_mm[1])
+    h = surface.height(xs, ys)
+    gx, gy = surface.gradient(xs, ys)
+    assert np.all(np.isfinite(h))
+    assert np.all(h >= -1e-9)
+    assert np.all(np.degrees(np.arctan(np.hypot(gx, gy))) <= 25.0 + 1e-5)
+
+    unwarped, dipped = unwarp_mesh_by_heightfield(extracted.normalized_triangles, surface)
+    assert dipped >= 0.0
+    assert float(np.min(unwarped[..., 2])) == pytest.approx(0.0, abs=1e-6)
+    assert _edge_degree_counts(unwarped) == {2: len(unwarped) * 3 // 2}
+
+    prism = extrude_footprint_prism_mesh(extracted.footprint_polygon, height_mm=6.0, xy_expansion_mm=1.0)
+    assert _edge_degree_counts(prism) == {2: len(prism) * 3 // 2}
+
+
+def test_staged_soluble_base_conformal_progression() -> None:
+    prog = LayerProgression(
+        0,
+        15,
+        mode="staged_soluble_base_conformal",
+        flat_layers=1,
+        full_curvature_layers=2,
+        support_layer_end=7,
+    )
+    # Stage 0: layer 0 flat (0.0), layers 1..5 linearly increasing, layers 6..7 full (1.0).
+    assert prog.alpha(0) == 0.0
+    ramps = [prog.alpha(idx) for idx in range(1, 6)]
+    assert ramps == pytest.approx([1 / 6, 2 / 6, 3 / 6, 4 / 6, 5 / 6])
+    assert prog.alpha(6) == 1.0
+    assert prog.alpha(7) == 1.0
+    # Stage 1: every part layer stays at constant alpha = 1.0.
+    for idx in range(8, 16):
+        assert prog.alpha(idx) == 1.0
+    assert prog.peak_layers == tuple(range(6, 16))
+
+
+def test_compensate_extrusion_handles_multi_stage_boundaries() -> None:
+    wing = _make_pitched_airfoil_wing_mesh()
+    extracted = extract_mesh_bottom_heightfield(wing.triangles, grid_step_mm=1.5)
+    target = SurfaceTarget(
+        surface=extracted.surface,
+        width_mm=extracted.size_xyz_mm[0],
+        height_mm=extracted.size_xyz_mm[1],
+        source_file_name="wing.stl",
+        source_sha256="",
+        raw_config={"format": "mesh_heightfield_v1"},
+        domain_margin_mm=4.0,
+    )
+    # Construct a minimal 2-stage flat NPZ where Stage 1 resets Z back to 0.5 mm.
+    pts0 = np.array([[[5.0, 10.0, 0.5], [25.0, 10.0, 0.5]]], dtype=np.float64)
+    pts1 = np.array([[[5.0, 10.0, 1.0], [25.0, 10.0, 1.0]]], dtype=np.float64)
+    pts2 = np.array([[[5.0, 10.0, 0.5], [25.0, 10.0, 0.5]]], dtype=np.float64)
+    e_arr = np.array([[0.0, 4.0]], dtype=np.float64)
+    meta = {
+        "format": "external_layer_paths_v1",
+        "material_stages": [
+            {"stage_index": 0, "name": "pva_support", "layer_range": [0, 1]},
+            {"stage_index": 1, "name": "part_pla", "layer_range": [2, 2]},
+        ],
+    }
+    flat = SourceNPZ(
+        arrays={
+            "layer_0000_R": pts0, "layer_0000_R_E": e_arr,
+            "layer_0001_R": pts1, "layer_0001_R_E": e_arr,
+            "layer_0002_R": pts2, "layer_0002_R_E": e_arr,
+        },
+        meta=meta,
+    )
+    curved = SourceNPZ(
+        arrays={
+            "layer_0000_R": pts0.copy(), "layer_0000_R_E": e_arr.copy(),
+            "layer_0001_R": pts1.copy(), "layer_0001_R_E": e_arr.copy(),
+            "layer_0002_R": pts2.copy(), "layer_0002_R_E": e_arr.copy(),
+        },
+        meta=dict(meta),
+    )
+    comp = compensate_extrusion(
+        flat,
+        curved,
+        target=target,
+        alpha_by_layer={0: 0.0, 1: 1.0, 2: 1.0},
+    )
+    assert comp.mode == "local_layer_thickness_v1"
+    # Stage 1 layer 2 reset Z cleanly -> delta_alpha=0 -> scale=1.0 -> E preserved.
+    assert comp.source.arrays["layer_0002_R_E"][0, 1] == pytest.approx(4.0)
+
+
+def test_route_b_wing_end_to_end_core_npz_and_ui_preview(tmp_path: Path) -> None:
+    require_native()
+    from kuka_slicer.ui_server import _SlicerUiHandler, _ensure_offline_planner_import_paths
+    import importlib
+
+    wing = _make_pitched_airfoil_wing_mesh()
+    stl_bytes = _mesh_to_binary_stl_bytes(wing)
+
+    cfg = SliceConfig(
+        slicing_kernel="prusa",
+        layer_height=0.5,
+        first_layer_height=0.5,
+        line_width=2.0,
+        perimeter_count=2,
+        infill_pattern="rectilinear",
+        infill_density=0.35,
+        prusa_geometry=PrusaGeometryConfig(min_travel=True),
+        prusa_support=PrusaSupportConfig(
+            enabled=True,
+            stage_before_part=True,
+            curved_mode="freeform_conformal",
+        ),
+    )
+    res = build_freeform_curved_soluble_support_job(wing, cfg, source_file_name="test_wing.stl")
+    summary = res.soluble_support_summary
+    assert summary["mode"] == "freeform_conformal"
+    assert summary["planner_version"] == "adaptive_nested_graded_v2"
+    assert summary["pva_flat_base_layers"] == 0
+    assert summary["pva_layer_count"] >= 4
+    assert summary["part_layer_count"] >= 4
+    assert summary["pva_min_top_z_mm"] == pytest.approx(1.0, abs=1e-3)
+    assert summary["clamped_extrusion_segment_count"] == 0
+    assert summary["overhang_audit"]["passed"] is True
+    assert summary["overhang_audit"]["unsupported_body_points"] == 0
+    assert summary["overlap_audit"]["passed"] is True
+    assert summary["overlap_audit"]["self_crossing_count"] == 0
+    assert summary["overlap_audit"]["overlapping_segment_count"] == 0
+    assert float(summary["overlap_audit"]["body_retrace_length_mm"]) == pytest.approx(0.0, abs=1e-6)
+    assert res.collision_audit["status"] in ("ok", "caution")
+    assert float(res.collision_audit["min_bed_clearance_mm"]) > 0.5
+    assert set(res.collision_audit["components"].keys()) == {"nozzle", "heater_block", "upper_housing"}
+
+    # Full UI handler round-trip through Core NPZ export and 3-D preview generation.
+    handler = _SlicerUiHandler.__new__(_SlicerUiHandler)
+    handler.server_output_dir = tmp_path
+    payload = handler._handle_slice(
+        "",
+        request_data=(
+            {
+                "filename": ["test_wing.stl"],
+                "slicing_kernel": ["prusa"],
+                "layer_height": ["0.5"],
+                "first_layer_height": ["0.5"],
+                "line_width": ["2.0"],
+                "prusa_perimeter_count": ["2"],
+                "prusa_infill_pattern": ["rectilinear"],
+                "prusa_infill_density": ["0.35"],
+                "prusa_support_enabled": ["true"],
+                "prusa_support_stage_before_part": ["true"],
+                "prusa_support_curved_mode": ["freeform_conformal"],
+                "prusa_support_curved_flat_base_layers": ["0"],
+                "prusa_support_curved_max_slope_deg": ["25"],
+                "prusa_support_curved_max_thickness_ratio": ["2.0"],
+                "core_primeline_enabled": ["true"],
+            },
+            {"stl_file": ("test_wing.stl", stl_bytes)},
+        ),
+        progress_callback=None,
+    )
+
+    preview = payload["preview"]
+    assert preview["geometry_mode"] == "surface_3d"
+    assert payload["soluble_support"]["mode"] == "freeform_conformal"
+
+    # Locate exported system Core NPZ and validate contract + pause ABC leveling.
+    core_files = list(tmp_path.rglob("*_core.npz"))
+    assert len(core_files) == 1
+    core_npz_path = core_files[0]
+
+    _ensure_offline_planner_import_paths()
+    npz_contract = importlib.import_module("path_processing_core.npz_contract")
+    assert npz_contract.validate_system_npz_contract(str(core_npz_path)) == 1
+
+    with np.load(core_npz_path, allow_pickle=False) as data:
+        ev_keys = [
+            k.decode("utf-8") if isinstance(k, (bytes, np.bytes_)) else str(k)
+            for k in data["event_type_vocab_keys"]
+        ]
+        ev_map = dict(zip(ev_keys, data["event_type_vocab_vals"].tolist()))
+        pause_code = ev_map["pause_material_change"]
+        pause_rows = np.flatnonzero((data["event_flag"] != 0) & (data["event_type"] == pause_code))
+        assert len(pause_rows) == 1
+        p_idx = int(pause_rows[0])
+        # Verify nozzle orientation leveled to flat ABC=(0, 0, 0) at material-change pause.
+        assert abs(float(data["a"][p_idx])) < 1e-3
+        assert abs(float(data["b"][p_idx])) < 1e-3
+        assert abs(float(data["c"][p_idx])) < 1e-3
+        # Verify curved non-zero B/C orientation exists in both Stage 0 top and Stage 1.
+        assert float(np.max(np.abs(data["b"][:p_idx]))) > 3.0
+        assert float(np.max(np.abs(data["b"][p_idx + 1 :]))) > 3.0
+        # Verify manifest carries soluble_support_layers for shallow-gray 3-D preview.
+        manifest = json.loads(str(data["core_injection_manifest"]))
+        stages_manifest = manifest.get("material_stages_manifest", {})
+        assert len(stages_manifest.get("soluble_support_layers", [])) == summary["pva_layer_count"]
+
+    # Verify the 3-D preview payload labels PVA paths with soluble_support role & pause markers.
+    sol_entries = sum(
+        1
+        for lyr in preview["layers"]
+        for entry in lyr.get("motion_paths", [])
+        if entry.get("role") in ("soluble_support", "soluble_support_interface")
+    )
+    part_entries = sum(
+        1
+        for lyr in preview["layers"]
+        for entry in lyr.get("motion_paths", [])
+        if entry.get("role") == "final_resin"
+    )
+    pause_markers = sum(
+        len(lyr.get("material_change_events", [])) for lyr in preview["layers"]
+    )
+    assert sol_entries > 0
+    assert part_entries > 0
+    assert pause_markers == 1
+
+
+def test_adaptive_nested_support_zero_overhang_curvature_ramp_and_patterns() -> None:
+    require_native()
+    wing = _make_pitched_airfoil_wing_mesh()
+
+    # Check default rectilinear-grid, material-minimal rectilinear, honeycomb, and 1-layer interface.
+    volumes: dict[str, float] = {}
+    for key, sup_kwargs in (
+        ("grid_i2", {"pattern": "rectilinear-grid", "interface_layers": 2}),
+        ("grid_i1", {"pattern": "rectilinear-grid", "interface_layers": 1}),
+        ("rect_i2", {"pattern": "rectilinear", "interface_layers": 2}),
+        ("honey_i2", {"pattern": "honeycomb", "interface_layers": 2}),
+    ):
+        cfg = SliceConfig(
+            slicing_kernel="prusa",
+            layer_height=0.5,
+            first_layer_height=0.5,
+            line_width=2.0,
+            perimeter_count=2,
+            infill_pattern="rectilinear",
+            infill_density=0.35,
+            prusa_geometry=PrusaGeometryConfig(min_travel=True),
+            prusa_support=PrusaSupportConfig(
+                enabled=True,
+                stage_before_part=True,
+                curved_mode="freeform_conformal",
+                **sup_kwargs,
+            ),
+        )
+        res = build_freeform_curved_soluble_support_job(wing, cfg, source_file_name="wing.stl")
+        s = res.soluble_support_summary
+        volumes[key] = float(s["pva_volume_mm3"])
+        assert s["overhang_audit"]["passed"] is True
+        assert s["overhang_audit"]["unsupported_body_points"] == 0
+        assert s["overlap_audit"]["passed"] is True
+        assert s["overlap_audit"]["self_crossing_count"] == 0
+        assert s["overlap_audit"]["overlapping_segment_count"] == 0
+        assert float(s["overlap_audit"]["body_retrace_length_mm"]) == pytest.approx(0.0, abs=1e-6)
+        assert s["clamped_extrusion_segment_count"] == 0
+        assert res.collision_audit["passed"] is True
+        assert float(res.collision_audit["min_bed_clearance_mm"]) > 0.5
+
+        body_layers = int(s["pva_body_layer_count"])
+        pva_layers = int(s["pva_layer_count"])
+        assert body_layers >= 4
+        # Bottom layer stays nearly flat near build plate; top interface reaches full target tilt.
+        l0 = res.curved_source.arrays["layer_0000_R"]
+        l0_pts = l0[np.isfinite(l0[..., 0])]
+        lt = res.curved_source.arrays[f"layer_{pva_layers - 1:04d}_R"]
+        lt_pts = lt[np.isfinite(lt[..., 0])]
+        tilt_l0 = float(np.max(np.hypot(l0_pts[:, 4], l0_pts[:, 5])))
+        tilt_top = float(np.max(np.hypot(lt_pts[:, 4], lt_pts[:, 5])))
+        assert tilt_l0 < 4.5
+        assert tilt_top > tilt_l0 + 5.0
+
+        # Nested footprints shrink monotonically along X toward the elevated leading edge (no mid-air waist).
+        prev_x_span = float("inf")
+        for idx in range(body_layers):
+            arr = res.curved_source.arrays[f"layer_{idx:04d}_R"]
+            pts = arr[np.isfinite(arr[..., 0])]
+            x_span = float(pts[:, 0].max() - pts[:, 0].min())
+            assert x_span <= prev_x_span + 1e-3
+            prev_x_span = x_span
+            # Full span coverage along Y (no middle contraction / side overhang).
+            assert float(pts[:, 1].max() - pts[:, 1].min()) >= 75.0
+
+        # Verify minimal low-end Z elevation (no wasted 10 mm flat base).
+        expected_min_top = 0.5 * sup_kwargs["interface_layers"]
+        assert float(s["pva_min_top_z_mm"]) == pytest.approx(expected_min_top, abs=1e-3)
+
+        assert float(s["pva_body_spacing_mm"]) <= 2.0 * cfg.line_width + 1e-6
+        assert float(s["overhang_audit"]["max_interface_bridge_span_mm"]) <= cfg.line_width + 1e-6
+        assert float(s["pva_to_part_volume_ratio"]) < 0.85
+
+    # Single interface layer strictly saves substantial PVA material vs 2-layer interface.
+    assert volumes["grid_i1"] < volumes["grid_i2"] * 0.88
+
+
+def test_pva_non_overlapping_serpentine_one_stroke_and_zero_retrace() -> None:
+    require_native()
+    wing = _make_pitched_airfoil_wing_mesh()
+
+    for pattern in ("rectilinear-grid", "rectilinear", "honeycomb"):
+        cfg_multi = SliceConfig(
+            slicing_kernel="prusa",
+            layer_height=0.5,
+            first_layer_height=0.5,
+            line_width=2.0,
+            perimeter_count=2,
+            infill_pattern="rectilinear",
+            infill_density=0.35,
+            prusa_geometry=PrusaGeometryConfig(min_travel=False, infill_zigzag_one_stroke=False),
+            prusa_support=PrusaSupportConfig(
+                enabled=True,
+                stage_before_part=True,
+                curved_mode="freeform_conformal",
+                pattern=pattern,
+            ),
+        )
+        cfg_one = SliceConfig(
+            slicing_kernel="prusa",
+            layer_height=0.5,
+            first_layer_height=0.5,
+            line_width=2.0,
+            perimeter_count=2,
+            infill_pattern="rectilinear",
+            infill_density=0.35,
+            prusa_geometry=PrusaGeometryConfig(min_travel=True, infill_zigzag_one_stroke=True),
+            prusa_support=PrusaSupportConfig(
+                enabled=True,
+                stage_before_part=True,
+                curved_mode="freeform_conformal",
+                pattern=pattern,
+            ),
+        )
+        res_multi = build_freeform_curved_soluble_support_job(wing, cfg_multi)
+        res_one = build_freeform_curved_soluble_support_job(wing, cfg_one)
+        s_multi = res_multi.soluble_support_summary
+        s_one = res_one.soluble_support_summary
+
+        assert s_one["pva_one_stroke_enabled"] is True
+        assert s_one["overhang_audit"]["passed"] is True
+        assert s_one["overhang_audit"]["unsupported_body_points"] == 0
+        assert s_one["overlap_audit"]["passed"] is True
+        assert s_one["overlap_audit"]["self_crossing_count"] == 0
+        assert s_one["overlap_audit"]["overlapping_segment_count"] == 0
+        assert float(s_one["overlap_audit"]["body_retrace_length_mm"]) == pytest.approx(0.0, abs=1e-6)
+        # Every single connected PVA layer collapses to strictly 1 stroke and 0 intra-layer travels.
+        assert s_one["pva_stroke_count"] == s_one["pva_layer_count"]
+        assert s_one["pva_intralayer_travel_count"] == 0
+        assert float(s_one["pva_travel_length_mm"]) == pytest.approx(0.0, abs=1e-6)
+        assert s_one["pva_stroke_count"] < s_multi["pva_stroke_count"] // 2
+
+        # Cumulative E inside every one-stroke PVA path must remain monotonic non-decreasing,
+        # and support body layers deposit continuously with strictly positive dE (zero retracing).
+        body_layers = int(s_one["pva_body_layer_count"])
+        for idx in range(int(s_one["pva_layer_count"])):
+            e_arr = res_one.curved_source.arrays[f"layer_{idx:04d}_R_E"]
+            for pi in range(e_arr.shape[0]):
+                valid = np.isfinite(e_arr[pi])
+                prof = e_arr[pi, valid]
+                if len(prof) >= 2:
+                    de = np.diff(prof)
+                    assert np.all(de >= -1e-9)
+                    if idx < body_layers:
+                        assert np.all(de > 0.0)
+
+
+def test_rotate_ring_closest_to_last_edge_does_not_duplicate_loop() -> None:
+    from kuka_slicer.soluble_support_one_stroke import (
+        _rotate_ring_closest_to,
+        audit_layer_non_overlapping,
+    )
+
+    rect = np.array(
+        [[0.0, 0.0], [20.0, 0.0], [20.0, 10.0], [0.0, 10.0], [0.0, 0.0]],
+        dtype=np.float64,
+    )
+    # Target projects onto the final closing edge (0, 10) -> (0, 0).
+    rot, dist = _rotate_ring_closest_to(rect, np.array([1.0, 4.0], dtype=np.float64))
+    assert dist == pytest.approx(1.0, abs=1e-6)
+    perimeter = float(np.sum(np.hypot(np.diff(rot[:, 0]), np.diff(rot[:, 1]))))
+    assert perimeter == pytest.approx(60.0, abs=1e-6)
+    crossings, overlaps = audit_layer_non_overlapping([rot])
+    assert crossings == 0
+    assert overlaps == 0
+
+
+def test_bottom_support_spacing_capped_at_two_line_widths() -> None:
+    from shapely.geometry import box
+
+    from kuka_slicer.slicer import effective_support_body_spacing_mm
+    from kuka_slicer.soluble_support_one_stroke import build_non_overlapping_wall_blueprint
+
+    # Cap scales strictly with line width regardless of large user-configured spacing.
+    assert effective_support_body_spacing_mm(10.0, 2.0) == pytest.approx(4.0)
+    assert effective_support_body_spacing_mm(8.0, 1.0) == pytest.approx(2.0)
+    assert effective_support_body_spacing_mm(6.0, 0.4) == pytest.approx(0.8)
+    # Denser user requests remain respected above non-overlapping minimum.
+    assert effective_support_body_spacing_mm(3.0, 2.0) == pytest.approx(3.0)
+
+    # Wall blueprint actual center-to-center pitch must never exceed 2 * line_width.
+    poly = box(0.0, 0.0, 69.23, 140.0)
+    for lw in (1.0, 2.0):
+        sp = effective_support_body_spacing_mm(10.0, lw)
+        for pat in ("rectilinear-grid", "rectilinear", "honeycomb"):
+            bp = build_non_overlapping_wall_blueprint(
+                poly, gx_rms=1.0, gy_rms=0.0, pattern=pat, spacing_mm=sp, line_width=lw
+            )
+            diffs = np.diff(np.asarray(bp.wall_u_centers, dtype=np.float64))
+            assert len(diffs) >= 1
+            assert float(np.max(diffs)) <= 2.0 * lw + 1e-6
+            assert float(np.min(diffs)) >= lw + min(0.5, 0.25 * lw) - 1e-6
+
+
+def test_flat_bottom_box_skips_graded_support_body() -> None:
+    require_native()
+    # Build a simple flat-bottom box (40 x 30 x 4 mm): H(x, y) == 0 everywhere.
+    x0, x1, y0, y1, z0, z1 = 0.0, 40.0, 0.0, 30.0, 0.0, 4.0
+    p = [
+        [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+        [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+    ]
+    tris = np.asarray([
+        [p[0], p[2], p[1]], [p[0], p[3], p[2]],
+        [p[4], p[5], p[6]], [p[4], p[6], p[7]],
+        [p[0], p[1], p[5]], [p[0], p[5], p[4]],
+        [p[2], p[3], p[7]], [p[2], p[7], p[6]],
+        [p[1], p[2], p[6]], [p[1], p[6], p[5]],
+        [p[3], p[0], p[4]], [p[3], p[4], p[7]],
+    ], dtype=np.float32)
+    cfg = SliceConfig(
+        slicing_kernel="prusa",
+        layer_height=0.5,
+        first_layer_height=0.5,
+        line_width=2.0,
+        perimeter_count=2,
+        infill_pattern="rectilinear",
+        infill_density=0.35,
+        prusa_support=PrusaSupportConfig(
+            enabled=True,
+            stage_before_part=True,
+            curved_mode="freeform_conformal",
+            interface_layers=1,
+        ),
+    )
+    res = build_freeform_curved_soluble_support_job(Mesh(triangles=tris), cfg)
+    s = res.soluble_support_summary
+    assert s["pva_flat_base_layers"] == 0
+    assert s["pva_graded_layers"] == 0
+    assert s["pva_interface_layer_count"] == 1
+    assert s["pva_layer_count"] == 1
+    assert s["pva_max_z_mm"] == pytest.approx(0.5, abs=1e-3)

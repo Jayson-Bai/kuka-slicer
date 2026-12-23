@@ -85,6 +85,31 @@ DEFAULT_PRUSA_RAFT_EXPANSION_MM = 10.0
 DEFAULT_PRUSA_RAFT_FIRST_LAYER_DENSITY_PERCENT = 80.0
 DEFAULT_PRUSA_RAFT_FIRST_LAYER_EXPANSION_MM = 5.0
 DEFAULT_PRUSA_RAFT_CONTACT_DISTANCE_MM = 0.25
+DEFAULT_PRUSA_SUPPORT_STYLE: Literal["snug", "grid"] = "snug"
+DEFAULT_PRUSA_SUPPORT_PATTERN: Literal["rectilinear-grid", "rectilinear", "honeycomb"] = (
+    "rectilinear-grid"
+)
+DEFAULT_PRUSA_SUPPORT_INTERFACE_PATTERN: Literal["rectilinear", "concentric", "auto"] = (
+    "rectilinear"
+)
+DEFAULT_PRUSA_SUPPORT_CONTACT_DISTANCE_MM = 0.0
+DEFAULT_PRUSA_SUPPORT_MAX_SPACING_LINE_WIDTH_FACTOR = 2.0
+DEFAULT_PRUSA_SUPPORT_SPACING_MM = 4.0
+DEFAULT_PRUSA_SUPPORT_INTERFACE_LAYERS = 2
+DEFAULT_PRUSA_SUPPORT_INTERFACE_SPACING_MM = 0.35
+DEFAULT_PRUSA_SUPPORT_XY_SPACING_MM = 1.2
+DEFAULT_PRUSA_SUPPORT_THRESHOLD_DEG = 45
+DEFAULT_PRUSA_SUPPORT_CLOSING_RADIUS_MM = 2.5
+DEFAULT_PRUSA_SUPPORT_PAUSE_SAFE_LIFT_MM = 25.0
+DEFAULT_PRUSA_SUPPORT_PAUSE_PARK_OFFSET_X_MM = -35.0
+DEFAULT_PRUSA_SUPPORT_PAUSE_PARK_OFFSET_Y_MM = 0.0
+DEFAULT_PRUSA_SUPPORT_CURVED_MODE: Literal["planar_2_5d", "freeform_conformal"] = "planar_2_5d"
+DEFAULT_PRUSA_SUPPORT_CURVED_GRID_STEP_MM = 1.0
+DEFAULT_PRUSA_SUPPORT_CURVED_SMOOTH_SIGMA_MM = 2.0
+DEFAULT_PRUSA_SUPPORT_CURVED_MAX_SLOPE_DEG = 25.0
+DEFAULT_PRUSA_SUPPORT_CURVED_MAX_THICKNESS_RATIO = 2.0
+DEFAULT_PRUSA_SUPPORT_CURVED_XY_EXPANSION_MM = 1.0
+DEFAULT_PRUSA_SUPPORT_CURVED_FLAT_BASE_LAYERS = 0
 DEFAULT_PRUSA_MIN_INFILL_PATH_LENGTH_MM = 3.0
 DEFAULT_PRUSA_INFILL_ZIGZAG_ONE_STROKE = True
 DEFAULT_PRUSA_MIN_TRAVEL = True
@@ -119,6 +144,23 @@ DEFAULT_MATERIAL_PROCESS = {
         "line_width_mm": DEFAULT_FIBER_LINE_WIDTH_MM,
     },
 }
+
+
+def effective_support_body_spacing_mm(spacing_mm: float, line_width_mm: float) -> float:
+    """Return conservative bottom-support centerline spacing capped at ``2 * line_width``.
+
+    Preventing bottom scaffold center-to-center spacing from exceeding two line
+    widths caps the clear gap between adjacent support walls at <= 1 line width
+    so upper bridging / PVA interface layers will not sag.
+    """
+
+    lw = max(0.1, float(line_width_mm))
+    min_spacing = lw + min(0.5, 0.25 * lw)
+    max_spacing = DEFAULT_PRUSA_SUPPORT_MAX_SPACING_LINE_WIDTH_FACTOR * lw
+    raw = float(spacing_mm)
+    if not math.isfinite(raw) or raw <= 0.0:
+        return max_spacing
+    return min(max_spacing, max(min_spacing, raw))
 
 
 @dataclass(frozen=True)
@@ -283,6 +325,118 @@ class PrusaRaftConfig:
 
 
 @dataclass(frozen=True)
+class PrusaSupportConfig:
+    """Prusa FFF water-soluble (PVA) support settings tuned for 2.0 mm resin nozzle."""
+
+    enabled: bool = False
+    stage_before_part: bool = True
+    style: Literal["snug", "grid"] = DEFAULT_PRUSA_SUPPORT_STYLE
+    buildplate_only: bool = True
+    threshold_deg: int = DEFAULT_PRUSA_SUPPORT_THRESHOLD_DEG
+    contact_distance_mm: float = DEFAULT_PRUSA_SUPPORT_CONTACT_DISTANCE_MM
+    synchronize_layers: bool = True
+    pattern: Literal["rectilinear-grid", "rectilinear", "honeycomb"] = (
+        DEFAULT_PRUSA_SUPPORT_PATTERN
+    )
+    spacing_mm: float = DEFAULT_PRUSA_SUPPORT_SPACING_MM
+    with_sheath: bool = False
+    interface_layers: int = DEFAULT_PRUSA_SUPPORT_INTERFACE_LAYERS
+    interface_pattern: Literal["rectilinear", "concentric", "auto"] = (
+        DEFAULT_PRUSA_SUPPORT_INTERFACE_PATTERN
+    )
+    interface_spacing_mm: float = DEFAULT_PRUSA_SUPPORT_INTERFACE_SPACING_MM
+    xy_spacing_mm: float = DEFAULT_PRUSA_SUPPORT_XY_SPACING_MM
+    closing_radius_mm: float = DEFAULT_PRUSA_SUPPORT_CLOSING_RADIUS_MM
+    extrusion_width_mm: float = 0.0
+    pause_safe_lift_mm: float = DEFAULT_PRUSA_SUPPORT_PAUSE_SAFE_LIFT_MM
+    pause_park_offset_x_mm: float = DEFAULT_PRUSA_SUPPORT_PAUSE_PARK_OFFSET_X_MM
+    pause_park_offset_y_mm: float = DEFAULT_PRUSA_SUPPORT_PAUSE_PARK_OFFSET_Y_MM
+    curved_mode: Literal["planar_2_5d", "freeform_conformal"] = (
+        DEFAULT_PRUSA_SUPPORT_CURVED_MODE
+    )
+    curved_grid_step_mm: float = DEFAULT_PRUSA_SUPPORT_CURVED_GRID_STEP_MM
+    curved_smooth_sigma_mm: float = DEFAULT_PRUSA_SUPPORT_CURVED_SMOOTH_SIGMA_MM
+    curved_max_slope_deg: float = DEFAULT_PRUSA_SUPPORT_CURVED_MAX_SLOPE_DEG
+    curved_max_thickness_ratio: float = DEFAULT_PRUSA_SUPPORT_CURVED_MAX_THICKNESS_RATIO
+    curved_xy_expansion_mm: float = DEFAULT_PRUSA_SUPPORT_CURVED_XY_EXPANSION_MM
+    curved_flat_base_layers: int = DEFAULT_PRUSA_SUPPORT_CURVED_FLAT_BASE_LAYERS
+
+    def __post_init__(self) -> None:
+        if self.style not in ("snug", "grid"):
+            raise ValueError("prusa support style must be snug or grid")
+        if self.pattern not in ("rectilinear-grid", "rectilinear", "honeycomb"):
+            raise ValueError("unsupported prusa support pattern")
+        if self.interface_pattern not in ("rectilinear", "concentric", "auto"):
+            raise ValueError("unsupported prusa support interface_pattern")
+        if self.curved_mode not in ("planar_2_5d", "freeform_conformal"):
+            raise ValueError("prusa support curved_mode must be planar_2_5d or freeform_conformal")
+        if not 0 <= int(self.threshold_deg) <= 90:
+            raise ValueError("prusa support threshold_deg must be in [0, 90]")
+        if int(self.interface_layers) < 0:
+            raise ValueError("prusa support interface_layers must be non-negative")
+        if int(self.curved_flat_base_layers) < 0:
+            raise ValueError("prusa support curved_flat_base_layers must be >= 0")
+        if not math.isfinite(self.curved_grid_step_mm) or self.curved_grid_step_mm <= 0.0:
+            raise ValueError("prusa support curved_grid_step_mm must be > 0")
+        if not math.isfinite(self.curved_max_slope_deg) or not (1.0 < self.curved_max_slope_deg < 85.0):
+            raise ValueError("prusa support curved_max_slope_deg must be in (1, 85)")
+        if (
+            not math.isfinite(self.curved_max_thickness_ratio)
+            or not (1.1 <= self.curved_max_thickness_ratio <= 2.5)
+        ):
+            raise ValueError("prusa support curved_max_thickness_ratio must be in [1.1, 2.5]")
+        for name, value in (
+            ("contact_distance_mm", self.contact_distance_mm),
+            ("spacing_mm", self.spacing_mm),
+            ("interface_spacing_mm", self.interface_spacing_mm),
+            ("xy_spacing_mm", self.xy_spacing_mm),
+            ("closing_radius_mm", self.closing_radius_mm),
+            ("extrusion_width_mm", self.extrusion_width_mm),
+            ("pause_safe_lift_mm", self.pause_safe_lift_mm),
+            ("curved_smooth_sigma_mm", self.curved_smooth_sigma_mm),
+            ("curved_xy_expansion_mm", self.curved_xy_expansion_mm),
+        ):
+            if not math.isfinite(value) or value < 0.0:
+                raise ValueError(f"prusa support {name} must be non-negative finite")
+        for name, value in (
+            ("pause_park_offset_x_mm", self.pause_park_offset_x_mm),
+            ("pause_park_offset_y_mm", self.pause_park_offset_y_mm),
+        ):
+            if not math.isfinite(value):
+                raise ValueError(f"prusa support {name} must be finite")
+
+    def to_metadata(self) -> dict[str, object]:
+        return {
+            "enabled": bool(self.enabled),
+            "stage_before_part": bool(self.stage_before_part),
+            "style": self.style,
+            "buildplate_only": bool(self.buildplate_only),
+            "threshold_deg": int(self.threshold_deg),
+            "contact_distance_mm": float(self.contact_distance_mm),
+            "synchronize_layers": bool(self.synchronize_layers),
+            "pattern": self.pattern,
+            "spacing_mm": float(self.spacing_mm),
+            "with_sheath": bool(self.with_sheath),
+            "interface_layers": int(self.interface_layers),
+            "interface_pattern": self.interface_pattern,
+            "interface_spacing_mm": float(self.interface_spacing_mm),
+            "xy_spacing_mm": float(self.xy_spacing_mm),
+            "closing_radius_mm": float(self.closing_radius_mm),
+            "extrusion_width_mm": float(self.extrusion_width_mm),
+            "pause_safe_lift_mm": float(self.pause_safe_lift_mm),
+            "pause_park_offset_x_mm": float(self.pause_park_offset_x_mm),
+            "pause_park_offset_y_mm": float(self.pause_park_offset_y_mm),
+            "curved_mode": self.curved_mode,
+            "curved_grid_step_mm": float(self.curved_grid_step_mm),
+            "curved_smooth_sigma_mm": float(self.curved_smooth_sigma_mm),
+            "curved_max_slope_deg": float(self.curved_max_slope_deg),
+            "curved_max_thickness_ratio": float(self.curved_max_thickness_ratio),
+            "curved_xy_expansion_mm": float(self.curved_xy_expansion_mm),
+            "curved_flat_base_layers": int(self.curved_flat_base_layers),
+        }
+
+
+@dataclass(frozen=True)
 class PrusaGeometryConfig:
     """Advanced Prusa controls kept separate from Legacy and PySLM options."""
 
@@ -377,6 +531,7 @@ class SliceConfig:
     slicing_kernel: SlicingKernel = "legacy"
     pyslm: PySLMConfig = field(default_factory=PySLMConfig)
     prusa_raft: PrusaRaftConfig = field(default_factory=PrusaRaftConfig)
+    prusa_support: PrusaSupportConfig = field(default_factory=PrusaSupportConfig)
     prusa_geometry: PrusaGeometryConfig = field(default_factory=PrusaGeometryConfig)
     # Optional post-Prusa planner for regular honeycomb wall networks. The
     # native backend remains untouched; this transforms its completed job.

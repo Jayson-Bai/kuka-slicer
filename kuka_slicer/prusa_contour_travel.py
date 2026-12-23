@@ -43,7 +43,8 @@ from .prusa_short_infill import (
 from .stl_io import Mesh
 
 
-_SETUP_ROLES = frozenset({"brim", "raft", "skirt"})
+_SETUP_ROLES = frozenset({"brim", "raft", "skirt", "support", "support_interface"})
+_SUPPORT_ONLY_ROLES = frozenset({"support", "support_interface"})
 _PERIMETER_ROLES = frozenset({"inner_contour", "outer_contour"})
 _DEDUP_EPS_MM = 1e-9
 _MIN_SEG_MM = 1e-6
@@ -2063,7 +2064,7 @@ def optimize_prusa_layer_continuity_layers(
     for layer in layers:
         if not layer.paths:
             continue
-        if layer.roles and all(role == "raft" for role in layer.roles):
+        if layer.roles and all(role == "raft" or role in _SUPPORT_ONLY_ROLES for role in layer.roles):
             continue
         part_layer_pos[layer.layer_index] = len(part_layer_pos)
         if first_part_z is None:

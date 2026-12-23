@@ -74,7 +74,7 @@ MOVE_TYPE_VOCAB = {
     "EVENT": 4,
 }
 
-EVENT_TYPE_VOCAB = {
+BASE_EVENT_TYPE_VOCAB = {
     "": 0,
     "heat_cf": 1,
     "heat_resin": 2,
@@ -84,6 +84,12 @@ EVENT_TYPE_VOCAB = {
     "tool_change_cf": 6,
     "tool_change_resin": 7,
     "cut": 8,
+}
+
+EVENT_TYPE_VOCAB = {
+    **BASE_EVENT_TYPE_VOCAB,
+    "extrude_sync": 9,
+    "pause_material_change": 10,
 }
 
 
@@ -152,6 +158,7 @@ def _validate_loaded_arrays(arrays: Mapping[str, np.ndarray]) -> int:
         keys_name="event_type_vocab_keys",
         values_name="event_type_vocab_vals",
         expected=EVENT_TYPE_VOCAB,
+        required_base=BASE_EVENT_TYPE_VOCAB,
     )
     return SYSTEM_NPZ_CONTRACT_VERSION
 
@@ -162,18 +169,30 @@ def _validate_vocab(
     keys_name: str,
     values_name: str,
     expected: Mapping[str, int],
+    required_base: Mapping[str, int] | None = None,
 ) -> None:
     raw_keys = np.asarray(arrays[keys_name])
     raw_values = np.asarray(arrays[values_name])
     keys = [value.decode("utf-8") for value in raw_keys.tolist()]
     values = [int(value) for value in raw_values.tolist()]
     actual = dict(zip(keys, values))
-    if (
-        len(keys) != len(values)
-        or len(keys) != len(expected)
-        or actual != dict(expected)
-    ):
+    if len(keys) != len(values) or len(actual) != len(keys):
         raise NpzContractError(
             f"system NPZ vocabulary {keys_name!r}/{values_name!r} "
-            f"must equal {dict(expected)!r}, got {actual!r}"
+            f"contains duplicate or mismatched entries: {actual!r}"
+        )
+    if required_base is None:
+        if len(keys) != len(expected) or actual != dict(expected):
+            raise NpzContractError(
+                f"system NPZ vocabulary {keys_name!r}/{values_name!r} "
+                f"must equal {dict(expected)!r}, got {actual!r}"
+            )
+        return
+    base_ok = all(actual.get(k) == v for k, v in required_base.items())
+    subset_ok = all(expected.get(k) == v for k, v in actual.items())
+    if not (base_ok and subset_ok):
+        raise NpzContractError(
+            f"system NPZ vocabulary {keys_name!r}/{values_name!r} "
+            f"must extend {dict(required_base)!r} within {dict(expected)!r}, "
+            f"got {actual!r}"
         )

@@ -341,10 +341,29 @@ def convert_source_job(
     print_job_manifest = _print_job_manifest(job)
     if print_job_manifest is not None:
         export_kwargs["print_job_manifest"] = print_job_manifest
+    material_stages = job.meta.get("material_stages")
+    stage_transitions = job.meta.get("stage_transitions")
+    soluble_support_meta = job.meta.get("soluble_support")
+    has_material_stages = isinstance(material_stages, list) and len(material_stages) > 0
+    if has_material_stages:
+        soluble_layers: list[int] = []
+        for stage in material_stages:
+            if not isinstance(stage, dict) or stage.get("role") != "support_pva":
+                continue
+            lrange = stage.get("layer_range")
+            if isinstance(lrange, (list, tuple)) and len(lrange) == 2:
+                soluble_layers.extend(range(int(lrange[0]), int(lrange[1]) + 1))
+        export_kwargs["material_stages_manifest"] = {
+            "stages": list(material_stages),
+            "transitions": list(stage_transitions) if isinstance(stage_transitions, list) else [],
+            "soluble_support_layers": sorted(set(soluble_layers)),
+            "soluble_support": dict(soluble_support_meta) if isinstance(soluble_support_meta, dict) else {},
+        }
     if export_params.fiber_retract_length_mm is not None:
         export_kwargs["fiber_retract_length_mm"] = export_params.fiber_retract_length_mm
     use_parallel_layers = (
         len(job.layers) > 1
+        and not has_material_stages
         and not any(abs(float(value)) > 1e-12 for value in tool_offset)
         and abs(float(resin_z_print_compensation_mm)) <= 1e-12
         and (

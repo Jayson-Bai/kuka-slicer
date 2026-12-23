@@ -7,7 +7,7 @@ from io import BytesIO
 import json
 import math
 import re
-from typing import Any, Mapping
+from typing import Any, Mapping, Protocol
 
 import numpy as np
 
@@ -16,15 +16,23 @@ from ..surface_preview.model import DoubleSineSurface
 from .progression import SUPPORTED_PROGRESSION_MODES
 
 
+class SurfaceHeightField(Protocol):
+    """Minimal analytical or mesh-sampled height field contract ``H(x, y)``."""
+
+    def height(self, x_mm, y_mm) -> np.ndarray: ...
+
+    def gradient(self, x_mm, y_mm) -> tuple[np.ndarray, np.ndarray]: ...
+
+
 _PATH_KEY = re.compile(r"^layer_(\d{4,})_([RFT])$")
 _E_KEY = re.compile(r"^layer_(\d{4,})_([RF])_E$")
 
 
 @dataclass(frozen=True, slots=True)
 class SurfaceTarget:
-    """The geometric target exported by the surface-preview package."""
+    """The geometric target consumed by the surface mapper (analytical or mesh-extracted)."""
 
-    surface: DoubleSineSurface
+    surface: SurfaceHeightField
     width_mm: float
     height_mm: float
     source_file_name: str
@@ -34,6 +42,7 @@ class SurfaceTarget:
     surface_start_layer: int | None = None
     flat_layers: int = 2
     full_curvature_layers: int = 3
+    domain_margin_mm: float = 0.0
 
 
 @dataclass(slots=True)

@@ -150,6 +150,7 @@ def _validated_direct_tool_offset(
     tool_offset,
     *,
     print_job_manifest: Mapping[str, object] | None = None,
+    material_stages_manifest: Mapping[str, object] | None = None,
 ) -> tuple[float, float, float]:
     try:
         offset = tuple(float(value) for value in tool_offset)
@@ -447,6 +448,7 @@ def export_npz(
     preserve_source_e_profile: bool = False,
     collect_detailed_timing: bool = False,
     print_job_manifest: Mapping[str, object] | None = None,
+    material_stages_manifest: Mapping[str, object] | None = None,
     resin_coast_distance_mm: float = 0.0,
     resin_layer_last_coast_distance_mm: float | None = None,
     fiber_corner_compensation=None,
@@ -584,6 +586,7 @@ def export_npz(
         "tool_change_resin": 7,
         "cut": 8,
         "extrude_sync": 9,
+        "pause_material_change": 10,
     }
     injection_role_map = {
         "none": 0,
@@ -778,6 +781,10 @@ def export_npz(
             "calibration_id": None,
             "injected_at": None,
         })
+    if material_stages_manifest is not None:
+        if not isinstance(material_stages_manifest, Mapping):
+            raise ValueError("material_stages_manifest must be an object")
+        core_injection_manifest["material_stages_manifest"] = dict(material_stages_manifest)
     core_injection_manifest_json = json.dumps(
         core_injection_manifest,
         ensure_ascii=False,
@@ -3529,6 +3536,7 @@ def _npz_exporter(output_path: str, rows: List[CsvRow], chunk_size: int) -> None
         "tool_change_resin": 7,
         "cut": 8,
         "extrude_sync": 9,
+        "pause_material_change": 10,
     }
     # 使用定长字节串，便于 C++ 侧 cnpy 读取
     move_type_keys = np.array(list(move_type_map.keys()), dtype="S32")
@@ -3645,6 +3653,10 @@ def _mcommand_to_event(cmd: MCommand, current_tool: int) -> Optional[_PendingEve
     if code == "CUT":
         payload = str(int(params.get("P", 1)))
         return _PendingEvent("cut", payload, src_line, tool_id)
+
+    if code == "PAUSE_MATERIAL_CHANGE":
+        raw_payload = str(params.get("P", cmd.raw or "PLA")).strip()[:32]
+        return _PendingEvent("pause_material_change", raw_payload or "PLA", src_line, tool_id)
 
     # 其他 M 指令：忽略（热床等）
     return None

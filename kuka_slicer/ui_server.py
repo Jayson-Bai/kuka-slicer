@@ -72,12 +72,33 @@ from .slicer import (
     DEFAULT_PRUSA_RAFT_FIRST_LAYER_DENSITY_PERCENT,
     DEFAULT_PRUSA_RAFT_FIRST_LAYER_EXPANSION_MM,
     DEFAULT_PRUSA_RAFT_LAYER_COUNT,
+    DEFAULT_PRUSA_SUPPORT_CLOSING_RADIUS_MM,
+    DEFAULT_PRUSA_SUPPORT_CONTACT_DISTANCE_MM,
+    DEFAULT_PRUSA_SUPPORT_CURVED_FLAT_BASE_LAYERS,
+    DEFAULT_PRUSA_SUPPORT_CURVED_GRID_STEP_MM,
+    DEFAULT_PRUSA_SUPPORT_CURVED_MAX_SLOPE_DEG,
+    DEFAULT_PRUSA_SUPPORT_CURVED_MAX_THICKNESS_RATIO,
+    DEFAULT_PRUSA_SUPPORT_CURVED_MODE,
+    DEFAULT_PRUSA_SUPPORT_CURVED_SMOOTH_SIGMA_MM,
+    DEFAULT_PRUSA_SUPPORT_CURVED_XY_EXPANSION_MM,
+    DEFAULT_PRUSA_SUPPORT_INTERFACE_LAYERS,
+    DEFAULT_PRUSA_SUPPORT_INTERFACE_PATTERN,
+    DEFAULT_PRUSA_SUPPORT_INTERFACE_SPACING_MM,
+    DEFAULT_PRUSA_SUPPORT_PATTERN,
+    DEFAULT_PRUSA_SUPPORT_PAUSE_PARK_OFFSET_X_MM,
+    DEFAULT_PRUSA_SUPPORT_PAUSE_PARK_OFFSET_Y_MM,
+    DEFAULT_PRUSA_SUPPORT_PAUSE_SAFE_LIFT_MM,
+    DEFAULT_PRUSA_SUPPORT_SPACING_MM,
+    DEFAULT_PRUSA_SUPPORT_STYLE,
+    DEFAULT_PRUSA_SUPPORT_THRESHOLD_DEG,
+    DEFAULT_PRUSA_SUPPORT_XY_SPACING_MM,
     DEFAULT_RAFT_LAYER_COUNT,
     DEFAULT_RAFT_OUTWARD_OFFSETS_MM,
     DEFAULT_RAFT_TOP_GAP_MM,
     PySLMConfig,
     PrusaGeometryConfig,
     PrusaRaftConfig,
+    PrusaSupportConfig,
     RaftLayerConfig,
     SliceConfig,
     _intersect_mesh_at_z,
@@ -794,6 +815,7 @@ def _use_native_prusa_gcode_for_core(
     return (
         config.slicing_kernel == "prusa"
         and not config.honeycomb_pathing.enabled
+        and not config.prusa_support.enabled
         and isinstance(native_gcode, (bytes, str))
     )
 
@@ -890,6 +912,10 @@ def _preview_payload_from_final_core_npz(
     entries_by_layer: dict[int, list[dict[str, object]]] = {}
     material_z_bounds_by_layer: dict[int, dict[str, list[float]]] = {}
     fiber_cut_events_by_layer: dict[int, list[dict[str, object]]] = {}
+    material_change_events_by_layer: dict[int, list[dict[str, object]]] = {}
+    soluble_support_layer_set: set[int] = set()
+    material_stages_payload: list[dict[str, object]] = []
+    soluble_support_summary: dict[str, object] | None = None
     bounds = {
         "min_x": None,
         "max_x": None,
@@ -903,6 +929,8 @@ def _preview_payload_from_final_core_npz(
     has_extrusion_e = False
     resin_feed_mm = 0.0
     resin_path_length_mm = 0.0
+    soluble_feed_mm = 0.0
+    soluble_path_length_mm = 0.0
     fiber_feed_mm = 0.0
     fiber_path_length_mm = 0.0
     source_npz_rows = 0
@@ -962,6 +990,33 @@ def _preview_payload_from_final_core_npz(
             b = np.asarray(data["b"], dtype=np.float64) if "b" in data.files else None
             c = np.asarray(data["c"], dtype=np.float64) if "c" in data.files else None
 
+            if "core_injection_manifest" in data.files and not soluble_support_layer_set:
+                try:
+                    raw_manifest = data["core_injection_manifest"]
+                    manifest_text = (
+                        raw_manifest.item()
+                        if hasattr(raw_manifest, "item")
+                        else str(raw_manifest)
+                    )
+                    if isinstance(manifest_text, bytes):
+                        manifest_text = manifest_text.decode("utf-8", errors="ignore")
+                    parsed_manifest = json.loads(str(manifest_text))
+                    stages_info = (
+                        parsed_manifest.get("material_stages_manifest")
+                        if isinstance(parsed_manifest, dict)
+                        else None
+                    )
+                    if isinstance(stages_info, dict):
+                        raw_sol_layers = stages_info.get("soluble_support_layers", [])
+                        if isinstance(raw_sol_layers, list):
+                            soluble_support_layer_set.update(int(v) for v in raw_sol_layers)
+                        if isinstance(stages_info.get("stages"), list):
+                            material_stages_payload = list(stages_info["stages"])
+                        if isinstance(stages_info.get("soluble_support"), dict):
+                            soluble_support_summary = dict(stages_info["soluble_support"])
+                except Exception:
+                    pass
+
             cut_codes = _core_vocab_codes(
                 data,
                 "event_type_vocab_keys",
@@ -987,6 +1042,41 @@ def _preview_payload_from_final_core_npz(
                                 float(z[cut_index]),
                             ],
                             "path_id": int(path_id[cut_index]),
+                        }
+                    )
+            pause_mc_codes = _core_vocab_codes(
+                data,
+                "event_type_vocab_keys",
+                "event_type_vocab_vals",
+                {"PAUSE_MATERIAL_CHANGE"},
+            )
+            if pause_mc_codes and "event_type" in data.files:
+                event_type_arr = np.asarray(data["event_type"], dtype=np.int64)
+                pause_mask = (
+                    (event_flag == 1)
+                    & np.isin(event_type_arr, list(pause_mc_codes))
+                    & np.isfinite(x)
+                    & np.isfinite(y)
+                    & np.isfinite(z)
+                )
+                payload_arr = data["payload"] if "payload" in data.files else None
+                for pause_index in np.flatnonzero(pause_mask):
+                    raw_pl = ""
+                    if payload_arr is not None:
+                        item_pl = payload_arr[pause_index]
+                        raw_pl = (
+                            item_pl.decode("utf-8", errors="ignore")
+                            if isinstance(item_pl, bytes)
+                            else str(item_pl)
+                        ).strip()
+                    material_change_events_by_layer.setdefault(int(layer[pause_index]), []).append(
+                        {
+                            "point": [
+                                float(x[pause_index]),
+                                float(y[pause_index]),
+                                float(z[pause_index]),
+                            ],
+                            "payload": raw_pl or "PLA",
                         }
                     )
 
@@ -1029,11 +1119,20 @@ def _preview_payload_from_final_core_npz(
             is_wipe = (np.isin(data["core_injection_role"], list(wipe_codes)) & ~is_print
                        if wipe_codes and "core_injection_role" in data.files else np.zeros(count, dtype=bool))
             indices = np.flatnonzero(valid)
-            role_names = ("travel", "resin_wipe", "final_resin", "fiber")
+            role_names = ("travel", "resin_wipe", "final_resin", "fiber", "soluble_support")
+            is_soluble_layer = (
+                np.isin(layer, list(soluble_support_layer_set))
+                if soluble_support_layer_set
+                else np.zeros(count, dtype=bool)
+            )
             role_code = np.where(
                 is_print & (tool_id == 1),
                 3,
-                np.where(is_print, 2, np.where(is_wipe, 1, 0)),
+                np.where(
+                    is_print & is_soluble_layer,
+                    4,
+                    np.where(is_print, 2, np.where(is_wipe, 1, 0)),
+                ),
             )
             v_layer = layer[indices]
             v_role = role_code[indices]
@@ -1074,12 +1173,15 @@ def _preview_payload_from_final_core_npz(
                 first, last, r_code, lay_idx = spec
                 role = role_names[r_code]
                 is_fiber = r_code == 3
+                is_soluble = r_code == 4
                 is_travel = r_code < 2
                 sx = x[first:last]
                 sy = y[first:last]
                 sz = z[first:last]
                 seg_resin_feed = 0.0
                 seg_resin_len = 0.0
+                seg_soluble_feed = 0.0
+                seg_soluble_len = 0.0
                 seg_fiber_feed = 0.0
                 seg_fiber_len = 0.0
                 seg_has_e = False
@@ -1095,12 +1197,17 @@ def _preview_payload_from_final_core_npz(
                         if is_fiber:
                             seg_fiber_feed = float(seg_de[pos].sum())
                             seg_fiber_len = float(seg_ds[pos].sum())
+                        elif is_soluble:
+                            seg_soluble_feed = float(seg_de[pos].sum())
+                            seg_soluble_len = float(seg_ds[pos].sum())
                         else:
                             seg_resin_feed = float(seg_de[pos].sum())
                             seg_resin_len = float(seg_ds[pos].sum())
                     else:
                         if is_fiber:
                             seg_fiber_len = float(seg_ds.sum())
+                        elif is_soluble:
+                            seg_soluble_len = float(seg_ds.sum())
                         else:
                             seg_resin_len = float(seg_ds.sum())
                 if not is_travel and (
@@ -1113,6 +1220,8 @@ def _preview_payload_from_final_core_npz(
                         seg_has_e,
                         seg_resin_feed,
                         seg_resin_len,
+                        seg_soluble_feed,
+                        seg_soluble_len,
                         seg_fiber_feed,
                         seg_fiber_len,
                     )
@@ -1123,6 +1232,7 @@ def _preview_payload_from_final_core_npz(
                     else None
                 )
                 seg_z_bounds = None
+                z_mat_key = "fiber" if is_fiber else ("soluble_support" if is_soluble else "resin")
                 if not is_travel:
                     if segment_extrusion is not None:
                         depositing_edges = np.flatnonzero(
@@ -1134,13 +1244,13 @@ def _preview_payload_from_final_core_npz(
                             dep_mask[depositing_edges + 1] = True
                             heights = sz[dep_mask]
                             seg_z_bounds = (
-                                "fiber" if is_fiber else "resin",
+                                z_mat_key,
                                 float(heights.min()),
                                 float(heights.max()),
                             )
                     elif last > first:
                         seg_z_bounds = (
-                            "fiber" if is_fiber else "resin",
+                            z_mat_key,
                             float(sz.min()),
                             float(sz.max()),
                         )
@@ -1179,6 +1289,8 @@ def _preview_payload_from_final_core_npz(
                     seg_has_e,
                     seg_resin_feed,
                     seg_resin_len,
+                    seg_soluble_feed,
+                    seg_soluble_len,
                     seg_fiber_feed,
                     seg_fiber_len,
                 )
@@ -1192,11 +1304,13 @@ def _preview_payload_from_final_core_npz(
                 decimated_segments = [_decimate_segment(spec) for spec in seg_specs]
 
             for item in decimated_segments:
-                seg_result, seg_has_e, s_rf, s_rl, s_ff, s_fl = item
+                seg_result, seg_has_e, s_rf, s_rl, s_sf, s_sl, s_ff, s_fl = item
                 if seg_has_e:
                     has_extrusion_e = True
                 resin_feed_mm += s_rf
                 resin_path_length_mm += s_rl
+                soluble_feed_mm += s_sf
+                soluble_path_length_mm += s_sl
                 fiber_feed_mm += s_ff
                 fiber_path_length_mm += s_fl
                 if seg_result is None:
@@ -1256,7 +1370,7 @@ def _preview_payload_from_final_core_npz(
         entries = entries_by_layer[layer_index]
         resin_paths = []
         for entry in entries:
-            if entry["role"] != "final_resin":
+            if entry["role"] not in {"final_resin", "soluble_support"}:
                 continue
             resin_path = {"role": entry["role"], "points": entry["points"]}
             if "extrusion" in entry:
@@ -1268,12 +1382,19 @@ def _preview_payload_from_final_core_npz(
         travel_paths = [
             entry["points"] for entry in entries if entry["role"] in {"travel", "resin_wipe"}
         ]
+        layer_stage_role = (
+            "support_pva"
+            if layer_index in soluble_support_layer_set
+            else ("part_pla" if soluble_support_layer_set else None)
+        )
         layers.append(
             {
                 "index": layer_index,
+                "stage_role": layer_stage_role,
                 "resin_paths": resin_paths,
                 "fiber_paths": fiber_paths,
                 "fiber_cut_events": fiber_cut_events_by_layer.get(layer_index, []),
+                "material_change_events": material_change_events_by_layer.get(layer_index, []),
                 "travel_paths": travel_paths,
                 "motion_paths": entries,
                 "material_z_bounds_mm": material_z_bounds_by_layer.get(layer_index, {}),
@@ -1332,6 +1453,13 @@ def _preview_payload_from_final_core_npz(
             ),
             "path_length_mm": float(resin_path_length_mm),
         },
+        "soluble_support": {
+            "feed_mm": float(soluble_feed_mm) if has_extrusion_e else None,
+            "volume_mm3": (
+                float(soluble_feed_mm * RESIN_FILAMENT_AREA_MM2) if has_extrusion_e else None
+            ),
+            "path_length_mm": float(soluble_path_length_mm),
+        },
         "fiber": {
             "feed_mm": float(fiber_feed_mm) if has_extrusion_e else None,
             "path_length_mm": float(fiber_path_length_mm),
@@ -1340,6 +1468,8 @@ def _preview_payload_from_final_core_npz(
     return {
         "bounds": bounds,
         "material_usage": material_usage,
+        "material_stages": material_stages_payload,
+        "soluble_support": soluble_support_summary,
         "origin": [0.0, 0.0],
         "part_origin": part_origin,
         "build_plate": build_plate_payload,
@@ -1658,12 +1788,25 @@ _PRUSA_FLOAT_KEYS = {
     "prusa_xy_size_compensation", "prusa_elephant_foot_compensation",
     "prusa_infill_anchor", "prusa_infill_anchor_max", "prusa_avoid_crossing_max_detour",
     "prusa_min_infill_length",
+    "prusa_support_contact_distance", "prusa_support_spacing",
+    "prusa_support_interface_spacing", "prusa_support_xy_spacing",
+    "prusa_support_closing_radius", "prusa_support_extrusion_width",
+    "prusa_support_pause_safe_lift", "prusa_support_pause_park_offset_x",
+    "prusa_support_pause_park_offset_y",
+    "prusa_support_curved_grid_step", "prusa_support_curved_smooth_sigma",
+    "prusa_support_curved_max_slope_deg", "prusa_support_curved_max_thickness_ratio",
+    "prusa_support_curved_xy_expansion",
 }
 _PRUSA_INT_KEYS = {
     "prusa_perimeter_count", "prusa_raft_layers",
+    "prusa_support_threshold", "prusa_support_interface_layers",
+    "prusa_support_curved_flat_base_layers",
 }
 _PRUSA_BOOL_KEYS = {
     "prusa_print_perimeters", "prusa_raft_enabled", "prusa_raft_auto_contact",
+    "prusa_support_enabled", "prusa_support_stage_before_part",
+    "prusa_support_buildplate_only", "prusa_support_synchronize_layers",
+    "prusa_support_with_sheath",
     "prusa_match_first_layer_fill",
     "prusa_infill_zigzag_one_stroke",
     "prusa_min_travel",
@@ -2739,6 +2882,107 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
             raft_layers = []
         if surface_target is not None and getattr(config, "curve_mode", "flat") != "flat":
             raise ValueError("启用共形曲面 JSON（graded_surface_v1）映射时，请将 Z 模式保持为平面层。")
+        if (
+            slicing_kernel == "prusa"
+            and config.prusa_support.enabled
+            and config.prusa_support.curved_mode == "freeform_conformal"
+        ):
+            if surface_target is not None:
+                raise ValueError(
+                    "自由曲面光滑水溶支撑模式会自动从当前 STL 提取底面自由曲面，请勿同时上传外部 graded_surface_v1 曲面 JSON。"
+                )
+            if fiber_template_paths:
+                raise ValueError(
+                    "自由曲面光滑水溶支撑当前首版请先不附加平面纤维 JSON（先验证水溶曲面支撑与共形 PLA 主体）。"
+                )
+            from .curved_soluble_support import build_freeform_curved_soluble_support_job
+
+            progress(12, "正在提取自由曲面 STL 底面高度场并规划水溶曲面支撑")
+            freeform_res = build_freeform_curved_soluble_support_job(
+                mesh,
+                config,
+                source_file_name=filename,
+                source_sha256=stl_sha256,
+            )
+            curved_source = freeform_res.curved_source
+            resolved_config = _resolved_slice_config(config)
+            slicing_meta = curved_source.meta.get("slicing")
+            if isinstance(slicing_meta, dict):
+                slicing_meta["resolved_config"] = resolved_config
+
+            mapped_dir = job_dir / "mapped_surface"
+            mapped_dir.mkdir(parents=True, exist_ok=True)
+            curved_npz_path = mapped_dir / f"{Path(filename).stem}_freeform_curved_support.npz"
+            curved_npz_path.write_bytes(curved_source.to_bytes())
+            type(self).surface_preview_selected_path = curved_npz_path
+
+            progress(46, "自由曲面水溶支撑与共形主体映射完成，正在交给 path_processing_core")
+            _ensure_offline_planner_import_paths()
+            process_params_module = importlib.import_module(
+                "external_npz_preprocessor.process_params"
+            )
+            core_params = _parse_core_process_params(params, process_params_module)
+            core_npz_path = job_dir / f"{Path(filename).stem}_freeform_support_core.npz"
+            core_stats, preview, download_path, path_count = _export_mapped_source_npz_to_core(
+                curved_source,
+                source_path=curved_npz_path,
+                core_npz_path=core_npz_path,
+                job_dir=job_dir,
+                core_params=core_params,
+                preview_config=config,
+                reference_xy=freeform_res.part_center_in_normalized_xy,
+                progress=progress,
+            )
+            preview["soluble_support"] = freeform_res.soluble_support_summary
+            prog = freeform_res.mapping_result.source.meta.get("surface_mapping", {}).get(
+                "progression", {}
+            )
+            return {
+                "download_url": f"/outputs/{quote(stamp)}/{quote(download_path.name)}",
+                "filename": download_path.name,
+                "layers": len(preview["layers"]),
+                "paths": path_count,
+                "preview": preview,
+                "recommendation": None,
+                "fiber_json": None,
+                "surface_json": None,
+                "mapped_surface_npz_download_url": (
+                    f"/outputs/{quote(stamp)}/mapped_surface/{quote(curved_npz_path.name)}"
+                ),
+                "mapped_surface_npz_filename": curved_npz_path.name,
+                "collision_check_available": False,
+                "soluble_support": freeform_res.soluble_support_summary,
+                "surface_mapping": {
+                    "format": "surface_mapping_v1",
+                    "target_surface_format": "mesh_heightfield_v1",
+                    "mode": prog.get("mode", "staged_soluble_base_conformal"),
+                    "surface_start_layer": prog.get("surface_start_layer", 0),
+                    "surface_return_layer": prog.get("surface_return_layer", 0),
+                    "peak_layers": list(prog.get("peak_layers", [])),
+                    "source_z_bounds_mm": list(freeform_res.mapping_result.source_z_bounds_mm),
+                    "mapped_z_bounds_mm": list(freeform_res.mapping_result.mapped_z_bounds_mm),
+                    "mean_extrusion_length_ratio": freeform_res.compensation.mean_length_ratio,
+                    "max_extrusion_length_ratio": freeform_res.compensation.max_length_ratio,
+                    "extrusion_compensation_format": freeform_res.compensation.mode,
+                    "min_extrusion_thickness_ratio": freeform_res.compensation.min_thickness_ratio,
+                    "mean_extrusion_thickness_ratio": freeform_res.compensation.mean_thickness_ratio,
+                    "max_extrusion_thickness_ratio": freeform_res.compensation.max_thickness_ratio,
+                    "min_local_layer_height_mm": freeform_res.compensation.min_local_layer_height_mm,
+                    "max_local_layer_height_mm": freeform_res.compensation.max_local_layer_height_mm,
+                    "clamped_extrusion_segment_count": freeform_res.compensation.clamped_segment_count,
+                    "heightfield": freeform_res.extracted.surface.to_metadata(),
+                },
+                "build_axis": build_axis,
+                "slicing_kernel": config.slicing_kernel,
+                "resolved_config": resolved_config,
+                "effective_infill_pattern": f"{config.infill_pattern}（自由曲面水溶共形）",
+                "infill_pattern_execution": None,
+                "planning_line_width": float(config.line_width),
+                "core_export_seconds": float(core_stats.get("total_s", 0.0)),
+                "core_rows": int(core_stats.get("rows", 0)),
+                "core_parts": int(core_stats.get("parts", 0)),
+                "core_runtime": _core_runtime_info(),
+            }
         skip_initial_fiber_interfaces = DEFAULT_INITIAL_RESIN_ONLY_LAYERS
         if (
             slicing_kernel == "prusa"
@@ -3150,6 +3394,7 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
             "core_export_seconds": float(core_stats.get("total_s", 0.0)),
             "core_rows": int(core_stats.get("rows", 0)),
             "core_parts": int(core_stats.get("parts", 0)),
+            "soluble_support": job.meta.get("soluble_support"),
         }
 
     def _handle_surface_npz_core_export(
@@ -4279,6 +4524,102 @@ def _parse_prusa_slice_config(
         if raft_enabled
         else PrusaRaftConfig()
     )
+    support_enabled = _bool_param(params, "prusa_support_enabled", False)
+    prusa_support = (
+        PrusaSupportConfig(
+            enabled=True,
+            stage_before_part=_bool_param(params, "prusa_support_stage_before_part", True),
+            style=params.get("prusa_support_style", [DEFAULT_PRUSA_SUPPORT_STYLE])[0],  # type: ignore[arg-type]
+            buildplate_only=_bool_param(params, "prusa_support_buildplate_only", True),
+            threshold_deg=_int_param(
+                params, "prusa_support_threshold", DEFAULT_PRUSA_SUPPORT_THRESHOLD_DEG
+            ),
+            contact_distance_mm=_float_param(
+                params,
+                "prusa_support_contact_distance",
+                DEFAULT_PRUSA_SUPPORT_CONTACT_DISTANCE_MM,
+            ),
+            synchronize_layers=_bool_param(params, "prusa_support_synchronize_layers", True),
+            pattern=params.get("prusa_support_pattern", [DEFAULT_PRUSA_SUPPORT_PATTERN])[0],  # type: ignore[arg-type]
+            spacing_mm=_float_param(
+                params, "prusa_support_spacing", DEFAULT_PRUSA_SUPPORT_SPACING_MM
+            ),
+            with_sheath=_bool_param(params, "prusa_support_with_sheath", False),
+            interface_layers=_int_param(
+                params,
+                "prusa_support_interface_layers",
+                DEFAULT_PRUSA_SUPPORT_INTERFACE_LAYERS,
+            ),
+            interface_pattern=params.get(
+                "prusa_support_interface_pattern",
+                [DEFAULT_PRUSA_SUPPORT_INTERFACE_PATTERN],
+            )[0],  # type: ignore[arg-type]
+            interface_spacing_mm=_float_param(
+                params,
+                "prusa_support_interface_spacing",
+                DEFAULT_PRUSA_SUPPORT_INTERFACE_SPACING_MM,
+            ),
+            xy_spacing_mm=_float_param(
+                params, "prusa_support_xy_spacing", DEFAULT_PRUSA_SUPPORT_XY_SPACING_MM
+            ),
+            closing_radius_mm=_float_param(
+                params,
+                "prusa_support_closing_radius",
+                DEFAULT_PRUSA_SUPPORT_CLOSING_RADIUS_MM,
+            ),
+            extrusion_width_mm=_float_param(params, "prusa_support_extrusion_width", 0.0),
+            pause_safe_lift_mm=_float_param(
+                params,
+                "prusa_support_pause_safe_lift",
+                DEFAULT_PRUSA_SUPPORT_PAUSE_SAFE_LIFT_MM,
+            ),
+            pause_park_offset_x_mm=_float_param(
+                params,
+                "prusa_support_pause_park_offset_x",
+                DEFAULT_PRUSA_SUPPORT_PAUSE_PARK_OFFSET_X_MM,
+            ),
+            pause_park_offset_y_mm=_float_param(
+                params,
+                "prusa_support_pause_park_offset_y",
+                DEFAULT_PRUSA_SUPPORT_PAUSE_PARK_OFFSET_Y_MM,
+            ),
+            curved_mode=params.get(
+                "prusa_support_curved_mode", [DEFAULT_PRUSA_SUPPORT_CURVED_MODE]
+            )[0],  # type: ignore[arg-type]
+            curved_grid_step_mm=_float_param(
+                params,
+                "prusa_support_curved_grid_step",
+                DEFAULT_PRUSA_SUPPORT_CURVED_GRID_STEP_MM,
+            ),
+            curved_smooth_sigma_mm=_float_param(
+                params,
+                "prusa_support_curved_smooth_sigma",
+                DEFAULT_PRUSA_SUPPORT_CURVED_SMOOTH_SIGMA_MM,
+            ),
+            curved_max_slope_deg=_float_param(
+                params,
+                "prusa_support_curved_max_slope_deg",
+                DEFAULT_PRUSA_SUPPORT_CURVED_MAX_SLOPE_DEG,
+            ),
+            curved_max_thickness_ratio=_float_param(
+                params,
+                "prusa_support_curved_max_thickness_ratio",
+                DEFAULT_PRUSA_SUPPORT_CURVED_MAX_THICKNESS_RATIO,
+            ),
+            curved_xy_expansion_mm=_float_param(
+                params,
+                "prusa_support_curved_xy_expansion",
+                DEFAULT_PRUSA_SUPPORT_CURVED_XY_EXPANSION_MM,
+            ),
+            curved_flat_base_layers=_int_param(
+                params,
+                "prusa_support_curved_flat_base_layers",
+                DEFAULT_PRUSA_SUPPORT_CURVED_FLAT_BASE_LAYERS,
+            ),
+        )
+        if support_enabled
+        else PrusaSupportConfig()
+    )
     prusa_geometry = PrusaGeometryConfig(
         perimeter_generator=params.get("prusa_perimeter_generator", ["arachne"])[0],  # type: ignore[arg-type]
         gap_fill_enabled=_bool_param(params, "prusa_gap_fill_enabled", True),
@@ -4339,6 +4680,7 @@ def _parse_prusa_slice_config(
         perimeter_count=_int_param(params, "prusa_perimeter_count", 2),
         print_perimeters=_bool_param(params, "prusa_print_perimeters", True),
         prusa_raft=prusa_raft,
+        prusa_support=prusa_support,
         prusa_geometry=prusa_geometry,
         honeycomb_pathing=HoneycombPathingConfig(
             enabled=_bool_param(params, "honeycomb_centerline_enabled", False),
@@ -4515,6 +4857,7 @@ def _resolved_slice_config(config: SliceConfig) -> dict[str, object]:
             path_backend="prusa_fff",
             prusa_perimeter_infill_overlap=config.contour_infill_overlap,
             prusa_raft=config.prusa_raft.to_metadata(),
+            prusa_support=config.prusa_support.to_metadata(),
             prusa_brim={
                 "enabled": config.brim_enabled,
                 "width": config.brim_width_mm,
@@ -4781,7 +5124,20 @@ def expand_fiber_template_for_resin_layers(
             raw_count = prusa_raft.get("layer_count", 0)
             if isinstance(raw_count, int) and raw_count > 0:
                 raft_layer_count = raw_count
-    part_resin_groups = resin_groups[raft_layer_count:]
+    soluble_support_layer_indices: set[int] = set()
+    raw_stages = job.meta.get("material_stages")
+    if isinstance(raw_stages, list):
+        for stage in raw_stages:
+            if not isinstance(stage, dict) or stage.get("role") != "support_pva":
+                continue
+            lrange = stage.get("layer_range")
+            if isinstance(lrange, (list, tuple)) and len(lrange) == 2:
+                soluble_support_layer_indices.update(range(int(lrange[0]), int(lrange[1]) + 1))
+    part_resin_groups = [
+        group
+        for group in resin_groups[raft_layer_count:]
+        if int(group.layer_index) not in soluble_support_layer_indices
+    ]
     fiber_reference_z_by_layer = {
         int(group.layer_index): _group_layer_z(group)
         for group in part_resin_groups
@@ -5085,9 +5441,14 @@ def _preview_payload(
                     else None
                 )
                 group_resin_index += 1
-                preview_role = role if role in ("outer_contour", "inner_contour", "infill", "raft", "brim") else (
-                    "outer_contour" if path.shape[0] > 2 else "infill"
-                )
+                if role == "support":
+                    preview_role = "soluble_support"
+                elif role == "support_interface":
+                    preview_role = "soluble_support_interface"
+                elif role in ("outer_contour", "inner_contour", "infill", "raft", "brim"):
+                    preview_role = role
+                else:
+                    preview_role = "outer_contour" if path.shape[0] > 2 else "infill"
                 # Rendering must never uniformly decimate a long polyline:
                 # that joins unrelated honeycomb nodes with false chords.
                 # Honeycomb macro partitions must remain one logical preview
@@ -6864,8 +7225,39 @@ def _index_html() -> str:
     .outerSwatch {{ background: #146c43; }}
     .innerSwatch {{ background: #7b2cbf; }}
     .infillSwatch {{ background: #0b6bcb; }}
+    .solubleSupportSwatch {{
+      background: #9aa5b1;
+      border: 1px solid #7b8794;
+      height: 5px;
+    }}
     .raftSwatch {{ background: #7f5539; }}
     .fiberSwatch {{ background: #e66f00; }}
+    .solubleSupportSummary {{
+      margin-top: 8px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid #cbd5e1;
+      background: #f8fafc;
+      color: #334155;
+      font-size: 12px;
+      line-height: 1.45;
+      grid-column: 1 / -1;
+    }}
+    .solubleSupportSummary.ok {{
+      border-color: #bbf7d0;
+      background: #f0fdf4;
+      color: #166534;
+    }}
+    .solubleSupportSummary.caution {{
+      border-color: #fde68a;
+      background: #fffbeb;
+      color: #92400e;
+    }}
+    .solubleSupportSummary.collision {{
+      border-color: #fecaca;
+      background: #fef2f2;
+      color: #991b1b;
+    }}
     .fiberCutSwatch {{
       width: 11px;
       height: 11px;
@@ -8469,8 +8861,9 @@ def _index_html() -> str:
         padding-top: clamp(9px, 1.05vh, 14px);
         gap: clamp(8px, 0.95vh, 12px) 12px;
       }}
-      .slicerColumnInner:has(#slicerDisclosure[open]):not(:has(#honeycombDisclosure[open])) #sliceForm .prusaUtilityRow > #prusaStlBrimSettings {{
-        padding: clamp(9px, 1.1vh, 15px) 14px;
+      .slicerColumnInner:has(#slicerDisclosure[open]):not(:has(#honeycombDisclosure[open])) #sliceForm .prusaUtilityRow > #prusaStlBrimSettings,
+      .slicerColumnInner:has(#slicerDisclosure[open]):not(:has(#honeycombDisclosure[open])) #sliceForm .prusaUtilityRow > #prusaSupportSettings {{
+        padding: clamp(10px, 1.1vh, 14px) 14px;
       }}
       .slicerColumnInner:has(#slicerDisclosure[open]):not(:has(#honeycombDisclosure[open])) #sliceForm .drawerFooterActions {{
         flex: 0 0 auto;
@@ -9175,6 +9568,19 @@ def _index_html() -> str:
       background: #ffffff;
       display: inline-flex;
       align-items: center;
+      gap: 8px;
+      transition: border-color 120ms ease, background-color 120ms ease;
+    }}
+    .prusaUtilityRow > .prusaFeatureToggle:hover {{
+      border-color: #cbd5e1;
+      background: #fcfdff;
+    }}
+    .prusaUtilityRow > .prusaFeatureToggle:has(input:checked) {{
+      border-color: #93c5fd;
+      background: #f0f7ff;
+    }}
+    .prusaUtilityRow > .prusaFeatureToggle .toggleCardDesc {{
+      display: none;
     }}
     .prusaUtilityRow > .prusaFeatureToggle .checkboxLabel {{
       margin: 0;
@@ -9223,6 +9629,149 @@ def _index_html() -> str:
       font-size: clamp(12.5px, 1.12vh, 13.5px);
       font-weight: 600;
       color: #1e293b;
+    }}
+    .prusaUtilityRow > #prusaSupportSettings {{
+      order: 4;
+      flex: 1 0 100%;
+      width: 100%;
+      box-sizing: border-box;
+      margin-top: 4px;
+      padding: 12px 14px;
+      border: 1px solid #cbd9e8;
+      border-radius: 8px;
+      background: #fbfdff;
+    }}
+    .prusaUtilityRow > #prusaSupportSettings:not([hidden]) {{
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }}
+    .supportPanelHeader {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px 12px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid #e2ebf4;
+    }}
+    .supportPanelTitle {{
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12.5px;
+      font-weight: 700;
+      color: #0f172a;
+      letter-spacing: 0.01em;
+    }}
+    .supportPanelTitle::before {{
+      content: "";
+      width: 8px;
+      height: 8px;
+      border-radius: 2px;
+      background: #64748b;
+      flex: 0 0 auto;
+    }}
+    .supportPanelSubtitle {{
+      font-size: 11.5px;
+      color: #64748b;
+      line-height: 1.3;
+    }}
+    .supportTopGrid {{
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px 10px;
+      align-items: end;
+    }}
+    .supportTopGrid > .supportModeField {{
+      grid-column: span 2;
+    }}
+    .supportCurvedCard {{
+      margin: 0;
+      padding: 9px 11px 10px;
+      border: 1px solid #d4e4f4;
+      border-radius: 6px;
+      background: #f3f8fe;
+    }}
+    .supportCurvedCard:not([hidden]) {{
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }}
+    .supportCurvedHeader {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: #1e40af;
+    }}
+    .supportCurvedHint {{
+      font-weight: 400;
+      color: #475569;
+    }}
+    .supportCurvedGrid {{
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 8px 10px;
+      align-items: end;
+    }}
+    .supportParamsGrid {{
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px 10px;
+      align-items: end;
+    }}
+    .supportFlagsGrid {{
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 6px 10px;
+      padding-top: 8px;
+      border-top: 1px dashed #dce6f0;
+    }}
+    .supportFlagsGrid .checkboxLabel {{
+      margin: 0;
+      padding: 6px 10px;
+      min-height: 32px;
+      box-sizing: border-box;
+      border: 1px solid #e2e8f0;
+      border-radius: 6px;
+      background: #ffffff;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      color: #1e293b;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      transition: border-color 120ms ease, background-color 120ms ease;
+    }}
+    .supportFlagsGrid .checkboxLabel:hover {{
+      border-color: #cbd5e1;
+      background: #f8fafc;
+    }}
+    .supportFlagsGrid .checkboxLabel:has(input:checked) {{
+      border-color: #bfdbfe;
+      background: #f5f9ff;
+    }}
+    #prusaSupportSettings .fieldGroup label {{
+      font-size: 11.5px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }}
+    #prusaSupportSettings input,
+    #prusaSupportSettings select {{
+      min-height: 32px;
+      height: 32px;
+      padding: 4px 8px;
+      font-size: 12.5px;
+    }}
+    #prusaSupportSettings .solubleSupportSummary {{
+      margin-top: 0;
     }}
     .slicerCard .processBand {{
       margin-top: 0;
@@ -9321,8 +9870,20 @@ def _index_html() -> str:
       .prusaToggleStrip {{
         grid-template-columns: repeat(2, minmax(0, 1fr));
       }}
+      .supportCurvedGrid {{
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }}
+      .supportFlagsGrid {{
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }}
     }}
     @media (max-width: 1180px) {{
+      .supportTopGrid {{
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }}
+      .supportParamsGrid {{
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }}
       .appHeaderInner {{
         align-items: flex-start;
       }}
@@ -9371,11 +9932,28 @@ def _index_html() -> str:
       .kernelBand .kernelTopGrid,
       #prusaNativeSettings > .prusaSettingsGrid,
       .prusaUtilityRow > #prusaStlBrimSettings,
-      .prusaToggleStrip {{
+      .prusaToggleStrip,
+      .supportTopGrid,
+      .supportParamsGrid,
+      .supportFlagsGrid {{
         grid-template-columns: repeat(4, minmax(0, 1fr));
+      }}
+      .supportCurvedGrid {{
+        grid-template-columns: repeat(6, minmax(0, 1fr));
       }}
     }}
     @media (max-width: 760px) {{
+      .supportCurvedGrid,
+      .supportParamsGrid,
+      .supportTopGrid {{
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }}
+      .supportTopGrid > .supportModeField {{
+        grid-column: 1 / -1;
+      }}
+      .supportFlagsGrid {{
+        grid-template-columns: 1fr;
+      }}
       :root {{
         --workspace-width: calc(100% - 24px);
       }}
@@ -9516,6 +10094,7 @@ def _index_html() -> str:
         <label class="legendItem"><input id="showOuterContour" type="checkbox" checked><span class="swatch outerSwatch"></span>外轮廓</label>
         <label class="legendItem"><input id="showInnerContour" type="checkbox" checked><span class="swatch innerSwatch"></span>内轮廓</label>
         <label class="legendItem"><input id="showResinInfill" type="checkbox" checked><span class="swatch infillSwatch"></span>树脂填充</label>
+        <label class="legendItem"><input id="showSolubleSupport" type="checkbox" checked><span class="swatch solubleSupportSwatch"></span>水溶支撑（PVA）</label>
         <label class="legendItem" hidden data-raft-hidden="true"><input id="showRaftPaths" type="checkbox" checked><span class="swatch raftSwatch"></span>Prusa 筏层</label>
         <label class="legendItem"><input id="showFiberPaths" type="checkbox" checked><span class="swatch fiberSwatch"></span>纤维路径</label>
         <label class="legendItem"><input id="showFiberCutEvents" type="checkbox" checked><span class="swatch fiberCutSwatch"></span>纤维剪切点（CUT）</label>
@@ -9660,12 +10239,12 @@ def _index_html() -> str:
                 <small class="toggleCardDesc">各层沿用首层层高与填充线宽</small>
               </div>
               <div class="prusaFeatureToggle">
-                <label for="prusaInfillZigzagOneStroke" class="tooltipLabel checkboxLabel" data-tooltip="仅作用于 Prusa 链路的 Zigzag / 直线类填充：每个连通填充区域生成统一线宽的平行 Zigzag，并在凹弧或内孔分叉处用零挤出（dE=0）贴边路径连接成一笔画。"><input id="prusaInfillZigzagOneStroke" type="checkbox"{prusa_checked('prusa_infill_zigzag_one_stroke', DEFAULT_PRUSA_INFILL_ZIGZAG_ONE_STROKE)}> Zigzag 一笔画</label>
-                <small class="toggleCardDesc">凹弧与内孔分叉处零挤出贴边连通</small>
+                <label for="prusaInfillZigzagOneStroke" class="tooltipLabel checkboxLabel" data-tooltip="作用于 Prusa 树脂 Zigzag/直线填充与 PVA 水溶支撑：每个连通区域用零挤出（dE=0）贴边/贴骨架路径连接成连续一笔画，大幅减少空走、抬起与停顿回抽。"><input id="prusaInfillZigzagOneStroke" type="checkbox"{prusa_checked('prusa_infill_zigzag_one_stroke', DEFAULT_PRUSA_INFILL_ZIGZAG_ONE_STROKE)}> Zigzag 一笔画</label>
+                <small class="toggleCardDesc">凹弧、内孔与 PVA 支撑零挤出连通成一笔画</small>
               </div>
               <div class="prusaFeatureToggle">
-                <label for="prusaMinTravel" class="tooltipLabel checkboxLabel" data-tooltip="仅作用于 Prusa 链路（默认开启）：在不改变实际打印路径几何的前提下，统筹规划树脂路径、纤维路径与段间 travel，就近衔接走最短安全空移。"><input id="prusaMinTravel" type="checkbox"{prusa_checked('prusa_min_travel', DEFAULT_PRUSA_MIN_TRAVEL)}> 最小travel</label>
-                <small class="toggleCardDesc">统筹规划最短安全空移衔接顺序</small>
+                <label for="prusaMinTravel" class="tooltipLabel checkboxLabel" data-tooltip="作用于 Prusa 链路（默认开启）：在不改变打印几何的前提下，统筹规划树脂路径、PVA 水溶支撑、纤维路径与层间/段间衔接顺序，最小化空移与抬起。"><input id="prusaMinTravel" type="checkbox"{prusa_checked('prusa_min_travel', DEFAULT_PRUSA_MIN_TRAVEL)}> 最小travel</label>
+                <small class="toggleCardDesc">统筹规划树脂、PVA 与纤维的最短衔接顺序</small>
               </div>
             </div>
             <div class="prusaUtilityRow">
@@ -9689,6 +10268,133 @@ def _index_html() -> str:
                 <input id="prusaStlBrimSeparation" type="number" min="0" step="0.1" value="{prusa_num('prusa_stl_brim_separation', 0.0)}">
               </div>
               <label for="prusaStlBrimOneStroke" class="tooltipLabel checkboxLabel" data-tooltip="尝试将 Brim 连接为一条连续挤出路径。"><input id="prusaStlBrimOneStroke" type="checkbox"{prusa_checked('prusa_stl_brim_one_stroke', False)}> Brim 一笔画</label>
+            </div>
+            <div class="prusaFeatureToggle">
+              <label for="prusaSupportEnabled" class="tooltipLabel checkboxLabel" data-tooltip="开启 Prusa 水溶支撑（PVA）策略：面向 Ø2.0 mm 喷嘴与 0.5 mm 层高，采用零 Z 接触间距 + 稀疏开放正交通水网格 + 2 层准密实界面层，支持先一次性打完 PVA 支撑再暂停换料打印 PLA 主体。"><input id="prusaSupportEnabled" type="checkbox"{prusa_checked('prusa_support_enabled', False)}> Prusa 水溶支撑（PVA）</label>
+              <small class="toggleCardDesc">复用树脂通道先打 PVA 支撑（浅灰预览），完成后暂停换料打 PLA</small>
+            </div>
+            <div id="prusaSupportSettings" class="prusaSubSettings" hidden>
+              <div class="supportPanelHeader">
+                <span class="supportPanelTitle">水溶支撑（PVA）参数配置</span>
+                <span class="supportPanelSubtitle">复用树脂通道先打 PVA 支撑（浅灰预览），完成后暂停换料打 PLA</span>
+              </div>
+              <div class="supportTopGrid">
+                <div class="fieldGroup supportModeField">
+                  <label for="prusaSupportCurvedMode" class="tooltipLabel" data-tooltip="2.5D 平面台阶支撑适用于常规悬垂/桥接件；自由曲面光滑共形底座会自动提取任意 STL 底面高度场，先用 PVA 渐变打印出光滑无台阶的曲面托架，换料后再让 PLA 沿真实底面等厚共形打印。">支撑形态模式</label>
+                  <select id="prusaSupportCurvedMode">
+                    <option value="planar_2_5d"{prusa_selected('prusa_support_curved_mode', DEFAULT_PRUSA_SUPPORT_CURVED_MODE, 'planar_2_5d')}>2.5D 平面台阶支撑（Prusa 原生）</option>
+                    <option value="freeform_conformal"{prusa_selected('prusa_support_curved_mode', DEFAULT_PRUSA_SUPPORT_CURVED_MODE, 'freeform_conformal')}>自由曲面光滑共形底座（自动提取任意 STL 曲面）</option>
+                  </select>
+                </div>
+                <div class="fieldGroup">
+                  <label for="prusaSupportPattern" class="tooltipLabel" data-tooltip="自由曲面模式下采用零重叠波纹蛇形一笔画：推荐正交网格（瓦楞波纹，兼顾双轴抗倾覆与零重叠通水），平行直线最极简，蜂窝为反相非接触波纹。">主干网格图案</label>
+                  <select id="prusaSupportPattern">
+                    <option value="rectilinear-grid"{prusa_selected('prusa_support_pattern', DEFAULT_PRUSA_SUPPORT_PATTERN, 'rectilinear-grid')}>正交网格（推荐）</option>
+                    <option value="rectilinear"{prusa_selected('prusa_support_pattern', DEFAULT_PRUSA_SUPPORT_PATTERN, 'rectilinear')}>平行直线</option>
+                    <option value="honeycomb"{prusa_selected('prusa_support_pattern', DEFAULT_PRUSA_SUPPORT_PATTERN, 'honeycomb')}>蜂窝网格</option>
+                  </select>
+                </div>
+                <div class="fieldGroup">
+                  <label for="prusaSupportStyle" class="tooltipLabel" data-tooltip="Snug 紧贴悬垂轮廓最省空间利于避碰；Grid 为规则大跨度高刚度网格。">支撑样式</label>
+                  <select id="prusaSupportStyle">
+                    <option value="snug"{prusa_selected('prusa_support_style', DEFAULT_PRUSA_SUPPORT_STYLE, 'snug')}>Snug 紧凑柱（推荐）</option>
+                    <option value="grid"{prusa_selected('prusa_support_style', DEFAULT_PRUSA_SUPPORT_STYLE, 'grid')}>Grid 规则网格</option>
+                  </select>
+                </div>
+              </div>
+              <div id="prusaCurvedSupportFields" class="supportCurvedCard" hidden>
+                <div class="supportCurvedHeader">
+                  <span>自由曲面共形底座参数</span>
+                  <span class="supportCurvedHint">默认无多余平底 · 零悬空零重叠渐变</span>
+                </div>
+                <div class="supportCurvedGrid">
+                  <div class="fieldGroup">
+                    <label for="prusaSupportCurvedGridStep" class="tooltipLabel" data-tooltip="底面高度场采样网格步长（mm）。默认 1.0 mm，兼顾精度与速度。">高度场步长 mm</label>
+                    <input id="prusaSupportCurvedGridStep" type="number" min="0.2" max="5" step="0.1" value="{prusa_num('prusa_support_curved_grid_step', DEFAULT_PRUSA_SUPPORT_CURVED_GRID_STEP_MM)}">
+                  </div>
+                  <div class="fieldGroup">
+                    <label for="prusaSupportCurvedSmoothSigma" class="tooltipLabel" data-tooltip="底面高度场高斯平滑半径（mm），消除三角面离散阶跃使机械臂 ABC 姿态顺滑。">曲面平滑半径 mm</label>
+                    <input id="prusaSupportCurvedSmoothSigma" type="number" min="0" max="10" step="0.2" value="{prusa_num('prusa_support_curved_smooth_sigma', DEFAULT_PRUSA_SUPPORT_CURVED_SMOOTH_SIGMA_MM)}">
+                  </div>
+                  <div class="fieldGroup">
+                    <label for="prusaSupportCurvedMaxSlopeDeg" class="tooltipLabel" data-tooltip="底面参考曲面的最大坡角限幅（°），防止极陡前缘导致机械臂急转或喷头侧壁碰撞。">最大坡角限幅 °</label>
+                    <input id="prusaSupportCurvedMaxSlopeDeg" type="number" min="5" max="45" step="1" value="{prusa_num('prusa_support_curved_max_slope_deg', DEFAULT_PRUSA_SUPPORT_CURVED_MAX_SLOPE_DEG)}">
+                  </div>
+                  <div class="fieldGroup">
+                    <label for="prusaSupportCurvedMaxThicknessRatio" class="tooltipLabel" data-tooltip="PVA 渐变底座允许的最大单层局部厚度比（默认 2.0×，即 0.5 mm 基准层高下局部最厚 1.0 mm）；越大底座越薄，越小挤出越温和。">最大变厚挤出比</label>
+                    <input id="prusaSupportCurvedMaxThicknessRatio" type="number" min="1.2" max="2.45" step="0.05" value="{prusa_num('prusa_support_curved_max_thickness_ratio', DEFAULT_PRUSA_SUPPORT_CURVED_MAX_THICKNESS_RATIO)}">
+                  </div>
+                  <div class="fieldGroup">
+                    <label for="prusaSupportCurvedXyExpansion" class="tooltipLabel" data-tooltip="PVA 曲面底座相对零件 XY 投影的外扩余量（mm），为曲面边缘提供稳固托底。">曲面底座外扩 mm</label>
+                    <input id="prusaSupportCurvedXyExpansion" type="number" min="0" max="10" step="0.5" value="{prusa_num('prusa_support_curved_xy_expansion', DEFAULT_PRUSA_SUPPORT_CURVED_XY_EXPANSION_MM)}">
+                  </div>
+                  <div class="fieldGroup">
+                    <label for="prusaSupportCurvedFlatBaseLayers" class="tooltipLabel" data-tooltip="额外增加的纯平底层稀疏支撑层数。默认 0（推荐最省料）：无多余平底垫板，直接从热床平面曲率渐变过渡到目标自由曲面；仅在底面附着极弱时可按需加垫 1~2 层。">额外平底层数</label>
+                    <input id="prusaSupportCurvedFlatBaseLayers" type="number" min="0" max="6" step="1" value="{prusa_num('prusa_support_curved_flat_base_layers', DEFAULT_PRUSA_SUPPORT_CURVED_FLAT_BASE_LAYERS)}">
+                  </div>
+                </div>
+              </div>
+              <div class="supportParamsGrid">
+                <div class="fieldGroup">
+                  <label for="prusaSupportThreshold" class="tooltipLabel" data-tooltip="超过该悬垂角度的底面自动生成水溶支撑（0 表示由 Prusa 自动判定，2.0 mm 喷嘴推荐 45°）。">悬垂阈值 °</label>
+                  <input id="prusaSupportThreshold" type="number" min="0" max="90" step="1" value="{prusa_num('prusa_support_threshold', DEFAULT_PRUSA_SUPPORT_THRESHOLD_DEG)}">
+                </div>
+                <div class="fieldGroup">
+                  <label for="prusaSupportSpacing" class="tooltipLabel" data-tooltip="底部支撑主干线中心距（mm）。按最大 2 倍线宽自动封顶防上层界面层下垂（2.0 mm 线宽默认与上限均为 4.0 mm，净通水缝 2.0 mm）。">主干间距 mm</label>
+                  <input id="prusaSupportSpacing" type="number" min="0" step="0.5" value="{prusa_num('prusa_support_spacing', DEFAULT_PRUSA_SUPPORT_SPACING_MM)}">
+                </div>
+                <div class="fieldGroup">
+                  <label for="prusaSupportInterfaceLayers" class="tooltipLabel" data-tooltip="支撑顶部托住主体 PLA 的密实界面层数。0.5 mm 层高推荐 2 层（总厚 1.0 mm），追求极致省料可设为 1 层。">界面层数</label>
+                  <input id="prusaSupportInterfaceLayers" type="number" min="0" max="10" step="1" value="{prusa_num('prusa_support_interface_layers', DEFAULT_PRUSA_SUPPORT_INTERFACE_LAYERS)}">
+                </div>
+                <div class="fieldGroup">
+                  <label for="prusaSupportInterfacePattern" class="tooltipLabel" data-tooltip="界面层路径样式：正交双层或同心圆均可平稳托起 2.0 mm 宽 PLA。">界面层图案</label>
+                  <select id="prusaSupportInterfacePattern">
+                    <option value="rectilinear"{prusa_selected('prusa_support_interface_pattern', DEFAULT_PRUSA_SUPPORT_INTERFACE_PATTERN, 'rectilinear')}>正交直线（推荐）</option>
+                    <option value="concentric"{prusa_selected('prusa_support_interface_pattern', DEFAULT_PRUSA_SUPPORT_INTERFACE_PATTERN, 'concentric')}>同心轮廓</option>
+                    <option value="auto"{prusa_selected('prusa_support_interface_pattern', DEFAULT_PRUSA_SUPPORT_INTERFACE_PATTERN, 'auto')}>自动</option>
+                  </select>
+                </div>
+                <div class="fieldGroup">
+                  <label for="prusaSupportInterfaceSpacing" class="tooltipLabel" data-tooltip="界面层线间微缝（mm）。推荐 0.35 mm：2.0 mm PLA 零塌陷，同时充当水流直达接触面的毛细剥离通道。">界面微缝 mm</label>
+                  <input id="prusaSupportInterfaceSpacing" type="number" min="0" step="0.05" value="{prusa_num('prusa_support_interface_spacing', DEFAULT_PRUSA_SUPPORT_INTERFACE_SPACING_MM)}">
+                </div>
+                <div class="fieldGroup">
+                  <label for="prusaSupportXySpacing" class="tooltipLabel" data-tooltip="支撑与主体侧壁的水平间隙（mm）。先打完的 PVA 已冷却硬化无让位，2.0 mm 喷嘴推荐 1.2 mm。">XY 邻近间距 mm</label>
+                  <input id="prusaSupportXySpacing" type="number" min="0" step="0.1" value="{prusa_num('prusa_support_xy_spacing', DEFAULT_PRUSA_SUPPORT_XY_SPACING_MM)}">
+                </div>
+                <div class="fieldGroup">
+                  <label for="prusaSupportContactDistance" class="tooltipLabel" data-tooltip="水溶支撑无需机械剥离，设为 0.0 mm 既可直接贴托主体，又自动激活 Prusa 层高同步。">Z 接触间隙 mm</label>
+                  <input id="prusaSupportContactDistance" type="number" min="0" step="0.05" value="{prusa_num('prusa_support_contact_distance', DEFAULT_PRUSA_SUPPORT_CONTACT_DISTANCE_MM)}">
+                </div>
+                <div class="fieldGroup">
+                  <label for="prusaSupportExtrusionWidth" class="tooltipLabel" data-tooltip="水溶支撑挤出线宽（mm）。设为 0 表示跟随名义树脂线宽（2.0 mm）。">支撑线宽 mm</label>
+                  <input id="prusaSupportExtrusionWidth" type="number" min="0" step="0.1" value="{prusa_num('prusa_support_extrusion_width', 0.0)}">
+                </div>
+                <div class="fieldGroup">
+                  <label for="prusaSupportClosingRadius" class="tooltipLabel" data-tooltip="合并过近的细碎支撑区域（mm），减少 PVA 拉丝空走。">区域闭合半径 mm</label>
+                  <input id="prusaSupportClosingRadius" type="number" min="0" step="0.1" value="{prusa_num('prusa_support_closing_radius', DEFAULT_PRUSA_SUPPORT_CLOSING_RADIUS_MM)}">
+                </div>
+                <div class="fieldGroup">
+                  <label for="prusaSupportPauseSafeLift" class="tooltipLabel" data-tooltip="PVA 支撑打完后，抬升至高于 PVA 顶面该高度再移至侧方换料位。">换料安全抬升 mm</label>
+                  <input id="prusaSupportPauseSafeLift" type="number" min="5" step="1" value="{prusa_num('prusa_support_pause_safe_lift', DEFAULT_PRUSA_SUPPORT_PAUSE_SAFE_LIFT_MM)}">
+                </div>
+                <div class="fieldGroup">
+                  <label for="prusaSupportPauseParkOffsetX" class="tooltipLabel" data-tooltip="换料暂停停靠点相对 PVA 末点的 X 偏移（mm），移出工件正上方方便手动换料。">换料停靠 ΔX mm</label>
+                  <input id="prusaSupportPauseParkOffsetX" type="number" step="1" value="{prusa_num('prusa_support_pause_park_offset_x', DEFAULT_PRUSA_SUPPORT_PAUSE_PARK_OFFSET_X_MM)}">
+                </div>
+                <div class="fieldGroup">
+                  <label for="prusaSupportPauseParkOffsetY" class="tooltipLabel" data-tooltip="换料暂停停靠点相对 PVA 末点的 Y 偏移（mm）。">换料停靠 ΔY mm</label>
+                  <input id="prusaSupportPauseParkOffsetY" type="number" step="1" value="{prusa_num('prusa_support_pause_park_offset_y', DEFAULT_PRUSA_SUPPORT_PAUSE_PARK_OFFSET_Y_MM)}">
+                </div>
+              </div>
+              <div class="supportFlagsGrid">
+                <label for="prusaSupportStageBeforePart" class="tooltipLabel checkboxLabel" data-tooltip="先一次性打印全部 PVA 水溶支撑并插入换料暂停事件，换装 PLA 后再打印主体（无二次 Primeline）。"><input id="prusaSupportStageBeforePart" type="checkbox"{prusa_checked('prusa_support_stage_before_part', True)}> 先打完支撑后暂停换料</label>
+                <label for="prusaSupportBuildplateOnly" class="tooltipLabel checkboxLabel" data-tooltip="仅生成直接从打印平台生长的支撑，确保阶段 1 可物理前置打印。"><input id="prusaSupportBuildplateOnly" type="checkbox"{prusa_checked('prusa_support_buildplate_only', True)}> 仅从打印平台生长</label>
+                <label for="prusaSupportSynchronizeLayers" class="tooltipLabel checkboxLabel" data-tooltip="与 Z=0 零间距配合，强制支撑层严格对齐主体 0.5 mm 整数层网格。"><input id="prusaSupportSynchronizeLayers" type="checkbox"{prusa_checked('prusa_support_synchronize_layers', True)}> 同步主体层高</label>
+                <label for="prusaSupportWithSheath" class="tooltipLabel checkboxLabel" data-tooltip="大口径（2.0 mm）强烈建议关闭外鞘：1 圈 2 mm 实心外墙会封死内部通水孔道导致极难溶解。"><input id="prusaSupportWithSheath" type="checkbox"{prusa_checked('prusa_support_with_sheath', False)}> 封闭外鞘（不推荐）</label>
+              </div>
+              <div id="prusaSupportSummary" class="solubleSupportSummary" hidden></div>
             </div>
             <div class="prusaFeatureToggle" hidden data-raft-hidden="true">
               <label for="prusaRaftEnabled" class="tooltipLabel checkboxLabel" data-tooltip="在零件底部生成可剥离的 Prusa 筏层，以改善首层附着与底面稳定性；不会额外生成悬垂支撑。"><input id="prusaRaftEnabled" type="checkbox"> Prusa 筏层</label>
@@ -10596,6 +11302,9 @@ def _index_html() -> str:
       const rVol = Number(usage?.resin?.volume_mm3);
       const rFeed = Number(usage?.resin?.feed_mm);
       const rLen = Number(usage?.resin?.path_length_mm);
+      const sVol = Number(usage?.soluble_support?.volume_mm3);
+      const sFeed = Number(usage?.soluble_support?.feed_mm);
+      const sLen = Number(usage?.soluble_support?.path_length_mm);
       const fFeed = Number(usage?.fiber?.feed_mm);
       const fLen = Number(usage?.fiber?.path_length_mm);
       const dia = Number(usage?.filament_diameter_mm || 1.75);
@@ -10603,9 +11312,12 @@ def _index_html() -> str:
       if (fiberUsageEl) fiberUsageEl.textContent = (formatFiberUsage(usage) === '-' ? '-' : prefix + formatFiberUsage(usage));
       if (resinUsageCard) {{
         const parts = [];
-        if (Number.isFinite(rVol) && rVol > 0) parts.push(`体积 ${{rVol.toFixed(1)}} mm³`);
-        if (Number.isFinite(rFeed) && rFeed > 0) parts.push(`丝材 Ø${{dia}}mm 进给 ${{rFeed.toFixed(1)}} mm`);
-        if (Number.isFinite(rLen) && rLen > 0) parts.push(`打印路径 ${{rLen.toFixed(1)}} mm`);
+        if (Number.isFinite(rVol) && rVol > 0) parts.push(`主体树脂体积 ${{rVol.toFixed(1)}} mm³`);
+        if (Number.isFinite(rFeed) && rFeed > 0) parts.push(`主体丝材 Ø${{dia}}mm 进给 ${{rFeed.toFixed(1)}} mm`);
+        if (Number.isFinite(rLen) && rLen > 0) parts.push(`主体打印路径 ${{rLen.toFixed(1)}} mm`);
+        if (Number.isFinite(sVol) && sVol > 0) parts.push(`水溶 PVA 体积 ${{sVol.toFixed(1)}} mm³`);
+        if (Number.isFinite(sFeed) && sFeed > 0) parts.push(`水溶 PVA 进给 ${{sFeed.toFixed(1)}} mm`);
+        if (Number.isFinite(sLen) && sLen > 0) parts.push(`水溶 PVA 路径 ${{sLen.toFixed(1)}} mm`);
         parts.push(source === 'estimate'
           ? '口径：设计器动态局部层厚理论预估（不含裙边/预挤出/回抽/切丝）'
           : (usage.basis === 'final_core_npz_path_length_only'
@@ -11113,6 +11825,7 @@ def _index_html() -> str:
     const showOuterContourInput = document.getElementById('showOuterContour');
     const showInnerContourInput = document.getElementById('showInnerContour');
     const showResinInfillInput = document.getElementById('showResinInfill');
+    const showSolubleSupportInput = document.getElementById('showSolubleSupport');
     const showRaftPathsInput = document.getElementById('showRaftPaths');
     const showFiberPathsInput = document.getElementById('showFiberPaths');
     const showFiberCutEventsInput = document.getElementById('showFiberCutEvents');
@@ -11154,6 +11867,11 @@ def _index_html() -> str:
     const prusaBrimSettings = document.getElementById('prusaBrimSettings');
     const prusaStlBrimEnabledInput = document.getElementById('prusaStlBrimEnabled');
     const prusaStlBrimSettings = document.getElementById('prusaStlBrimSettings');
+    const prusaSupportEnabledInput = document.getElementById('prusaSupportEnabled');
+    const prusaSupportSettings = document.getElementById('prusaSupportSettings');
+    const prusaSupportCurvedModeInput = document.getElementById('prusaSupportCurvedMode');
+    const prusaCurvedSupportFields = document.getElementById('prusaCurvedSupportFields');
+    const prusaSupportSummaryEl = document.getElementById('prusaSupportSummary');
     const prusaBrimSettingIds = [
       'prusaBrimWidth', 'prusaBrimType', 'prusaBrimSeparation', 'prusaBrimOneStroke'
     ];
@@ -11272,7 +11990,24 @@ def _index_html() -> str:
       ['prusaElephantFootCompensation', 'prusa_elephant_foot_compensation'],
       ['prusaInfillAnchor', 'prusa_infill_anchor'], ['prusaInfillAnchorMax', 'prusa_infill_anchor_max'],
       ['prusaAvoidCrossingMaxDetour', 'prusa_avoid_crossing_max_detour'],
-      ['prusaMinInfillLength', 'prusa_min_infill_length']
+      ['prusaMinInfillLength', 'prusa_min_infill_length'],
+      ['prusaSupportThreshold', 'prusa_support_threshold'],
+      ['prusaSupportSpacing', 'prusa_support_spacing'],
+      ['prusaSupportInterfaceLayers', 'prusa_support_interface_layers'],
+      ['prusaSupportInterfaceSpacing', 'prusa_support_interface_spacing'],
+      ['prusaSupportXySpacing', 'prusa_support_xy_spacing'],
+      ['prusaSupportContactDistance', 'prusa_support_contact_distance'],
+      ['prusaSupportClosingRadius', 'prusa_support_closing_radius'],
+      ['prusaSupportExtrusionWidth', 'prusa_support_extrusion_width'],
+      ['prusaSupportPauseSafeLift', 'prusa_support_pause_safe_lift'],
+      ['prusaSupportPauseParkOffsetX', 'prusa_support_pause_park_offset_x'],
+      ['prusaSupportPauseParkOffsetY', 'prusa_support_pause_park_offset_y'],
+      ['prusaSupportCurvedGridStep', 'prusa_support_curved_grid_step'],
+      ['prusaSupportCurvedSmoothSigma', 'prusa_support_curved_smooth_sigma'],
+      ['prusaSupportCurvedMaxSlopeDeg', 'prusa_support_curved_max_slope_deg'],
+      ['prusaSupportCurvedMaxThicknessRatio', 'prusa_support_curved_max_thickness_ratio'],
+      ['prusaSupportCurvedXyExpansion', 'prusa_support_curved_xy_expansion'],
+      ['prusaSupportCurvedFlatBaseLayers', 'prusa_support_curved_flat_base_layers']
     ];
     const prusaBooleanSettings = [
       ['prusaPrintPerimeters', 'prusa_print_perimeters'], ['prusaRaftEnabled', 'prusa_raft_enabled'],
@@ -11283,13 +12018,22 @@ def _index_html() -> str:
       ['prusaGapFillEnabled', 'prusa_gap_fill_enabled'],
       ['prusaBrimEnabled', 'prusa_brim_enabled'], ['prusaBrimOneStroke', 'prusa_brim_one_stroke'],
       ['prusaStlBrimEnabled', 'prusa_stl_brim_enabled'], ['prusaStlBrimOneStroke', 'prusa_stl_brim_one_stroke'],
+      ['prusaSupportEnabled', 'prusa_support_enabled'],
+      ['prusaSupportStageBeforePart', 'prusa_support_stage_before_part'],
+      ['prusaSupportBuildplateOnly', 'prusa_support_buildplate_only'],
+      ['prusaSupportSynchronizeLayers', 'prusa_support_synchronize_layers'],
+      ['prusaSupportWithSheath', 'prusa_support_with_sheath'],
       ['prusaFiberOnFirstResinLayer', 'prusa_fiber_on_first_resin_layer']
     ];
     const prusaSelectSettings = [
       ['slicingKernel', 'slicing_kernel'], ['buildAxis', 'build_axis'],
       ['prusaInfillPattern', 'prusa_infill_pattern'], ['prusaPerimeterGenerator', 'prusa_perimeter_generator'],
       ['prusaSeamPosition', 'prusa_seam_position'], ['prusaBrimType', 'prusa_brim_type'],
-      ['prusaStlBrimType', 'prusa_stl_brim_type']
+      ['prusaStlBrimType', 'prusa_stl_brim_type'],
+      ['prusaSupportStyle', 'prusa_support_style'],
+      ['prusaSupportPattern', 'prusa_support_pattern'],
+      ['prusaSupportInterfacePattern', 'prusa_support_interface_pattern'],
+      ['prusaSupportCurvedMode', 'prusa_support_curved_mode']
     ];
     function setInitialValue(id, value) {{
       const input = document.getElementById(id);
@@ -11837,6 +12581,14 @@ def _index_html() -> str:
       layerHeightInput.disabled = matchFirstLayerFill;
       prusaInfillWidthInput.disabled = !isPrusa || matchFirstLayerFill;
       setPanelState(prusaStlBrimSettings, !isPyslm && !isLegacy && prusaStlBrimEnabledInput.checked);
+      const prusaSupportVisible = !isPyslm && !isLegacy && prusaSupportEnabledInput.checked;
+      setPanelState(prusaSupportSettings, prusaSupportVisible);
+      if (prusaCurvedSupportFields) {{
+        setPanelState(
+          prusaCurvedSupportFields,
+          prusaSupportVisible && prusaSupportCurvedModeInput?.value === 'freeform_conformal',
+        );
+      }}
       for (const field of prusaQuickFields) {{
         field.hidden = isPyslm || isLegacy;
         for (const control of field.querySelectorAll('input, select, textarea')) {{
@@ -11924,6 +12676,10 @@ def _index_html() -> str:
     prusaRaftAutoContactInput.addEventListener('change', syncKernelControls);
     prusaBrimEnabledInput.addEventListener('change', syncKernelControls);
     prusaStlBrimEnabledInput.addEventListener('change', syncKernelControls);
+    prusaSupportEnabledInput.addEventListener('change', syncKernelControls);
+    if (prusaSupportCurvedModeInput) {{
+      prusaSupportCurvedModeInput.addEventListener('change', syncKernelControls);
+    }}
     prusaMatchFirstLayerFillInput.addEventListener('change', syncKernelControls);
     corePrimelineEnabledInput.addEventListener('change', syncKernelControls);
     coreCenterPartOnBuildPlateInput.addEventListener('change', () => {{
@@ -12102,6 +12858,32 @@ def _index_html() -> str:
         formData.append('prusa_stl_brim_type', document.getElementById('prusaStlBrimType').value);
         formData.append('prusa_stl_brim_separation', document.getElementById('prusaStlBrimSeparation').value);
         formData.append('prusa_stl_brim_one_stroke', document.getElementById('prusaStlBrimOneStroke').checked ? 'true' : 'false');
+        formData.append('prusa_support_enabled', prusaSupportEnabledInput.checked ? 'true' : 'false');
+        formData.append('prusa_support_stage_before_part', document.getElementById('prusaSupportStageBeforePart').checked ? 'true' : 'false');
+        formData.append('prusa_support_style', document.getElementById('prusaSupportStyle').value);
+        formData.append('prusa_support_buildplate_only', document.getElementById('prusaSupportBuildplateOnly').checked ? 'true' : 'false');
+        formData.append('prusa_support_threshold', document.getElementById('prusaSupportThreshold').value);
+        formData.append('prusa_support_contact_distance', document.getElementById('prusaSupportContactDistance').value);
+        formData.append('prusa_support_synchronize_layers', document.getElementById('prusaSupportSynchronizeLayers').checked ? 'true' : 'false');
+        formData.append('prusa_support_pattern', document.getElementById('prusaSupportPattern').value);
+        formData.append('prusa_support_spacing', document.getElementById('prusaSupportSpacing').value);
+        formData.append('prusa_support_with_sheath', document.getElementById('prusaSupportWithSheath').checked ? 'true' : 'false');
+        formData.append('prusa_support_interface_layers', document.getElementById('prusaSupportInterfaceLayers').value);
+        formData.append('prusa_support_interface_pattern', document.getElementById('prusaSupportInterfacePattern').value);
+        formData.append('prusa_support_interface_spacing', document.getElementById('prusaSupportInterfaceSpacing').value);
+        formData.append('prusa_support_xy_spacing', document.getElementById('prusaSupportXySpacing').value);
+        formData.append('prusa_support_closing_radius', document.getElementById('prusaSupportClosingRadius').value);
+        formData.append('prusa_support_extrusion_width', document.getElementById('prusaSupportExtrusionWidth').value);
+        formData.append('prusa_support_pause_safe_lift', document.getElementById('prusaSupportPauseSafeLift').value);
+        formData.append('prusa_support_pause_park_offset_x', document.getElementById('prusaSupportPauseParkOffsetX').value);
+        formData.append('prusa_support_pause_park_offset_y', document.getElementById('prusaSupportPauseParkOffsetY').value);
+        formData.append('prusa_support_curved_mode', prusaSupportCurvedModeInput ? prusaSupportCurvedModeInput.value : 'planar_2_5d');
+        formData.append('prusa_support_curved_grid_step', document.getElementById('prusaSupportCurvedGridStep').value);
+        formData.append('prusa_support_curved_smooth_sigma', document.getElementById('prusaSupportCurvedSmoothSigma').value);
+        formData.append('prusa_support_curved_max_slope_deg', document.getElementById('prusaSupportCurvedMaxSlopeDeg').value);
+        formData.append('prusa_support_curved_max_thickness_ratio', document.getElementById('prusaSupportCurvedMaxThicknessRatio').value);
+        formData.append('prusa_support_curved_xy_expansion', document.getElementById('prusaSupportCurvedXyExpansion').value);
+        formData.append('prusa_support_curved_flat_base_layers', document.getElementById('prusaSupportCurvedFlatBaseLayers').value);
         formData.append('prusa_perimeter_generator', document.getElementById('prusaPerimeterGenerator').value);
         formData.append('prusa_gap_fill_enabled', document.getElementById('prusaGapFillEnabled').checked ? 'true' : 'false');
         formData.append('prusa_infill_anchor', document.getElementById('prusaInfillAnchor').value);
@@ -12202,6 +12984,48 @@ def _index_html() -> str:
           surfaceNpzCollisionResult.className = 'surfaceCollisionResult ok';
           surfaceNpzCollisionResult.textContent = `已完成共形曲面映射（${{details || 'surface_mapping_v1'}}）；已保存 ${{result.mapped_surface_npz_filename || 'curved.npz'}}，可直接点击「碰撞检查」。`;
         }}
+        const solubleInfo = result.soluble_support || result.preview?.soluble_support || null;
+        if (prusaSupportSummaryEl) {{
+          if (solubleInfo && solubleInfo.enabled) {{
+            const cStatus = String(solubleInfo.collision_status || 'ok');
+            prusaSupportSummaryEl.hidden = false;
+            prusaSupportSummaryEl.className = 'solubleSupportSummary ' + (
+              cStatus === 'collision' ? 'collision' : (cStatus === 'caution' ? 'caution' : 'ok')
+            );
+            const pvaLayers = Number(solubleInfo.pva_layer_count || 0);
+            const partLayers = Number(solubleInfo.part_layer_count || 0);
+            const pvaMaxZ = Number(solubleInfo.pva_max_z_mm || 0);
+            const zhopCount = Number(solubleInfo.zhop_travel_count || 0);
+            let header = '未生成水溶支撑';
+            if (solubleInfo.has_support) {{
+              if (solubleInfo.mode === 'freeform_conformal') {{
+                const hf = solubleInfo.heightfield || {{}};
+                const dh = Number(hf.max_height_mm || 0);
+                const maxSlope = Number(hf.max_slope_deg || 0);
+                const ratioRange = Array.isArray(solubleInfo.extrusion_thickness_ratio_range)
+                  ? solubleInfo.extrusion_thickness_ratio_range
+                  : null;
+                const ratioText = ratioRange && ratioRange[0] !== null && ratioRange[1] !== null
+                  ? `，变厚挤出比 ${{Number(ratioRange[0]).toFixed(2)}}–${{Number(ratioRange[1]).toFixed(2)}}×`
+                  : '';
+                const volVal = Number(solubleInfo.pva_volume_mm3 || 0);
+                const volText = volVal > 0 ? `，PVA 体积 ${{(volVal / 1000).toFixed(2)}} cm³` : '';
+                const strokes = Number(solubleInfo.pva_stroke_count || 0);
+                const intraTravels = Number(solubleInfo.pva_intralayer_travel_count || 0);
+                const strokeText = strokes > 0 ? `，无重叠一笔画 ${{strokes}} 段 / 层内空走 ${{intraTravels}} 次` : '';
+                const ohMsg = solubleInfo.overhang_audit?.message ? ` ${{solubleInfo.overhang_audit.message}}` : '';
+                const ovMsg = solubleInfo.overlap_audit?.message ? ` ${{solubleInfo.overlap_audit.message}}` : '';
+                header = `自由曲面 PVA 支撑：${{pvaLayers}} 层（底面高差 ${{dh.toFixed(2)}} mm，最大坡角 ${{maxSlope.toFixed(1)}}°，最高 Z ${{pvaMaxZ.toFixed(2)}} mm${{ratioText}}${{volText}}${{strokeText}}）→ 回平暂停换料 → 共形主体 PLA：${{partLayers}} 层${{ohMsg}}${{ovMsg}}`;
+              }} else {{
+                header = `水溶 PVA：${{pvaLayers}} 层（最高 Z ${{pvaMaxZ.toFixed(2)}} mm）→ 暂停换料 → 主体 PLA：${{partLayers}} 层（跨支撑 3D Z-Hop ${{zhopCount}} 次）`;
+              }}
+            }}
+            prusaSupportSummaryEl.textContent = `${{header}}。${{solubleInfo.collision_message || ''}}`;
+          }} else {{
+            prusaSupportSummaryEl.hidden = true;
+            prusaSupportSummaryEl.textContent = '';
+          }}
+        }}
         statusEl.textContent = result.recommendation?.message
           ? previewLabel + result.recommendation.message
           : previewLabel;
@@ -12273,6 +13097,7 @@ def _index_html() -> str:
     function roleIsSelected(role) {{
       if (role === 'outer_contour') return showOuterContourInput.checked;
       if (role === 'inner_contour') return showInnerContourInput.checked;
+      if (role === 'soluble_support' || role === 'soluble_support_interface') return showSolubleSupportInput.checked;
       if (role === 'raft') return showRaftPathsInput.checked;
       if (role === 'fiber') return showFiberPathsInput.checked;
       if (role === 'travel') return showTravelPathsInput.checked;
@@ -12364,6 +13189,7 @@ def _index_html() -> str:
         showOuterContourInput,
         showInnerContourInput,
         showResinInfillInput,
+        showSolubleSupportInput,
         showRaftPathsInput,
         showFiberPathsInput,
         showTravelPathsInput,
@@ -12477,11 +13303,22 @@ def _index_html() -> str:
           (entry) => entry?.kind !== 'travel' && entry?.role === 'fiber'
         ))
       );
+      const containsSoluble = Boolean(
+        layer?.stage_role === 'support_pva'
+        || (Array.isArray(layer?.motion_paths) && layer.motion_paths.some(
+          (entry) => entry?.kind !== 'travel' && (entry?.role === 'soluble_support' || entry?.role === 'soluble_support_interface')
+        ))
+      );
+      const stageBadge = containsSoluble
+        ? ' · 水溶支撑 PVA'
+        : (layer?.stage_role === 'part_pla' ? ' · 主体树脂 PLA' : '');
       layerLabel.textContent = layer
-        ? `${{Number(layerSlider.value) + 1}} / ${{layerCount}}${{containsFiber ? ' · 含纤维' : ''}}`
+        ? `${{Number(layerSlider.value) + 1}} / ${{layerCount}}${{stageBadge}}${{containsFiber ? ' · 含纤维' : ''}}`
         : '-';
       layerHeights.hidden = !layer;
-      resinLayerHeight.textContent = `树脂 ${{formatMaterialHeight(layer?.material_z_bounds_mm?.resin)}}`;
+      resinLayerHeight.textContent = containsSoluble && layer?.material_z_bounds_mm?.soluble_support
+        ? `水溶 PVA ${{formatMaterialHeight(layer?.material_z_bounds_mm?.soluble_support)}}`
+        : `树脂 ${{formatMaterialHeight(layer?.material_z_bounds_mm?.resin)}}`;
       fiberLayerHeight.hidden = !containsFiber;
       fiberLayerHeight.textContent = containsFiber
         ? `纤维 ${{formatMaterialHeight(layer?.material_z_bounds_mm?.fiber)}}`
@@ -13007,6 +13844,8 @@ def _index_html() -> str:
     function pathColor(role) {{
       if (role === 'outer_contour') return '#146c43';
       if (role === 'inner_contour') return '#7b2cbf';
+      if (role === 'soluble_support') return '#9aa5b1';
+      if (role === 'soluble_support_interface') return '#b4bec8';
       if (role === 'raft') return '#7f5539';
       if (role === 'fiber') return '#e66f00';
       if (role === 'travel') return '#526f8c';
@@ -13352,7 +14191,9 @@ def _index_html() -> str:
             entry.points,
             entry.extrusion,
             pathColor(entry.role),
-            entry.role !== 'fiber',
+            entry.role !== 'fiber'
+              && entry.role !== 'soluble_support'
+              && entry.role !== 'soluble_support_interface',
           );
         }} else {{
           ctx.strokeStyle = pathColor(entry.role);
@@ -13393,6 +14234,32 @@ def _index_html() -> str:
         );
       }}
 
+      function drawMaterialChangeEvents(events, opacity = 1) {{
+        if (!events || !events.length) return;
+        ctx.save();
+        ctx.globalAlpha = opacity;
+        for (const event of events) {{
+          if (!Array.isArray(event?.point) || event.point.length < 3) continue;
+          const pt = viewport.project(event.point);
+          ctx.fillStyle = '#e2e8f0';
+          ctx.strokeStyle = '#334155';
+          ctx.lineWidth = 2.0;
+          ctx.beginPath();
+          ctx.arc(pt[0], pt[1], 6.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = '#0b6bcb';
+          ctx.beginPath();
+          ctx.arc(pt[0], pt[1], 2.6, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.font = '600 11px Segoe UI, Arial, sans-serif';
+          ctx.fillStyle = '#334155';
+          ctx.textAlign = 'left';
+          ctx.fillText(`换料暂停 (PVA→${{event.payload || 'PLA'}})`, pt[0] + 9, pt[1] + 4);
+        }}
+        ctx.restore();
+      }}
+
       function drawHistoricalOverlay(entries) {{
         // Historical layers share one opacity and are immutable until the
         // layer or role filters change.  Batch their Canvas strokes by style
@@ -13414,12 +14281,14 @@ def _index_html() -> str:
           const physicalWidth = role === 'fiber'
             ? Number(lineWidths.fiber || 1.0)
             : Number(lineWidths.resin || 2.0);
+          const isSolubleRole = role === 'soluble_support' || role === 'soluble_support_interface';
           return {{
             color: pathColor(role),
             width: usePhysicalWidth
               ? Math.max(1.0, physicalWidth * viewport.pixelsPerMm)
               : role === 'fiber' ? 2.0 : 1.7,
             dash: [],
+            alpha: isSolubleRole ? 1.72 : 1.0,
           }};
         }};
         for (const entry of entries) {{
@@ -13458,13 +14327,14 @@ def _index_html() -> str:
               addToBatch('connector', connectorStyle, null, [entry.points[pointIndex], entry.points[pointIndex + 1]]);
               continue;
             }}
+            const isSolubleEntry = entry.role === 'soluble_support' || entry.role === 'soluble_support_interface';
             const density = extrusionDensity(entry.points, extrusion, pointIndex);
-            const color = entry.role !== 'fiber' && showExtrusionInput.checked && density !== null && extrusionRange !== null
+            const color = entry.role !== 'fiber' && !isSolubleEntry && showExtrusionInput.checked && density !== null && extrusionRange !== null
               ? extrusionColorForSegment(density, extrusionRange)
               : fallback.color;
             addToBatch(
-              `deposit-segment:${{fallback.width}}:${{color}}`,
-              {{ color, width: fallback.width, dash: [] }},
+              `deposit-segment:${{fallback.width}}:${{fallback.alpha ?? 1}}:${{color}}`,
+              {{ color, width: fallback.width, dash: [], alpha: fallback.alpha ?? 1 }},
               null,
               [entry.points[pointIndex], entry.points[pointIndex + 1]],
             );
@@ -13555,10 +14425,13 @@ def _index_html() -> str:
           drawPathEndpoints(ctx, endpointEntry, viewport.project);
         }}
       }}
-      // 黄色纤维剪切点永远放在打印头和起终点标记之上，避免与终点或安全抬升重合时被遮挡。
+      // 黄色纤维剪切点与水溶换料暂停点放在打印头和起终点标记之上。
       drawFiberCutEvents(
         visibleFiberCutEvents(layer, entries.slice(0, visibleCount)),
       );
+      if (visibleCount >= entries.length) {{
+        drawMaterialChangeEvents(layer?.material_change_events || []);
+      }}
       if (pathPlayback.running && pathPlayback.timeline) {{
         drawPlaybackPathArrow(
           ctx,
@@ -14156,6 +15029,7 @@ def _index_html() -> str:
       showOuterContourInput,
       showInnerContourInput,
       showResinInfillInput,
+      showSolubleSupportInput,
       showRaftPathsInput,
       showFiberPathsInput,
       showFiberCutEventsInput,

@@ -500,8 +500,10 @@ def _path_role_from_gcode_type(value: str) -> str:
     upper = value.upper()
     if "BRIM" in upper:
         return "brim"
+    if "SUPPORT MATERIAL INTERFACE" in upper:
+        return "support_interface"
     if "SUPPORT MATERIAL" in upper:
-        return "raft"
+        return "support"
     if "EXTERNAL PERIMETER" in upper:
         return "outer_contour"
     if "PERIMETER" in upper:

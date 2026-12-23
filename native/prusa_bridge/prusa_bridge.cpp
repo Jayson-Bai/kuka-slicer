@@ -186,13 +186,21 @@ std::string upper_copy(std::string value)
     return value;
 }
 
-std::string path_role_from_gcode_type(const std::string &type)
+std::string path_role_from_gcode_type(const std::string &type, double z_mm = 0.0, double raft_top_z = 0.0)
 {
     const std::string upper = upper_copy(type);
     if (upper.find("BRIM") != std::string::npos)
         return "brim";
-    if (upper.find("SUPPORT MATERIAL") != std::string::npos)
-        return "raft";
+    if (upper.find("SUPPORT MATERIAL INTERFACE") != std::string::npos) {
+        if (raft_top_z > 0.0 && z_mm <= raft_top_z + 1e-4)
+            return "raft";
+        return "support_interface";
+    }
+    if (upper.find("SUPPORT MATERIAL") != std::string::npos) {
+        if (raft_top_z > 0.0 && z_mm <= raft_top_z + 1e-4)
+            return "raft";
+        return "support";
+    }
     if (upper.find("EXTERNAL PERIMETER") != std::string::npos)
         return "outer_contour";
     if (upper.find("PERIMETER") != std::string::npos)
@@ -309,7 +317,7 @@ py::list motions_to_python(const std::vector<MotionLayer::Event> &motions)
     return result;
 }
 
-py::dict parse_print_gcode(const std::filesystem::path &path)
+py::dict parse_print_gcode(const std::filesystem::path &path, double raft_top_z = 0.0)
 {
     std::ifstream input(path);
     if (!input)
@@ -321,7 +329,7 @@ py::dict parse_print_gcode(const std::filesystem::path &path)
     bool absolute_e = true;
     double raw_e = 0.0;
     double cumulative_e = 0.0;
-    std::string current_role = "other";
+    std::string current_type_raw;
     std::string line;
     while (std::getline(input, line)) {
         const size_t comment = line.find(';');
@@ -330,7 +338,7 @@ py::dict parse_print_gcode(const std::filesystem::path &path)
             const std::string upper = upper_copy(text);
             constexpr const char *prefix = "TYPE:";
             if (upper.rfind(prefix, 0) == 0)
-                current_role = path_role_from_gcode_type(text.substr(std::char_traits<char>::length(prefix)));
+                current_type_raw = text.substr(std::char_traits<char>::length(prefix));
             line.erase(comment);
         }
 
@@ -371,7 +379,10 @@ py::dict parse_print_gcode(const std::filesystem::path &path)
             MotionLayer &layer = layers[layer_key];
             layer.z = position.z();
             if (deposited > 1e-12) {
-                append_deposit(layer, before, position, cumulative_e, cumulative_e + deposited, current_role);
+                const std::string resolved_role = current_type_raw.empty()
+                    ? std::string("other")
+                    : path_role_from_gcode_type(current_type_raw, position.z(), raft_top_z);
+                append_deposit(layer, before, position, cumulative_e, cumulative_e + deposited, resolved_role);
                 cumulative_e += deposited;
             } else {
                 append_travel(layer, before, position);
@@ -430,13 +441,35 @@ py::dict slice_print_paths(
     double brim_width,
     const std::string &brim_type,
     double brim_separation,
-    bool match_first_layer_fill)
+    bool match_first_layer_fill,
+    bool support_material,
+    bool support_material_auto,
+    bool support_material_buildplate_only,
+    const std::string &support_material_style,
+    double support_material_contact_distance,
+    double support_material_bottom_contact_distance,
+    bool support_material_synchronize_layers,
+    double support_material_extrusion_width,
+    const std::string &support_material_pattern,
+    double support_material_spacing,
+    bool support_material_with_sheath,
+    int support_material_interface_layers,
+    int support_material_bottom_interface_layers,
+    const std::string &support_material_interface_pattern,
+    double support_material_interface_spacing,
+    double support_material_xy_spacing,
+    int support_material_threshold,
+    double support_material_closing_radius)
 {
     if (!std::isfinite(layer_height) || !std::isfinite(first_layer_height) || !std::isfinite(line_width) || !std::isfinite(infill_density) || !std::isfinite(perimeter_infill_overlap) ||
         !std::isfinite(raft_expansion) || !std::isfinite(raft_first_layer_density) || !std::isfinite(raft_first_layer_expansion) || !std::isfinite(raft_contact_distance) ||
         !std::isfinite(raft_contact_layer_height) || !std::isfinite(raft_contact_density) || !std::isfinite(raft_contact_extrusion_width) ||
         !std::isfinite(xy_size_compensation) || !std::isfinite(elephant_foot_compensation) || !std::isfinite(avoid_crossing_max_detour) ||
         !std::isfinite(brim_width) || !std::isfinite(brim_separation) ||
+        !std::isfinite(support_material_contact_distance) || !std::isfinite(support_material_bottom_contact_distance) ||
+        !std::isfinite(support_material_extrusion_width) || !std::isfinite(support_material_spacing) ||
+        !std::isfinite(support_material_interface_spacing) || !std::isfinite(support_material_xy_spacing) ||
+        !std::isfinite(support_material_closing_radius) ||
         layer_height <= 0.0 || line_width <= 0.0 || perimeter_count < 0 ||
         infill_density < 0.0 || infill_density > 100.0 ||
         perimeter_infill_overlap < 0.0 || perimeter_infill_overlap >= 100.0 ||
@@ -445,8 +478,20 @@ py::dict slice_print_paths(
         raft_first_layer_expansion < 0.0 || raft_contact_distance < 0.0 ||
         raft_contact_layer_height < 0.0 || raft_contact_density < 0.0 || raft_contact_density > 100.0 || raft_contact_extrusion_width < 0.0 ||
         elephant_foot_compensation < 0.0 || avoid_crossing_max_detour < 0.0 ||
-        brim_width < 0.0 || brim_separation < 0.0)
+        brim_width < 0.0 || brim_separation < 0.0 ||
+        support_material_contact_distance < 0.0 || support_material_bottom_contact_distance < 0.0 ||
+        support_material_extrusion_width < 0.0 || support_material_spacing < 0.0 ||
+        support_material_interface_layers < 0 || support_material_bottom_interface_layers < -1 ||
+        support_material_interface_spacing < 0.0 || support_material_xy_spacing < 0.0 ||
+        support_material_threshold < 0 || support_material_threshold > 90 ||
+        support_material_closing_radius < 0.0)
         throw py::value_error("invalid Prusa print-path configuration");
+    if (support_material_style != "snug" && support_material_style != "grid" && support_material_style != "organic")
+        throw py::value_error("unsupported support_material_style");
+    if (support_material_pattern != "rectilinear" && support_material_pattern != "rectilinear-grid" && support_material_pattern != "honeycomb")
+        throw py::value_error("unsupported support_material_pattern");
+    if (support_material_interface_pattern != "auto" && support_material_interface_pattern != "rectilinear" && support_material_interface_pattern != "concentric")
+        throw py::value_error("unsupported support_material_interface_pattern");
     if (perimeter_generator != "arachne" && perimeter_generator != "classic")
         throw py::value_error("perimeter_generator must be arachne or classic");
     if (seam_position != "aligned" && seam_position != "nearest" &&
@@ -516,8 +561,34 @@ py::dict slice_print_paths(
     config.set("brim_width", brim_enabled ? brim_width : 0.0);
     config.set_deserialize_strict("brim_type", brim_type);
     config.set("brim_separation", brim_separation);
-    config.set("support_material", false);
-    config.set("support_material_auto", false);
+    config.set("support_material", support_material);
+    config.set("support_material_auto", support_material && support_material_auto);
+    if (support_material) {
+        const double resolved_support_width =
+            support_material_extrusion_width > 0.0 ? support_material_extrusion_width : line_width;
+        config.set("support_material_buildplate_only", support_material_buildplate_only);
+        config.set_deserialize_strict("support_material_style", support_material_style);
+        config.set("support_material_contact_distance", support_material_contact_distance);
+        config.set("support_material_bottom_contact_distance", support_material_bottom_contact_distance);
+        config.set("support_material_synchronize_layers", support_material_synchronize_layers);
+        config.set_deserialize_strict("support_material_extrusion_width", std::to_string(resolved_support_width));
+        config.set_deserialize_strict("support_material_pattern", support_material_pattern);
+        config.set("support_material_spacing", support_material_spacing);
+        config.set("support_material_with_sheath", support_material_with_sheath);
+        config.set("support_material_interface_layers", support_material_interface_layers);
+        config.set("support_material_bottom_interface_layers", support_material_bottom_interface_layers);
+        config.set_deserialize_strict("support_material_interface_pattern", support_material_interface_pattern);
+        config.set("support_material_interface_spacing", support_material_interface_spacing);
+        config.set_deserialize_strict("support_material_xy_spacing", std::to_string(support_material_xy_spacing));
+        config.set("support_material_threshold", support_material_threshold);
+        config.set("support_material_closing_radius", support_material_closing_radius);
+        if (support_material_style == "organic") {
+            const double min_tip = std::max(0.8, resolved_support_width);
+            const double min_branch = std::max(2.0, resolved_support_width * 2.0);
+            config.set("support_tree_tip_diameter", min_tip);
+            config.set("support_tree_branch_diameter", min_branch);
+        }
+    }
     config.set("raft_layers", raft_layers);
     config.set("raft_expansion", raft_expansion);
     config.set_deserialize_strict("raft_first_layer_density", std::to_string(raft_first_layer_density) + "%");
@@ -590,6 +661,7 @@ py::dict slice_print_paths(
     const auto unique = std::chrono::steady_clock::now().time_since_epoch().count();
     const std::filesystem::path gcode_path = std::filesystem::temp_directory_path() /
         ("kuka-prusa-paths-" + std::to_string(unique) + ".gcode");
+    double raft_top_z = 0.0;
     try {
         {
             py::gil_scoped_release release;
@@ -599,9 +671,11 @@ py::dict slice_print_paths(
             if (!validation_error.empty())
                 throw std::runtime_error("PrusaSlicer print validation failed: " + validation_error);
             print.process();
+            if (raft_layers > 0 && !print.objects().empty())
+                raft_top_z = print.objects().front()->slicing_parameters().raft_contact_top_z;
             print.export_gcode(gcode_path.string(), nullptr);
         }
-        py::dict result = parse_print_gcode(gcode_path);
+        py::dict result = parse_print_gcode(gcode_path, raft_top_z);
         std::ifstream gcode_input(gcode_path, std::ios::binary);
         if (!gcode_input)
             throw std::runtime_error("PrusaSlicer did not produce readable G-code");
@@ -625,6 +699,7 @@ PYBIND11_MODULE(prusa_bridge, module)
     module.doc() = "PrusaSlicer geometry and full FFF path bridge for KUKA Surface Slicer.";
     module.attr("__version__") = "PrusaSlicer-2.9.6";
     module.attr("supports_match_first_layer_fill") = true;
+    module.attr("supports_soluble_support") = true;
     module.def(
         "slice_expolygons",
         &slice_expolygons,
@@ -674,5 +749,23 @@ PYBIND11_MODULE(prusa_bridge, module)
         py::arg("brim_type") = "outer_only",
         py::arg("brim_separation") = 0.0,
         py::arg("match_first_layer_fill") = false,
+        py::arg("support_material") = false,
+        py::arg("support_material_auto") = true,
+        py::arg("support_material_buildplate_only") = true,
+        py::arg("support_material_style") = "snug",
+        py::arg("support_material_contact_distance") = 0.0,
+        py::arg("support_material_bottom_contact_distance") = 0.0,
+        py::arg("support_material_synchronize_layers") = true,
+        py::arg("support_material_extrusion_width") = 0.0,
+        py::arg("support_material_pattern") = "rectilinear-grid",
+        py::arg("support_material_spacing") = 8.0,
+        py::arg("support_material_with_sheath") = false,
+        py::arg("support_material_interface_layers") = 2,
+        py::arg("support_material_bottom_interface_layers") = -1,
+        py::arg("support_material_interface_pattern") = "rectilinear",
+        py::arg("support_material_interface_spacing") = 0.35,
+        py::arg("support_material_xy_spacing") = 1.2,
+        py::arg("support_material_threshold") = 45,
+        py::arg("support_material_closing_radius") = 2.5,
         "Run the Prusa FFF path planner and return deposited XYZ/E paths plus travel XYZ paths.");
 }

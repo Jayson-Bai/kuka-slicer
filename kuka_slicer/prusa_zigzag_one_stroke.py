@@ -3619,7 +3619,7 @@ def apply_prusa_infill_zigzag_one_stroke_layers(
     for layer in layers:
         if not layer.paths:
             continue
-        is_raft_only = all(role == "raft" for role in layer.roles)
+        is_raft_only = all(role in ("raft", "support", "support_interface") for role in layer.roles)
         if is_raft_only:
             continue
         part_pos = len(part_layer_positions)

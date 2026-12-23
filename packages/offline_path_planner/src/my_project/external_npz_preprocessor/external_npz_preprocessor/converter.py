@@ -112,6 +112,21 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
                     )
                 initial_travel_added = True
 
+    stage_transitions_by_after_layer: dict[int, dict[str, object]] = {}
+    stage_first_layers: set[int] = set()
+    raw_transitions = job.meta.get("stage_transitions")
+    if isinstance(raw_transitions, list):
+        for transition in raw_transitions:
+            if not isinstance(transition, dict):
+                continue
+            after_layer = transition.get("after_layer")
+            if isinstance(after_layer, int):
+                stage_transitions_by_after_layer[after_layer] = transition
+            next_layer = transition.get("next_layer")
+            if isinstance(next_layer, int):
+                stage_first_layers.add(next_layer)
+    pending_stage_resume_approach = False
+
     # Layer iteration is intentionally driven only by the source logical key;
     # curved per-point Z is geometry, not a basis for regrouping or sorting.
     for layer in job.layers:
@@ -181,6 +196,10 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
             is_first_material_layer = (
                 is_primeline
                 or layer.index == first_layer_indexes.get(material_path.material)
+                or (
+                    material_path.material == "R"
+                    and layer.index in stage_first_layers
+                )
             )
             destination_travel_feed_mm_s = _travel_feed_mm_s_for_destination(
                 params, first_layer=is_first_material_layer
@@ -273,7 +292,41 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
                 current_e = 0.0
             # Fiber paths do not emit pre-path prime or retract; extrusion only
             # happens during printing and CUT lift/retract sequences.
-            if deferred_startup_travels:
+            if pending_stage_resume_approach and current_pose is not None:
+                # After resuming from material-change park at safe high Z, move
+                # horizontally above the Stage-2 start point first, then descend
+                # vertically onto the first PLA deposition start (no second primeline).
+                high_above = Position(
+                    x=first_pose.x,
+                    y=first_pose.y,
+                    z=max(current_pose.z, first_pose.z),
+                    a=first_pose.a,
+                    b=first_pose.b,
+                    c=first_pose.c,
+                )
+                line = _append_linear_travel(
+                    commands,
+                    current_pose,
+                    high_above,
+                    params,
+                    line,
+                    layer.index,
+                    raw="external_npz_stage_resume_bridge",
+                )
+                current_pose = high_above
+                line = _append_linear_travel(
+                    commands,
+                    current_pose,
+                    first_pose,
+                    params,
+                    line,
+                    layer.index,
+                    raw="external_npz_stage_resume_descend",
+                )
+                current_pose = first_pose
+                pending_stage_resume_approach = False
+                initial_travel_added = True
+            elif deferred_startup_travels:
                 for travel_path in deferred_startup_travels:
                     line, current_pose = _append_source_travel_path(
                         commands,
@@ -500,6 +553,100 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
                 resin_path_number += 1
             if is_fiber:
                 fiber_path_number += 1
+
+        transition = stage_transitions_by_after_layer.get(layer.index)
+        if transition is not None and current_pose is not None:
+            safe_lift = max(5.0, float(transition.get("safe_lift_mm", 25.0)))
+            pva_max_z = float(transition.get("pva_max_z_mm", current_pose.z))
+            safe_z = max(current_pose.z + safe_lift, pva_max_z + safe_lift)
+            park_offset = transition.get("park_offset_xy_mm", [-35.0, 0.0])
+            park_dx = float(park_offset[0]) if isinstance(park_offset, (list, tuple)) and len(park_offset) >= 1 else -35.0
+            park_dy = float(park_offset[1]) if isinstance(park_offset, (list, tuple)) and len(park_offset) >= 2 else 0.0
+
+            # Return nozzle orientation to calibrated flat ABC=(default_a, default_b, default_c)
+            # during the high-altitude material-change lift/park so curved-surface prints
+            # level out cleanly for manual PVA -> PLA swap before re-aligning on resume.
+            flat_a = float(params.default_a)
+            flat_b = float(params.default_b)
+            flat_c = float(params.default_c)
+            lift_pose = Position(
+                x=current_pose.x,
+                y=current_pose.y,
+                z=safe_z,
+                a=flat_a,
+                b=flat_b,
+                c=flat_c,
+            )
+            line = _append_linear_travel(
+                commands,
+                current_pose,
+                lift_pose,
+                params,
+                line,
+                layer.index,
+                raw="external_npz_stage_pause_lift",
+            )
+            current_pose = lift_pose
+
+            park_pose = Position(
+                x=current_pose.x + park_dx,
+                y=current_pose.y + park_dy,
+                z=safe_z,
+                a=flat_a,
+                b=flat_b,
+                c=flat_c,
+            )
+            line = _append_linear_travel(
+                commands,
+                current_pose,
+                park_pose,
+                params,
+                line,
+                layer.index,
+                raw="external_npz_stage_pause_park",
+            )
+            current_pose = park_pose
+
+            # Reset resin extruder before pause so ESP32 clears host_hold_active
+            # and releases MOTOR4 EN for effortless manual PVA -> PLA swap.
+            for boundary in _path_reset_commands(
+                params,
+                line,
+                layer.index,
+                "RESIN_PRINT",
+                current_pose,
+            ):
+                commands.append(boundary)
+                line += 1
+
+            payload_text = str(transition.get("payload", "PLA") or "PLA").strip()[:32]
+            commands.append(
+                MCommand(
+                    type="M_CMD",
+                    code="PAUSE_MATERIAL_CHANGE",
+                    params={},
+                    line=line,
+                    layer=layer.index,
+                    subtype="EVENT",
+                    raw=payload_text,
+                    tool=_RESIN_GCODE_TOOL,
+                )
+            )
+            line += 1
+
+            # Immediately after operator resumes in RQT, reset resin extruder
+            # again to zero any manual/touchscreen filament motion during swap.
+            for boundary in _path_reset_commands(
+                params,
+                line,
+                layer.index,
+                "RESIN_PRINT",
+                current_pose,
+            ):
+                commands.append(boundary)
+                line += 1
+            current_e = 0.0
+            pending_stage_resume_approach = True
 
     return commands
 

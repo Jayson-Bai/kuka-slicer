@@ -295,11 +295,41 @@ def _resolve_alpha_by_layer(
     return {int(layer): float(alpha) for layer, alpha in raw.items()}
 
 
+def _stage_first_layers(meta: Mapping[str, object]) -> set[int]:
+    """Return logical layer indices that begin a new material stage."""
+
+    first_layers: set[int] = set()
+    stages = meta.get("material_stages")
+    if isinstance(stages, list):
+        for stage in stages:
+            if not isinstance(stage, Mapping):
+                continue
+            lrange = stage.get("layer_range")
+            if isinstance(lrange, (list, tuple)) and len(lrange) == 2:
+                try:
+                    first_layers.add(int(lrange[0]))
+                except (TypeError, ValueError):
+                    pass
+    transitions = meta.get("stage_transitions")
+    if isinstance(transitions, list):
+        for transition in transitions:
+            if isinstance(transition, Mapping) and isinstance(transition.get("next_layer"), int):
+                first_layers.add(int(transition["next_layer"]))
+    return first_layers
+
+
 def _resin_layer_thickness_steps(
     flat_source: "SourceNPZ",
     alpha_by_layer: Mapping[int, float],
 ) -> dict[int, tuple[float, float]]:
-    """Return ``{layer_index: (h_flat_mm, delta_alpha)}`` for resin layers."""
+    """Return ``{layer_index: (h_flat_mm, delta_alpha)}`` for resin layers.
+
+    Respects multi-stage material boundaries recorded in ``meta["material_stages"]``
+    and ``meta["stage_transitions"]``: when a new stage continues stacked above the
+    previous stage (e.g. Route B conformal PLA on top of a curved PVA base), the
+    inter-stage Z delta is used directly; when a new stage resets Z back down to
+    the build plate, thickness calculation restarts cleanly at the stage boundary.
+    """
 
     ref_z: dict[int, float] = {}
     for key, value in flat_source.arrays.items():
@@ -311,6 +341,7 @@ def _resin_layer_thickness_steps(
         if np.any(valid):
             ref_z[int(match.group(1))] = float(np.median(arr[..., 2][valid]))
 
+    stage_starts = _stage_first_layers(flat_source.meta)
     ordered = sorted(ref_z)
     steps: dict[int, tuple[float, float]] = {}
     for pos, layer in enumerate(ordered):
@@ -325,6 +356,9 @@ def _resin_layer_thickness_steps(
             prev_layer = ordered[pos - 1]
             prev_z = ref_z[prev_layer]
             prev_alpha = float(alpha_by_layer[prev_layer])
+            if layer in stage_starts and curr_z <= prev_z + _LENGTH_TOLERANCE_MM:
+                prev_z = 0.0
+                prev_alpha = curr_alpha
         h_flat = curr_z - prev_z
         if not math.isfinite(h_flat) or h_flat <= _LENGTH_TOLERANCE_MM:
             raise ValueError(
