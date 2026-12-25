@@ -51,6 +51,7 @@ def test_planar_export_keeps_lattice_and_part_but_omits_double_sine_parameters()
         "length_mm": 10.0,
         "width_mm": 8.0,
         "final_height_mm": 1.0,
+        "specimen_variant": "bending",
     }
     assert config["lattice"]["base_cell_size_mm"] == 3.0
     spec = load_conformal_lattice_spec(config)

@@ -122,7 +122,8 @@ def test_preview_matches_exported_continuous_geometry(edge, phase):
 
 def test_reference_defaults_and_state_persistence_are_exposed():
     html = surface_preview_html()
-    assert 'value="bending" selected' in html
+    assert 'id="specimen_variant"' not in html
+    assert 'id="grip_end_length_mm"' not in html
     assert "wave_count_x: 2.5, wave_count_y: 0.5" in html
     assert "part_width_mm: 60, part_height_mm: 8" in html
     assert "'continuous_course_phase',\n      'bending_span_preview_mm'," in html

@@ -135,8 +135,12 @@ def load_conformal_lattice_spec(data: bytes | str | Mapping[str, object]) -> Con
             raise ValueError("parameterization.anchors must contain two distinct non-negative vertex indices")
 
     lattice = _object(raw, "lattice")
-    if not isinstance(lattice.get("print_outer_contour_fiber", False), bool):
-        raise ValueError("lattice.print_outer_contour_fiber must be a boolean")
+    if "print_outer_contour_fiber" in lattice:
+        outer_fiber = lattice["print_outer_contour_fiber"]
+        if not isinstance(outer_fiber, bool):
+            raise ValueError("lattice.print_outer_contour_fiber must be a boolean")
+        if outer_fiber:
+            raise ValueError("lattice.print_outer_contour_fiber has been removed and is no longer supported")
     if lattice.get("family") != "triangular_dual_hex":
         raise ValueError("lattice.family must be triangular_dual_hex")
     _positive(lattice.get("wall_width_mm"), "lattice.wall_width_mm")
@@ -155,8 +159,6 @@ def load_conformal_lattice_spec(data: bytes | str | Mapping[str, object]) -> Con
     course_phase = lattice.get("continuous_course_phase", "centered")
     if course_phase not in ("centered", "bending_zigzag_midline"):
         raise ValueError("lattice.continuous_course_phase must be centered or bending_zigzag_midline")
-    if course_phase == "bending_zigzag_midline" and part.get("specimen_variant") != "bending":
-        raise ValueError("bending_zigzag_midline requires a bending specimen")
     if part:
         bead_count = lattice.get("wall_bead_count")
         if not isinstance(bead_count, int) or isinstance(bead_count, bool) or bead_count < 1:
@@ -403,35 +405,19 @@ def _validate_rectangular_part(part: Mapping[str, object], manufacturing: Mappin
     bead_width = _positive(manufacturing.get("nominal_bead_width_mm"), "manufacturing.nominal_bead_width_mm")
     if not math.isclose(bead_width, 2.0, rel_tol=0.0, abs_tol=1e-9):
         raise ValueError("manufacturing.nominal_bead_width_mm must be exactly 2.0 for the configured resin nozzle")
-    # ``specimen_variant`` is intentionally independent of the analytical
-    # surface parameterization.  It controls only whether the tensile grip
-    # partition exists.  Omission remains valid for legacy zero-grip designs.
+    # Only bending specimens are supported; omission remains valid for legacy
+    # zero-grip rectangular designs.
     specimen_variant = part.get("specimen_variant")
-    if specimen_variant is not None and specimen_variant not in {"tensile", "bending"}:
-        raise ValueError("part.specimen_variant must be tensile or bending")
-    has_grip = "symmetric_grip_end_length_mm" in part
-    if specimen_variant == "bending" and has_grip:
-        raise ValueError("bending part.specimen_variant must not define symmetric_grip_end_length_mm")
-    if specimen_variant == "tensile" and not has_grip:
-        raise ValueError("tensile part.specimen_variant requires symmetric_grip_end_length_mm")
+    if specimen_variant is not None and specimen_variant != "bending":
+        raise ValueError("part.specimen_variant only supports bending")
+    if "symmetric_grip_end_length_mm" in part:
+        raise ValueError("part.symmetric_grip_end_length_mm is not supported (bending specimen only)")
     fixture = part.get("bending_fixture")
     if fixture is not None:
-        if specimen_variant != "bending" or not isinstance(fixture, Mapping):
-            raise ValueError("part.bending_fixture requires a bending specimen and an object")
+        if not isinstance(fixture, Mapping):
+            raise ValueError("part.bending_fixture must be an object")
         span = _positive(fixture.get("span_mm"), "part.bending_fixture.span_mm")
         if span >= float(part["length_mm"]):
             raise ValueError("part.bending_fixture.span_mm must be less than part.length_mm")
         if fixture.get("mode") != "symmetric_three_point_y_lines":
             raise ValueError("part.bending_fixture.mode must be symmetric_three_point_y_lines")
-
-    # This is deliberately a geometric partition only.  Process choices such
-    # as hatch pitch and E calibration stay in the slicer/Core process preset,
-    # not in the portable conformal design JSON.
-    grip = part.get("symmetric_grip_end_length_mm", 0.0)
-    grip_value = _finite(grip, "part.symmetric_grip_end_length_mm")
-    if grip_value < 0.0:
-        raise ValueError("part.symmetric_grip_end_length_mm must be non-negative")
-    if specimen_variant == "tensile" and grip_value <= 0.0:
-        raise ValueError("tensile part.specimen_variant requires symmetric_grip_end_length_mm greater than zero")
-    if grip_value and 2.0 * grip_value >= float(part["length_mm"]):
-        raise ValueError("part.symmetric_grip_end_length_mm must leave a positive honeycomb working length")

@@ -383,56 +383,25 @@ def test_rectangular_physical_part_derives_monotonic_layer_centres_and_requires_
         run_conformal_lattice_pipeline(spec, logical_layer_count=4, physical_layer_height_mm=2.0)
 
 
-def test_symmetric_grips_are_split_on_every_layer_and_reuse_x_one_stroke_zigzag():
-    spec = conformal_lattice_config_payload(
-        {
-            "part_length_mm": ["40"],
-            "part_width_mm": ["20"],
-            "part_height_mm": ["4"],
-            "specimen_variant": ["tensile"],
-            "grip_end_length_mm": ["8"],
-            "amplitude_mm": ["1.5"],
-            "wavelength_x_mm": ["24"],
-            "wavelength_y_mm": ["30"],
-            "surface_start_layer": ["0"],
-            "samples_x": ["21"],
-            "samples_y": ["11"],
-            "wall_width_mm": ["2"],
-            "base_cell_size_mm": ["5"],
-        }
-    )
-
-    run = run_conformal_lattice_pipeline(
-        spec,
-        physical_layer_height_mm=1.0,
-        extrusion=ExtrusionVolumeModel(bead_cross_section_area_mm2=0.2, e_volume_per_unit_mm3=0.1),
-    )
-    assert run.domain.report["global_xy_bounds_mm"] == [0.0, 0.0, 40.0, 20.0]
-    assert run.domain.report["generated_xy_bounds_mm"] == [8.0, 0.0, 32.0, 20.0]
-    assert np.any(np.isclose(run.geometry.lattice_nodes_xyz[:, 0], 8.0))
-    assert np.any(np.isclose(run.geometry.lattice_nodes_xyz[:, 0], 32.0))
-    assert run.geometry.metadata["config"]["partition_connection"]["mode"] == "shared_separator_wall_endpoints"
-    job = run.path_graph.to_external_source_job()  # type: ignore[union-attr]
-    expected_prefix = [
-        "conformal_outer_boundary",
-        "conformal_partition_wall",
-        "conformal_partition_wall",
-        "conformal_grip_zigzag_x_one_stroke",
-        "conformal_grip_zigzag_x_one_stroke",
-    ]
-    for layer, group in enumerate(job.material_paths):
-        roles = job.meta["path_roles"]["R"][str(layer)]
-        assert roles[:5] == expected_prefix
-        assert "conformal_honeycomb_macro_partition" in roles[5:]
-        assert roles.count("conformal_grip_zigzag_x_one_stroke") == 2
-        left = group.paths[3]
-        right = group.paths[4]
-        assert np.max(left[:, 0]) <= 6.0 + 1e-6
-        assert np.min(right[:, 0]) >= 34.0 - 1e-6
-        left_delta = np.diff(left[:, :2], axis=0)
-        assert np.median(np.abs(left_delta[:, 0])) > np.median(np.abs(left_delta[:, 1]))
-        left_e = group.extrusion[3]
-        assert np.diff(left_e) == pytest.approx(np.linalg.norm(np.diff(left[:, :3], axis=0), axis=1) * 2.0)
+def test_tensile_variant_and_grip_partition_are_rejected():
+    with pytest.raises(ValueError, match="specimen_variant only supports bending"):
+        conformal_lattice_config_payload(
+            {
+                "part_length_mm": ["40"],
+                "part_width_mm": ["20"],
+                "part_height_mm": ["4"],
+                "specimen_variant": ["tensile"],
+                "grip_end_length_mm": ["8"],
+                "amplitude_mm": ["1.5"],
+                "wavelength_x_mm": ["24"],
+                "wavelength_y_mm": ["30"],
+                "surface_start_layer": ["0"],
+                "samples_x": ["21"],
+                "samples_y": ["11"],
+                "wall_width_mm": ["2"],
+                "base_cell_size_mm": ["5"],
+            }
+        )
 
 
 def test_bending_variant_uses_the_full_rectangle_without_grip_or_partition_paths():
@@ -537,9 +506,8 @@ def test_main_ui_mixed_wall_strategy_emits_fiber_and_raises_later_resin_layers()
             "part_length_mm": ["150"],
             "part_width_mm": ["50"],
             "part_height_mm": ["10"],
-            "grip_end_length_mm": ["25"],
             "wall_width_mm": ["2"],
-            "base_cell_size_mm": ["10"],
+            "base_cell_size_mm": ["8"],
             "orientation_angle_deg": ["90"],
             "honeycomb_align_x": ["false"],
             "honeycomb_align_y": ["false"],

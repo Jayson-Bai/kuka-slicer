@@ -67,7 +67,6 @@ class ContinuousCourseFiberSettings:
     # Retained only for backwards-compatible caller signatures; dynamic local
     # thickness + fiber-occupancy deduction below replaces the retired 1.2x scale.
     compensate_fiber_gap_extrusion: bool = False
-    print_outer_contour_fiber: bool = False
     dynamic_resin_extrusion: bool = True
     fiber_line_width_mm: float = DEFAULT_FIBER_LINE_WIDTH_MM
     fiber_occupancy_factor: float = DEFAULT_FIBER_OCCUPANCY_FACTOR
@@ -499,28 +498,6 @@ def apply_continuous_course_fiber_strategy(
             if reverse:
                 path, profile = _reverse_deposition_path(path, profile)
             ordered_records.append((path, profile, role))
-        if settings.print_outer_contour_fiber:
-            # Reuse the actual resin perimeter, including its authored seam,
-            # direction, surface samples and ABC. Never join it to a course.
-            resin_roles = source_job.meta["path_roles"]["R"][str(layer_index)]
-            resin_group = next(
-                group for group in source_job.material_paths
-                if group.material == "R" and int(group.layer_index) == layer_index
-            )
-            outlines = [
-                path for path, role in zip(resin_group.paths, resin_roles)
-                if role == "conformal_outer_boundary"
-            ]
-            if len(outlines) != 1:
-                raise ValueError("outer contour fiber requires exactly one resin perimeter per fiber layer")
-            outline = np.array(outlines[0], dtype=np.float64, copy=True)
-            if len(outline) < 4 or not np.allclose(outline[0], outline[-1], rtol=0.0, atol=1e-8):
-                raise ValueError("outer contour fiber requires a closed resin perimeter")
-            outline[:, 2] += z_offset
-            lengths = np.linalg.norm(np.diff(outline[:, :3], axis=0), axis=1)
-            profile = np.concatenate(([0.0], np.cumsum(lengths * float(fiber_e_per_mm))))
-            ordered_records.insert(0, (outline, profile, "conformal_outer_boundary"))
-            length_mm += float(np.sum(lengths))
         paths = [path for path, _profile, _role in ordered_records]
         profiles = [profile for _path, profile, _role in ordered_records]
         fiber_path_roles[str(layer_index)] = [role for _path, _profile, role in ordered_records]
@@ -563,10 +540,10 @@ def apply_continuous_course_fiber_strategy(
         boundary_sources = [
             np.asarray(path, dtype=np.float64)
             for path, role in zip(resin_group.paths, resin_roles)
-            if role in {"conformal_outer_boundary", "conformal_partition_wall"}
+            if role == "conformal_outer_boundary"
         ]
         if not boundary_sources:
-            raise ValueError("continuous fiber travel planner is missing embedded perimeter/partition paths")
+            raise ValueError("continuous fiber travel planner is missing embedded perimeter paths")
         router = _continuous_boundary_router(
             work_bounds, boundary_sources, z_offset_mm=float(fiber_layer_height_mm),
         )
@@ -608,14 +585,13 @@ def apply_continuous_course_fiber_strategy(
         "mode": "continuous_course_network_v1",
         "configured_in": "main_ui_runtime",
         "layer_interface_source": settings.layer_interface_source,
-        "print_outer_contour_fiber": settings.print_outer_contour_fiber,
         "active_resin_layer_indices": list(selected_layers),
         "course_semantics": "every rectangle-clipped continuous-course fragment is an independent resin/F path with normal Core travel/cut boundaries",
         "planar_skeleton_then_surface_embedding": True,
     }
     final_height = _height_guided_final_height(source_job)
     nominal_resin_height = final_height
-    fiber_paths_per_layer = resin_paths_per_layer + int(settings.print_outer_contour_fiber)
+    fiber_paths_per_layer = resin_paths_per_layer
     report = {
         "enabled": True,
         "reserved": False,
@@ -626,8 +602,6 @@ def apply_continuous_course_fiber_strategy(
         "resin_layer_indices": list(selected_layers),
         "paths_per_fiber_layer": fiber_paths_per_layer,
         "total_fiber_path_count": fiber_paths_per_layer * len(selected_layers),
-        "print_outer_contour_fiber": settings.print_outer_contour_fiber,
-        "outer_contour_fiber_path_count": int(settings.print_outer_contour_fiber) * len(selected_layers),
         "resin_honeycomb_paths_per_layer": resin_paths_per_layer,
         "total_resin_honeycomb_path_count": resin_paths_per_layer * len(resin_layer_indices),
         "total_fiber_length_mm": total_length_mm,
@@ -1109,15 +1083,11 @@ def _continuous_work_bounds(graph: ConformalLatticePathGraph) -> tuple[float, fl
     try:
         length = float(part["length_mm"])
         width = float(part["width_mm"])
-        # Older/minimal rectangular design JSONs omit the optional grip field;
-        # they are valid zero-grip designs and their outer perimeter alone is
-        # sufficient for the safe-boundary Travel router.
-        grip = float(part.get("symmetric_grip_end_length_mm", 0.0))
     except (KeyError, TypeError, ValueError) as error:
-        raise ValueError("continuous-course travel planner is missing rectangular part/grip metadata") from error
-    if not (length > 2.0 * grip and width > 0.0):
+        raise ValueError("continuous-course travel planner is missing rectangular part metadata") from error
+    if not (length > 0.0 and width > 0.0):
         raise ValueError("continuous-course travel planner received invalid work bounds")
-    return grip, 0.0, length - grip, width
+    return 0.0, 0.0, length, width
 
 
 def _corner_start_outer_record(record):
@@ -1147,31 +1117,19 @@ def _order_resin_records_for_continuous_courses(
     retained: list[tuple[np.ndarray, np.ndarray, str]],
     courses: list[tuple[np.ndarray, np.ndarray, str]],
 ) -> list[tuple[np.ndarray, np.ndarray, str]]:
-    """Preserve walls/grips while visiting course fragments without long diagonals."""
+    """Preserve outer contour while visiting course fragments without long diagonals."""
     outer = [_corner_start_outer_record(record) for record in retained if record[2] == "conformal_outer_boundary"]
-    partitions = [record for record in retained if record[2] == "conformal_partition_wall"]
-    grips = [record for record in retained if record[2] == "conformal_grip_zigzag_x_one_stroke"]
-    known = {id(record) for record in [*outer, *partitions, *grips]}
+    known = {id(record) for record in outer}
     other = [record for record in retained if id(record) not in known]
-    partitions.sort(key=lambda record: float(np.mean(record[0][:, 0])))
-    grips.sort(key=lambda record: float(np.mean(record[0][:, 0])))
 
     result: list[tuple[np.ndarray, np.ndarray, str]] = []
     current_xy = np.asarray([0.0, 0.0], dtype=np.float64)
     current_xy = _append_oriented_records(result, outer, current_xy)
     current_xy = _append_oriented_records(result, other, current_xy)
-    if partitions:
-        current_xy = _append_oriented_records(result, [partitions[0]], current_xy)
-    if grips:
-        current_xy = _append_oriented_records(result, [grips[0]], current_xy)
 
     lower, middle, upper = _continuous_course_sequence(courses, current_xy=current_xy)
     current_xy = _append_oriented_records(result, lower, current_xy)
     current_xy = _append_oriented_records(result, middle, current_xy)
-    if len(partitions) > 1:
-        current_xy = _append_oriented_records(result, [partitions[-1]], current_xy)
-    if len(grips) > 1:
-        current_xy = _append_oriented_records(result, [grips[-1]], current_xy)
     _append_oriented_records(result, upper, current_xy)
     return result
 
@@ -1349,10 +1307,10 @@ def _replace_honeycomb_resin_with_continuous_courses(
         boundary_sources = [
             np.asarray(path, dtype=np.float64)
             for path, _profile, role in retained
-            if role in {"conformal_outer_boundary", "conformal_partition_wall"}
+            if role == "conformal_outer_boundary"
         ]
         if not boundary_sources:
-            raise ValueError("continuous-course travel planner is missing embedded perimeter/partition paths")
+            raise ValueError("continuous-course travel planner is missing embedded perimeter paths")
         work_bounds = _continuous_work_bounds(graph)
         router = _continuous_boundary_router(work_bounds, boundary_sources)
         ordered, reports = _optimize_continuous_records(ordered, router)
@@ -1653,7 +1611,6 @@ def _apply_dynamic_resin_extrusion_for_graph(
         fiber_line_width_mm=float(settings.fiber_line_width_mm),
         fiber_layer_height_mm=float(fiber_layer_height_mm) if fiber_enabled else 0.0,
         fiber_occupancy_factor=float(settings.fiber_occupancy_factor),
-        print_outer_contour_fiber=bool(settings.print_outer_contour_fiber),
         use_surface_normal_thickness=bool(settings.use_surface_normal_thickness),
         min_extrusion_ratio=float(settings.min_extrusion_ratio),
         max_extrusion_ratio=float(settings.max_extrusion_ratio),

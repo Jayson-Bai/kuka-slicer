@@ -801,9 +801,9 @@ def test_surface_preview_html_has_an_independent_surface_api_and_controls():
     assert '<p class="hint" id="transitionStepHint">' not in html
     assert 'fetch(`/api/surface?' in html
     assert 'id="surface_parameter_mode"' in html
-    assert 'id="specimen_variant"' in html
-    assert 'value="tensile">拉伸版' in html
-    assert 'value="bending" selected>弯曲版' in html
+    assert 'id="specimen_variant"' not in html
+    assert 'value="tensile">拉伸版' not in html
+    assert 'id="print_outer_contour_fiber"' not in html
     assert '弯曲版：全长蜂窝工作段' not in html
     assert 'value="tensile_centered_wave_count" selected' in html
     assert 'id="wave_count_x"' in html
@@ -898,9 +898,8 @@ def test_surface_preview_html_has_an_independent_surface_api_and_controls():
     assert 'id="part_length_mm"' in html
     assert 'id="part_width_mm"' in html
     assert 'id="part_height_mm"' in html
-    assert 'id="grip_end_length_mm"' in html
+    assert 'id="grip_end_length_mm"' not in html
     assert 'function honeycombActiveXBounds()' in html
-    assert '曲面仍按完整零件 X/Y 范围计算' in html
     assert 'id="layer_height_mm"' not in html
     assert 'id="wall_width_mm"' in html
     assert 'id="base_cell_size_mm"' in html
@@ -1064,7 +1063,13 @@ def test_conformal_lattice_export_binds_double_sine_to_a_rectangular_physical_pa
     assert source["double_sine"]["samples"] == [31, 29]
     assert source["double_sine"]["phase_x_rad"] == pytest.approx(math.pi)
     assert source["double_sine"]["phase_y_rad"] == pytest.approx(math.pi / 2.0)
-    assert config["part"] == {"boundary": "rectangle", "length_mm": 150.0, "width_mm": 100.0, "final_height_mm": 10.0}
+    assert config["part"] == {
+        "boundary": "rectangle",
+        "length_mm": 150.0,
+        "width_mm": 100.0,
+        "final_height_mm": 10.0,
+        "specimen_variant": "bending",
+    }
     assert config["manufacturing"] == {"layer_height_mm": 0.5, "nominal_bead_width_mm": 2.0}
     assert config["lattice"]["wall_width_mm"] == pytest.approx(2.0)
     assert config["lattice"]["wall_bead_count"] == 1
@@ -1108,25 +1113,20 @@ def test_conformal_lattice_export_resolves_tensile_wave_counts_without_an_inspec
     assert config["lattice"]["load_line_alignment"]["enabled"] is False
 
 
-def test_conformal_lattice_export_keeps_the_surface_global_and_records_a_geometry_only_grip_range():
-    config = conformal_lattice_config_payload(
-        {
-            "part_length_mm": ["150"],
-            "part_width_mm": ["50"],
-            "part_height_mm": ["10"],
-            "specimen_variant": ["tensile"],
-            "grip_end_length_mm": ["25"],
-            "surface_parameter_mode": ["tensile_centered_wave_count"],
-            "wave_count_x": ["1.5"],
-            "wave_count_y": ["1.5"],
-        }
-    )
-
-    assert config["source_surface"]["double_sine"]["xy_bounds_mm"] == [0.0, 0.0, 150.0, 50.0]
-    assert config["source_surface"]["double_sine"]["wavelength_x_mm"] == pytest.approx(100.0)
-    assert config["part"]["specimen_variant"] == "tensile"
-    assert config["part"]["symmetric_grip_end_length_mm"] == 25.0
-    assert "active_region" not in config["lattice"]
+def test_conformal_lattice_export_rejects_removed_tensile_variant():
+    with pytest.raises(ValueError, match="specimen_variant only supports bending"):
+        conformal_lattice_config_payload(
+            {
+                "part_length_mm": ["150"],
+                "part_width_mm": ["50"],
+                "part_height_mm": ["10"],
+                "specimen_variant": ["tensile"],
+                "grip_end_length_mm": ["25"],
+                "surface_parameter_mode": ["tensile_centered_wave_count"],
+                "wave_count_x": ["1.5"],
+                "wave_count_y": ["1.5"],
+            }
+        )
 
 
 def test_bending_variant_exports_a_full_rectangle_without_a_grip_field():
@@ -1168,7 +1168,7 @@ def test_contract_rejects_a_grip_field_on_an_explicit_bending_design():
     )
     config["part"]["symmetric_grip_end_length_mm"] = 25.0
 
-    with pytest.raises(ValueError, match="bending part.specimen_variant must not define"):
+    with pytest.raises(ValueError, match="symmetric_grip_end_length_mm is not supported"):
         load_conformal_lattice_spec(config)
 
 
@@ -1236,10 +1236,9 @@ def test_conformal_lattice_export_defaults_to_49_by_49_source_sampling():
         ({"surface_start_layer": ["-1"]}, "surface_start_layer"),
         ({"samples_x": ["1"]}, "samples_x"),
         ({"samples_y": ["513"]}, "samples_y"),
-        ({"part_length_mm": ["150"], "grip_end_length_mm": ["75"]}, "positive honeycomb working length"),
-        ({"grip_end_length_mm": ["-0.1"]}, "non-negative"),
-        ({"specimen_variant": ["torsion"]}, "specimen_variant must be tensile or bending"),
-        ({"specimen_variant": ["tensile"]}, "requires grip_end_length_mm greater than zero"),
+        ({"specimen_variant": ["torsion"]}, "specimen_variant only supports bending"),
+        ({"specimen_variant": ["tensile"]}, "specimen_variant only supports bending"),
+        ({"print_outer_contour_fiber": ["true"]}, "print_outer_contour_fiber has been removed"),
     ],
 )
 def test_conformal_lattice_export_rejects_invalid_design_inputs(params, error):

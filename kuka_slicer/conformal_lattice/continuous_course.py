@@ -82,15 +82,12 @@ def build_continuous_course_plan(spec: ConformalLatticeSpec) -> ContinuousCourse
         raise ValueError("continuous course planning requires the rectangular part contract")
     length = float(spec.part["length_mm"])
     width = float(spec.part["width_mm"])
-    grip = float(spec.part.get("symmetric_grip_end_length_mm", 0.0))
-    if grip < 0.0 or 2.0 * grip >= length:
-        raise ValueError("continuous course planning has no valid central working region")
     edge = float(spec.lattice["base_cell_size_mm"])
     contour_width = float(spec.lattice["wall_width_mm"])
     if edge <= 0.0 or contour_width <= 0.0:
         raise ValueError("continuous course planning requires positive cell and contour widths")
 
-    bounds = (grip, 0.0, length - grip, width)
+    bounds = (0.0, 0.0, length, width)
     inset = contour_width * 0.5
     pore_bounds = (bounds[0] + inset, bounds[1] + inset, bounds[2] - inset, bounds[3] - inset)
     if pore_bounds[0] >= pore_bounds[2] or pore_bounds[1] >= pore_bounds[3]:

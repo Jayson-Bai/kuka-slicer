@@ -567,8 +567,9 @@ def graded_surface_config_payload(
 def conformal_lattice_config_payload(params: dict[str, list[str]]) -> dict[str, object]:
     """Build the STL-free rectangular conformal-design contract."""
 
-    if not _query_bool(params, "curvature_x_enabled", True) and not _query_bool(
-        params, "curvature_y_enabled", True
+    if _query_bool(params, "planar_part", False) or (
+        not _query_bool(params, "curvature_x_enabled", True)
+        and not _query_bool(params, "curvature_y_enabled", True)
     ):
         return _rectangular_lattice_config_payload(params, source_provider="planar")
     return _rectangular_lattice_config_payload(params, source_provider="double_sine")
@@ -645,26 +646,12 @@ def _rectangular_lattice_config_payload(
     length_mm = _query_float(params, "part_length_mm", 150.0, positive=True)
     width_mm = _query_float(params, "part_width_mm", 50.0, positive=True)
     final_height_mm = _query_float(params, "part_height_mm", 10.0, positive=True)
-    # The specimen version controls only the optional tensile grip geometry.
-    # It deliberately does not select a surface parameterization, honeycomb
-    # alignment, fibre schedule, or any Core process setting.
+    # Only bending specimens are supported (no tensile grip partition).
     specimen_variant = params.get("specimen_variant", [None])[0]
-    if specimen_variant is not None and specimen_variant not in {"tensile", "bending"}:
-        raise ValueError("specimen_variant must be tensile or bending")
-
-    # Preserve the optional zero-grip semantics for callers exporting legacy
-    # designs without a version field.  The designer always sends an explicit
-    # version, for which the new contract is strict: tensile has two positive
-    # grips; bending has no grip field at all.
-    grip_end_length_mm: float | None = None
-    if specimen_variant != "bending":
-        grip_end_length_mm = _query_float(params, "grip_end_length_mm", 0.0)
-        if grip_end_length_mm < 0.0:
-            raise ValueError("grip_end_length_mm must be non-negative")
-        if specimen_variant == "tensile" and grip_end_length_mm <= 0.0:
-            raise ValueError("tensile specimen_variant requires grip_end_length_mm greater than zero")
-        if 2.0 * grip_end_length_mm >= length_mm:
-            raise ValueError("two grip_end_length_mm regions must leave a positive honeycomb working length")
+    if specimen_variant is not None and specimen_variant != "bending":
+        raise ValueError("specimen_variant only supports bending")
+    if _query_bool(params, "print_outer_contour_fiber", False):
+        raise ValueError("print_outer_contour_fiber has been removed and is no longer supported")
     # The design page describes surface morphology, not process settings.
     # Keep one stable reference for validating a layer-index start value; the
     # actual physical layer height is supplied later by the slicer/Core UI.
@@ -801,7 +788,6 @@ def _rectangular_lattice_config_payload(
             "wall_bead_count": wall_bead_count,
             "base_cell_size_mm": base_cell_size_mm,
             "boundary_mode": boundary_mode,
-            "print_outer_contour_fiber": _query_bool(params, "print_outer_contour_fiber", False),
             "phase_origin": phase_origin,
             "boundary_phase_policy": "auto_avoid_outer_boundary_coincidence",
             "load_line_alignment": {
@@ -826,22 +812,14 @@ def _rectangular_lattice_config_payload(
         "quality_limits": {},
         "random_seed": random_seed,
     }
-    if specimen_variant is not None:
-        config["part"]["specimen_variant"] = specimen_variant  # type: ignore[index]
+    config["part"]["specimen_variant"] = "bending"  # type: ignore[index]
     course_phase = params.get("continuous_course_phase", ["centered"])[0]
-    # Old callers retain the old topology. A tensile export ignores the
-    # hidden bending-only selection, without changing the user's saved choice.
-    if specimen_variant == "bending":
-        config["lattice"]["continuous_course_phase"] = course_phase  # type: ignore[index]
-        if "bending_span_mm" in params:
-            config["part"]["bending_fixture"] = {  # type: ignore[index]
-                "mode": "symmetric_three_point_y_lines",
-                "span_mm": _query_float(params, "bending_span_mm", 96.92820323027551, positive=True),
-            }
-    if grip_end_length_mm is not None and grip_end_length_mm > 0.0:
-        # A pure geometry range: the executable zigzag process settings are
-        # intentionally supplied later by the resin path planner/Core preset.
-        config["part"]["symmetric_grip_end_length_mm"] = grip_end_length_mm  # type: ignore[index]
+    config["lattice"]["continuous_course_phase"] = course_phase  # type: ignore[index]
+    if "bending_span_mm" in params:
+        config["part"]["bending_fixture"] = {  # type: ignore[index]
+            "mode": "symmetric_three_point_y_lines",
+            "span_mm": _query_float(params, "bending_span_mm", 96.92820323027551, positive=True),
+        }
     spec = load_conformal_lattice_spec(config)
     # Informational estimates for both material options, sharing the same
     # requested top extent. Runtime always recomputes with its active presets.
@@ -940,7 +918,6 @@ class SurfacePreviewHandler(BaseHTTPRequestHandler):
                 attachment_name=honeycomb_download_filename(
                     config["source_surface"], config["lattice"],
                     extension=".json",
-                    include_outer_contour=bool(config["lattice"].get("print_outer_contour_fiber", False)),
                 ),
             )
             return
@@ -956,7 +933,6 @@ class SurfacePreviewHandler(BaseHTTPRequestHandler):
                 attachment_name=honeycomb_download_filename(
                     config["source_surface"], config["lattice"],
                     extension=".json",
-                    include_outer_contour=bool(config["lattice"].get("print_outer_contour_fiber", False)),
                 ),
             )
             return
@@ -1098,7 +1074,6 @@ def surface_preview_html() -> str:
     .transitionParameterGrid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .partParameterGrid .variantField { grid-column: span 1; }
     .partParameterGrid .baseCellField { grid-column: span 2; }
-    .partParameterGrid:has(#gripEndLengthField:not([hidden])) .baseCellField { grid-column: span 1; }
     #tensileWaveFields, #manualSurfaceFields, #bendingFixtureFields, #inspectionPointFields { display: contents; }
     .surfaceParameterGrid .surfaceModeField { grid-column: span 2; }
     .bendingParameterGrid .inspectionToggle { grid-column: span 1; min-height: 34px; grid-template-columns: auto 17px; align-content: center; justify-content: center; gap: 8px; padding: 5px 8px; border: 1px solid #d9e5f4; border-radius: 8px; background: #f5f9fd; }
@@ -1399,14 +1374,12 @@ def surface_preview_html() -> str:
             <div class="helpTipWrap">
               <button type="button" class="helpTip" aria-label="查看矩形实体说明" aria-describedby="partGroupHelp"><span aria-hidden="true">i</span></button>
               <div class="tipBubble" id="partGroupHelp" role="tooltip">
-                <strong>零件与试件版本</strong>
+                <strong>零件与弯曲工作段</strong>
                 <span class="tipText" id="fiberAwareHeightHint">高度是最终期望厚度。无纤维按树脂层高取最近完整层数；有纤维把界面抬高计入总厚度，再选最近完整层栈。等距时取较薄值；最终按主界面的实际层高重新计算。</span>
-                <span class="tipText" id="gripLengthHint">两端采用相同长度；蜂窝工作段为 X 总长 − 2 × 每端夹持区。曲面仍按完整零件 X/Y 范围计算，不会因夹持区而改变波长、相位或曲率。</span>
-                <span class="tipText" id="modelMeta">外边界固定为矩形；新共形流程不读取 STL，也不继承 STL 中的蜂窝孔壁。</span>
+                <span class="tipText" id="modelMeta">外边界固定为矩形，全长均为连续蜂窝工作段；新共形流程不读取 STL，也不继承 STL 中的蜂窝孔壁。</span>
                 <strong>蜂窝与连续路径</strong>
                 <span class="tipText">连续路径蜂窝：边长控制孔洞尺寸，蜂窝相位控制孔洞相对加载线的位置。弯曲基准将母板沿 X 平移 −Px/4，使跨中加载线穿过斜边中点；Px=3a+4/√3 mm。300 × 300 mm 母板先移相，再按工作区裁剪。</span>
                 <span class="tipText">红线为 2 mm 连续纤维的中心线预览；黄色为孔洞参考，绿色点为起点、深红点为终点。边界允许出现截断六边形，但路径不会穿入外轮廓。</span>
-                <span class="tipText" id="outerContourFiberHint">外轮廓纤维默认关闭。勾选后，曲面预览显示红色外轮廓纤维线；主 UI 开启连续纤维时，每个含纤维层先打印一条独立闭合矩形纤维路径，再打印原有内部路径。</span>
                 <div class="designSummary" id="latticeDesignSummary" aria-live="polite"></div>
                 <div class="designSummary" id="latticeLengthSummary" aria-live="polite">连续路径总长将在曲面预览更新后显示。</div>
               </div>
@@ -1416,10 +1389,7 @@ def surface_preview_html() -> str:
             <div class="field"><label for="part_length_mm" data-tip="零件沿 X 方向总长度（mm），曲面波长与波数按完整 X 长度计算。">长度 X (mm)</label><input id="part_length_mm" type="number" min="0.001" step="1" value="150"></div>
             <div class="field"><label for="part_width_mm" data-tip="零件沿 Y 方向总宽度（mm），曲面波长与波数按完整 Y 宽度计算。">宽度 Y (mm)</label><input id="part_width_mm" type="number" min="0.001" step="1" value="60"></div>
             <div class="field"><label for="part_height_mm" data-tip="期望最终物理厚度（mm）。固定树脂层栈，最终按主界面的实际树脂层高取最近整层数。">厚度 (mm)</label><input id="part_height_mm" type="number" min="0.001" step="0.1" value="8" aria-describedby="fiberAwareHeightHint"></div>
-            <div class="field variantField"><label for="specimen_variant" data-tip="弯曲版：全长连续蜂窝工作段；拉伸版：两端带实心夹持区与分隔墙。">试件版本</label><select id="specimen_variant" aria-describedby="gripLengthHint"><option value="tensile">拉伸版</option><option value="bending" selected>弯曲版</option></select></div>
-            <div class="field" id="gripEndLengthField"><label for="grip_end_length_mm" data-tip="拉伸版每端实心夹持区长度（mm），中央蜂窝区 = 总长 − 2 × 夹持区。">夹持区 (mm)</label><input id="grip_end_length_mm" type="number" min="0.001" step="0.5" value="25" aria-describedby="gripLengthHint"></div>
             <div class="field baseCellField"><label for="base_cell_size_mm" data-tip="正六边形孔洞参考边长 a（mm），连续纤维丝束按 2 mm 宽度贴壁生成。">六边形边长 (mm)</label><input id="base_cell_size_mm" type="number" min="0.001" step="0.01" value="10"></div>
-            <div class="field inlineSwitchField"><label for="print_outer_contour_fiber" data-tip="默认关闭。勾选后每个含纤维层先沿矩形外轮廓打印一圈闭合连续纤维，并在动态树脂挤出中同步扣减该处纤维占位。">打印外轮廓纤维</label><input id="print_outer_contour_fiber" type="checkbox" aria-describedby="outerContourFiberHint"></div>
           </div>
           <!-- Kept only so the still-supported legacy JSON form remains readable while
                the new continuous-course topology is preview-only. -->
@@ -1483,7 +1453,7 @@ def surface_preview_html() -> str:
             </div>
           </div>
         <div class="parameterGrid bendingParameterGrid">
-          <div id="bendingFixtureFields" hidden>
+          <div id="bendingFixtureFields">
             <div class="field"><label for="continuous_course_phase" data-tip="控制蜂窝胞元相对跨中加载线的相位；斜边中点加载使跨中落在斜壁中点，曲面相位保持不变。">蜂窝相位</label><select id="continuous_course_phase" aria-describedby="bendingFixtureHint"><option value="bending_zigzag_midline" selected>斜边中点</option><option value="centered">居中相位</option></select></div>
             <div class="field bendingSpanField"><label for="bending_span_preview_mm" data-tip="三点弯曲下支承跨度预览线（mm），仅作夹具参考，不改变打印路径。">跨度 (mm)</label><input id="bending_span_preview_mm" type="number" min="0.001" step="any" value="96.92820323027551" aria-describedby="bendingFixtureHint bendingFixtureSummary"></div>
             <button type="button" class="secondary compactAction" id="restoreBendingSpanPreview" data-tip="将弯曲支承跨度重置为当前蜂窝周期 3Px，使左右支点接触对称。">匹配 3Px</button>
@@ -1593,7 +1563,7 @@ def surface_preview_html() -> str:
   <script>
     const surfaceIds = ['curvature_x_enabled', 'curvature_y_enabled', 'surface_parameter_mode', 'amplitude_mm', 'wave_count_x', 'wave_count_y', 'wavelength_x_mm', 'wavelength_y_mm', 'phase_x_pi', 'phase_y_pi', 'z_reference_mm', 'inspection_enabled', 'check_x_mm', 'check_y_mm', 'samples'];
     const mappingReferenceLayerHeightMm = 0.5;
-    const conformalDesignIds = ['part_length_mm', 'part_width_mm', 'part_height_mm', 'specimen_variant', 'grip_end_length_mm', 'wall_width_mm', 'base_cell_size_mm', 'print_outer_contour_fiber', 'orientation_angle_deg', 'surface_start_layer', 'transition_step_count', 'transition_step_policy', 'layer_transition', 'samples_x', 'samples_y', 'boundary_mode', 'random_seed'];
+    const conformalDesignIds = ['part_length_mm', 'part_width_mm', 'part_height_mm', 'wall_width_mm', 'base_cell_size_mm', 'orientation_angle_deg', 'surface_start_layer', 'transition_step_count', 'transition_step_policy', 'layer_transition', 'samples_x', 'samples_y', 'boundary_mode', 'random_seed'];
     const canvas = document.getElementById('canvas');
     const statusEl = document.getElementById('status');
     const statsEl = document.getElementById('stats');
@@ -1642,12 +1612,7 @@ def surface_preview_html() -> str:
 
     function honeycombActiveXBounds() {
       const length = positiveNumber('part_length_mm');
-      if (document.getElementById('specimen_variant').value === 'bending') {
-        return length === null ? null : [0, length];
-      }
-      const grip = nonNegativeNumber('grip_end_length_mm');
-      if (length === null || grip === null || grip <= 0 || 2 * grip >= length) return null;
-      return [grip, length - grip];
+      return length === null ? null : [0, length];
     }
 
     function nonNegativeInteger(id) {
@@ -1741,19 +1706,7 @@ def surface_preview_html() -> str:
       updateTensileWaveHint();
     }
 
-    function syncSpecimenVariantControls() {
-      const bending = document.getElementById('specimen_variant').value === 'bending';
-      document.getElementById('gripEndLengthField').hidden = bending;
-      document.getElementById('grip_end_length_mm').disabled = bending;
-      document.getElementById('bendingFixtureFields').hidden = !bending;
-      document.getElementById('gripLengthHint').textContent = bending
-        ? '弯曲版不导出夹持区：蜂窝骨架、树脂连续路径和纤维连续路径的有效 X 域为整个矩形。仍保留每层一条闭合外轮廓及其半线宽净空。'
-        : '两端采用相同长度；蜂窝工作段为 X 总长 − 2 × 每端夹持区。曲面仍按完整零件 X/Y 范围计算，不会因夹持区而改变波长、相位或曲率。';
-      updateBendingFixtureSummary();
-    }
-
     function bendingFixturePreview() {
-      if (document.getElementById('specimen_variant').value !== 'bending') return null;
       const length = positiveNumber('part_length_mm');
       const height = positiveNumber('part_height_mm');
       const span = positiveNumber('bending_span_preview_mm');
@@ -1770,7 +1723,6 @@ def surface_preview_html() -> str:
     function updateBendingFixtureSummary() {
       const summary = document.getElementById('bendingFixtureSummary');
       const fixture = bendingFixturePreview();
-      if (document.getElementById('specimen_variant').value !== 'bending') return;
       if (!fixture) {
         summary.className = 'designSummary error';
         summary.textContent = '跨度必须为正数并小于零件长度；请修正后导出弯曲设计。';
@@ -1856,7 +1808,7 @@ def surface_preview_html() -> str:
       const latticeSummary = document.getElementById('latticeDesignSummary');
       if (activeXBounds === null) {
         latticeSummary.className = 'designSummary error';
-        latticeSummary.textContent = '拉伸版每端夹持区必须为正数，且两端夹持区之和必须小于零件长度，才能留下蜂窝工作段。';
+        latticeSummary.textContent = '零件长度必须为正数。';
       } else if (cellSize === null) {
         latticeSummary.className = 'designSummary error';
         latticeSummary.textContent = '目标六边形边长必须为正数。';
@@ -1865,8 +1817,7 @@ def surface_preview_html() -> str:
         const workingLength = activeXBounds[1] - activeXBounds[0];
         const width = positiveNumber('part_width_mm');
         const estimatedCourses = width === null ? '?' : Math.max(1, Math.floor(width / (Math.sqrt(3) * cellSize)));
-        const versionLabel = document.getElementById('specimen_variant').value === 'bending' ? '弯曲版全长工作段' : '拉伸版连续路径工作段';
-        latticeSummary.textContent = `${versionLabel}：X=${activeXBounds[0].toFixed(2)}–${activeXBounds[1].toFixed(2)} mm（长 ${workingLength.toFixed(2)} mm）；目标边长 ${cellSize.toFixed(2)} mm；预计约 ${estimatedCourses} 条 X 向长路径。路径数由完整单元能否落入矩形决定，不以蜂窝边数计。`;
+        latticeSummary.textContent = `全长蜂窝工作段：X=${activeXBounds[0].toFixed(2)}–${activeXBounds[1].toFixed(2)} mm（长 ${workingLength.toFixed(2)} mm）；目标边长 ${cellSize.toFixed(2)} mm；预计约 ${estimatedCourses} 条 X 向长路径。路径数由完整单元能否落入矩形决定，不以蜂窝边数计。`;
       }
 
       const firstCurvedLayer = nonNegativeInteger('surface_start_layer');
@@ -1952,10 +1903,8 @@ def surface_preview_html() -> str:
         const element = document.getElementById(id);
         query.set(id, element.type === 'checkbox' ? String(element.checked) : element.value);
       });
-      if (document.getElementById('specimen_variant').value === 'bending') {
-        query.set('continuous_course_phase', document.getElementById('continuous_course_phase').value);
-        query.set('bending_span_mm', document.getElementById('bending_span_preview_mm').value);
-      }
+      query.set('continuous_course_phase', document.getElementById('continuous_course_phase').value);
+      query.set('bending_span_mm', document.getElementById('bending_span_preview_mm').value);
       return query;
     }
 
@@ -2182,8 +2131,7 @@ def surface_preview_html() -> str:
         bounds[2] - contourInnerInsetMm,
         bounds[3] - contourInnerInsetMm,
       ];
-      const phaseMode = document.getElementById('specimen_variant').value === 'bending'
-        ? document.getElementById('continuous_course_phase').value : 'centered';
+      const phaseMode = document.getElementById('continuous_course_phase').value;
       const key = JSON.stringify({ edgeLength, bounds, resinContourWidthMm, phaseMode });
       if (continuousCoursePreviewCache?.key === key) return continuousCoursePreviewCache.value;
       if (poreClipBounds[0] >= poreClipBounds[2] || poreClipBounds[1] >= poreClipBounds[3]) {
@@ -3125,28 +3073,6 @@ def surface_preview_html() -> str:
       ctx.restore();
     }
 
-    function drawOuterContourFiberPreview(ctx, layer, zMid, yaw, pitch, scale, cx, cy) {
-      if (!document.getElementById('print_outer_contour_fiber').checked) return;
-      const { x, y } = payload.grid;
-      const lastRow = x.length - 1;
-      const lastCol = x[0].length - 1;
-      // Sample all four outer edges so single-axis/manual surfaces follow
-      // their curved boundary too, instead of joining only four corners.
-      const ring = x[0].map((value, col) => [value, y[0][col]]);
-      for (let row = 1; row <= lastRow; row += 1) ring.push([x[row][lastCol], y[row][lastCol]]);
-      for (let col = lastCol - 1; col >= 0; col -= 1) ring.push([x[lastRow][col], y[lastRow][col]]);
-      for (let row = lastRow - 1; row > 0; row -= 1) ring.push([x[row][0], y[row][0]]);
-      ctx.save();
-      ctx.beginPath();
-      appendProjectedRing(ctx, ring, layer, zMid, yaw, pitch, scale, cx, cy);
-      ctx.strokeStyle = 'rgba(213, 42, 51, .96)';
-      ctx.lineWidth = Math.max(0.9, Math.min(1.8, scale * 0.13));
-      ctx.lineJoin = 'miter';
-      ctx.lineCap = 'butt';
-      ctx.stroke();
-      ctx.restore();
-    }
-
     function renderSolidStack(ctx, width, height) {
       const stack = payload.solid_stack;
       if (!stack) return;
@@ -3282,7 +3208,6 @@ def surface_preview_html() -> str:
       drawProjectionBoundaries(ctx, projection, layer, zMid, yaw, pitch, scale, cx, cy);
       drawSurfaceGuideMesh(ctx, x, y, z, layer, zMid, yaw, pitch, scale, cx, cy);
       drawLatticePreview(ctx, layer, zMid, yaw, pitch, scale, cx, cy);
-      drawOuterContourFiberPreview(ctx, layer, zMid, yaw, pitch, scale, cx, cy);
       drawBendingFixtureOverlay(ctx, layer, zMid, yaw, pitch, scale, cx, cy);
       drawInspectionMarker(ctx, layer, zMid, yaw, pitch, scale, cx, cy);
     }
@@ -3459,9 +3384,6 @@ def surface_preview_html() -> str:
       saveDesignerState();
       updateConformalDesignSummary();
     }));
-    document.getElementById('print_outer_contour_fiber').addEventListener('change', () => {
-      if (payload) render();
-    });
     document.getElementById('align_load_line').addEventListener('change', () => {
       syncLoadLineAlignmentControls();
       saveDesignerState();
@@ -3513,14 +3435,6 @@ def surface_preview_html() -> str:
       updateConformalDesignSummary();
       scheduleRefresh();
     });
-    document.getElementById('specimen_variant').addEventListener('change', () => {
-      syncSpecimenVariantControls();
-      saveDesignerState();
-      invalidateLatticePreview();
-      updateConformalDesignSummary();
-      updateLatticeLengthSummary();
-      if (payload) render();
-    });
     document.getElementById('bending_span_preview_mm').addEventListener('input', () => {
       saveDesignerState();
       updateBendingFixtureSummary();
@@ -3561,7 +3475,7 @@ def surface_preview_html() -> str:
       updateLatticeLengthSummary();
       if (payload) render();
     });
-    ['grip_end_length_mm', 'wall_width_mm', 'base_cell_size_mm', 'orientation_angle_deg', 'honeycomb_align_x_mm', 'honeycomb_align_y_mm'].forEach((id) => document.getElementById(id).addEventListener('input', () => {
+    ['wall_width_mm', 'base_cell_size_mm', 'orientation_angle_deg', 'honeycomb_align_x_mm', 'honeycomb_align_y_mm'].forEach((id) => document.getElementById(id).addEventListener('input', () => {
       invalidateLatticePreview();
       updateBendingFixtureSummary();
       updateLatticeLengthSummary();
@@ -3683,7 +3597,7 @@ def surface_preview_html() -> str:
       render();
     });
     document.getElementById('reset').addEventListener('click', () => {
-      const defaults = { part_length_mm: 150, part_width_mm: 60, part_height_mm: 8, specimen_variant: 'bending', grip_end_length_mm: 25, curvature_x_enabled: true, curvature_y_enabled: true, surface_parameter_mode: 'tensile_centered_wave_count', amplitude_mm: 1.5, wave_count_x: 2.5, wave_count_y: 0.5, wavelength_x_mm: 60, wavelength_y_mm: 120, phase_x_pi: 0, phase_y_pi: 0, z_reference_mm: 0, inspection_enabled: false, check_x_mm: 75, check_y_mm: 30, wall_width_mm: 2, base_cell_size_mm: 10, orientation_angle_deg: 0, continuous_course_phase: 'bending_zigzag_midline', bending_span_preview_mm: 3 * (30 + 4 / Math.sqrt(3)), honeycomb_align_x: false, honeycomb_align_x_mm: 75, honeycomb_align_y: false, honeycomb_align_y_mm: 30, surface_start_layer: 2, transition_step_count: 6, transition_step_policy: 'auto_to_midplane', layer_transition: 'linear', samples_x: 49, samples_y: 49, boundary_mode: 'clip', random_seed: 0, samples: 49, resin_layer_count: 10, surfaceZScale: 5, sectionZScale: 3, previewMode: 'surface' };
+      const defaults = { part_length_mm: 150, part_width_mm: 60, part_height_mm: 8, curvature_x_enabled: true, curvature_y_enabled: true, surface_parameter_mode: 'tensile_centered_wave_count', amplitude_mm: 1.5, wave_count_x: 2.5, wave_count_y: 0.5, wavelength_x_mm: 60, wavelength_y_mm: 120, phase_x_pi: 0, phase_y_pi: 0, z_reference_mm: 0, inspection_enabled: false, check_x_mm: 75, check_y_mm: 30, wall_width_mm: 2, base_cell_size_mm: 10, orientation_angle_deg: 0, continuous_course_phase: 'bending_zigzag_midline', bending_span_preview_mm: 3 * (30 + 4 / Math.sqrt(3)), honeycomb_align_x: false, honeycomb_align_x_mm: 75, honeycomb_align_y: false, honeycomb_align_y_mm: 30, surface_start_layer: 2, transition_step_count: 6, transition_step_policy: 'auto_to_midplane', layer_transition: 'linear', samples_x: 49, samples_y: 49, boundary_mode: 'clip', random_seed: 0, samples: 49, resin_layer_count: 10, surfaceZScale: 5, sectionZScale: 3, previewMode: 'surface' };
       Object.entries(defaults).forEach(([id, value]) => {
         const element = document.getElementById(id);
         if (element.type === 'checkbox') element.checked = value;
@@ -3693,7 +3607,6 @@ def surface_preview_html() -> str:
       syncSurfaceParameterControls();
       syncMaterialKindButtons();
       syncTransitionStepInput({ restoreAutomatic: true });
-      syncSpecimenVariantControls();
       syncInspectionPointControls();
       syncLoadLineAlignmentControls();
       invalidateLatticePreview();
@@ -3714,7 +3627,6 @@ def surface_preview_html() -> str:
       syncSurfaceParameterControls();
       syncMaterialKindButtons();
       syncTransitionStepInput();
-      syncSpecimenVariantControls();
       syncInspectionPointControls();
       syncLoadLineAlignmentControls();
       updateConformalDesignSummary();

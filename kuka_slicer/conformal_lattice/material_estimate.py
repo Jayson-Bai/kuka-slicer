@@ -140,7 +140,6 @@ def _compute_fast_estimate(config, *, fiber_enabled, core, core_explicit):
 
     fiber_indices = _fiber_interface_indices(spec, alpha)
     valid_fiber_layers = tuple(i for i in fiber_indices if 0 <= i < layer_count)
-    print_outer_fiber = bool(spec.lattice.get("print_outer_contour_fiber", False))
 
     resin = core.resin
     fiber = core.fiber
@@ -154,7 +153,6 @@ def _compute_fast_estimate(config, *, fiber_enabled, core, core_explicit):
         fiber_layer_indices=valid_fiber_layers if fiber_enabled else (),
         fiber_line_width_mm=float(getattr(fiber, "line_width_mm", 2.0)),
         fiber_layer_height_mm=float(fiber.layer_height_mm) if fiber_enabled else 0.0,
-        print_outer_contour_fiber=print_outer_fiber,
     )
 
     sampled_courses_xy = tuple(
@@ -165,22 +163,9 @@ def _compute_fast_estimate(config, *, fiber_enabled, core, core_explicit):
     )
     perim_xy = _perimeter_xy(spec, should_subdivide)
 
-    # Grip partitions only exist for tensile specimens (bending has no grip).
-    layered_aux = None
-    from .pipeline import _layered_partition_paths, _symmetric_grip_end_length
-    if _symmetric_grip_end_length(spec) > 0.0:
-        shim = type(
-            "LayerEmbeddingShim", (), {"report": {
-                "alpha_by_layer": alpha.tolist(),
-                "base_z_by_layer_mm": base_z.tolist(),
-            }}
-        )()
-        layered_aux = _layered_partition_paths(spec, shim)
-
     resin_length_mm = 0.0
     resin_feed_mm = 0.0
     course_lengths: list[float] = []
-    perimeters: list[float] = []
     for index in range(layer_count):
         a = float(alpha[index])
         bz = float(base_z[index])
@@ -198,24 +183,8 @@ def _compute_fast_estimate(config, *, fiber_enabled, core, core_explicit):
             config=dyn_config,
         )
         p_len = _polyline_length_mm(pts_p)
-        perimeters.append(p_len)
         resin_length_mm += p_len
         resin_feed_mm += float(prof_p[-1] - prof_p[0])
-
-        # Auxiliary partition & grip paths
-        if layered_aux is not None:
-            for role, pts_aux, _normals in layered_aux[index]:
-                prof_a, _ = compute_dynamic_resin_profile(
-                    pts_aux,
-                    layer_index=index,
-                    role=role,
-                    surface=surface,
-                    alpha_by_layer=alpha,
-                    base_z_by_layer_mm=base_z,
-                    config=dyn_config,
-                )
-                resin_length_mm += _polyline_length_mm(pts_aux)
-                resin_feed_mm += float(prof_a[-1] - prof_a[0])
 
         # Continuous honeycomb courses
         layer_course_len = 0.0
@@ -240,8 +209,6 @@ def _compute_fast_estimate(config, *, fiber_enabled, core, core_explicit):
     fiber_length_mm = 0.0
     if fiber_enabled and valid_fiber_layers:
         fiber_length_mm = float(sum(course_lengths[i] for i in valid_fiber_layers))
-        if print_outer_fiber:
-            fiber_length_mm += float(sum(perimeters[i] for i in valid_fiber_layers))
 
     resin_volume_mm3 = resin_feed_mm * RESIN_FILAMENT_AREA_MM2
     fiber_feed_mm = fiber_length_mm * float(fiber.e_per_mm())

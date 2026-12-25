@@ -258,13 +258,12 @@ def test_main_ui_continuous_course_fiber_strategy_reaches_final_core_output(tmp_
     ) == report["total_fiber_path_count"]
 
 
-def test_production_continuous_courses_replace_only_legacy_honeycomb_and_keep_grips():
+def test_production_continuous_courses_replace_only_legacy_honeycomb_on_full_rectangle():
     config = conformal_lattice_config_payload(
         {
             "part_length_mm": ["150"],
             "part_width_mm": ["50"],
             "part_height_mm": ["10"],
-            "grip_end_length_mm": ["25"],
             "wall_width_mm": ["2"],
             "base_cell_size_mm": ["6"],
             "surface_start_layer": ["1"],
@@ -279,10 +278,8 @@ def test_production_continuous_courses_replace_only_legacy_honeycomb_and_keep_gr
     )
     assert run.path_graph is not None
     assert run.continuous_course_plan is not None
-    # Six through-courses plus twelve supported boundary fragments. Openings
-    # outside the inset must not discard printable parts of their rails.
-    assert len(run.continuous_course_plan.paths_xy) == 18
-    assert run.continuous_course_plan.course_bounds_mm == pytest.approx((25.0, 0.0, 125.0, 50.0))
+    assert len(run.continuous_course_plan.paths_xy) == 22
+    assert run.continuous_course_plan.course_bounds_mm == pytest.approx((0.0, 0.0, 150.0, 50.0))
     assert run.continuous_course_plan.row_pitch_mm - np.sqrt(3.0) * 6.0 == pytest.approx(4.0)
     assert all(np.all(np.diff(path[:, 0]) >= -1e-9) for path in run.continuous_course_plan.paths_xy)
     source_job = run.path_graph.to_external_base_source_job()
@@ -296,30 +293,25 @@ def test_production_continuous_courses_replace_only_legacy_honeycomb_and_keep_gr
         fiber_e_per_mm=1.0,
     )
 
-    assert result.paths_per_layer == 18
+    assert result.paths_per_layer == 22
     first_layer_travel = next(group for group in source_job.travel_paths if group.layer_index == 0)
     resin = next(group for group in source_job.material_paths if group.material == "R" and group.layer_index == 0)
-    # Every independent deposition path now receives an explicit route.  The
-    # router follows the working-region perimeter/partition boundary rather
-    # than leaving Core to create a chord through the honeycomb pores.
     assert len(first_layer_travel.paths) == len(resin.paths) - 1
     for route in first_layer_travel.paths:
         for start, end in zip(route, route[1:]):
             midpoint = (start[:2] + end[:2]) * 0.5
-            assert not (25.0 + 1e-7 < midpoint[0] < 125.0 - 1e-7 and 1e-7 < midpoint[1] < 50.0 - 1e-7)
+            assert not (1e-7 < midpoint[0] < 150.0 - 1e-7 and 1e-7 < midpoint[1] < 50.0 - 1e-7)
     roles = source_job.meta["path_roles"]["R"]["0"]
     assert "conformal_honeycomb_macro_partition" not in roles
-    assert roles.count("conformal_continuous_course_fragment") == 18
-    assert "conformal_outer_boundary" in roles
-    assert roles.count("conformal_partition_wall") == 2
-    assert roles.count("conformal_grip_zigzag_x_one_stroke") == 2
+    assert roles.count("conformal_continuous_course_fragment") == 22
+    assert roles.count("conformal_outer_boundary") == 1
+    assert "conformal_partition_wall" not in roles
+    assert "conformal_grip_zigzag_x_one_stroke" not in roles
     resin = next(group for group in source_job.material_paths if group.material == "R" and group.layer_index == 0)
     courses = [path for path, role in zip(resin.paths, roles) if role == "conformal_continuous_course_fragment"]
-    assert len(courses) == 18
-    # Through-courses retain their original endpoints; added fragments land
-    # on the work boundary and remain independent material paths.
-    assert sum({round(float(path[0, 0]), 6), round(float(path[-1, 0]), 6)} == {25.0, 125.0} for path in courses) == 6
-    assert all(any(np.isclose(point[0], x) for x in (25.0, 125.0))
+    assert len(courses) == 22
+    assert sum({round(float(path[0, 0]), 6), round(float(path[-1, 0]), 6)} == {0.0, 150.0} for path in courses) == 6
+    assert all(any(np.isclose(point[0], x) for x in (0.0, 150.0))
                or any(np.isclose(point[1], y) for y in (0.0, 50.0))
                for path in courses for point in path[[0, -1]])
     assert all(abs(np.diff(path[:, 0])).max() > 0.0 for path in courses)
@@ -328,7 +320,7 @@ def test_production_continuous_courses_replace_only_legacy_honeycomb_and_keep_gr
     selected_resin = next(group for group in source_job.material_paths if group.material == "R" and group.layer_index == selected_layer)
     selected_courses = [path for path, role in zip(selected_resin.paths, selected_roles) if role == "conformal_continuous_course_fragment"]
     fiber = next(group for group in source_job.material_paths if group.material == "F" and group.layer_index == selected_layer)
-    assert len(fiber.paths) == len(selected_courses) == 18
+    assert len(fiber.paths) == len(selected_courses) == 22
     for resin_path, fiber_path in zip(selected_courses, fiber.paths):
         np.testing.assert_allclose(resin_path[:, :2], fiber_path[:, :2])
 
@@ -339,8 +331,7 @@ def test_height_guided_conformal_stack_hits_designer_height_with_and_without_fib
             "part_length_mm": ["40"],
             "part_width_mm": ["20"],
             "part_height_mm": ["7"],
-            "specimen_variant": ["tensile"],
-            "grip_end_length_mm": ["8"],
+            "specimen_variant": ["bending"],
             "wall_width_mm": ["2"],
             "base_cell_size_mm": ["5"],
             "surface_start_layer": ["3"],
@@ -440,8 +431,7 @@ def test_main_ui_height_guided_conformal_export_keeps_7mm_physical_extent(tmp_pa
             "part_length_mm": ["40"],
             "part_width_mm": ["20"],
             "part_height_mm": ["7"],
-            "specimen_variant": ["tensile"],
-            "grip_end_length_mm": ["8"],
+            "specimen_variant": ["bending"],
             "wall_width_mm": ["2"],
             "base_cell_size_mm": ["5"],
             "surface_start_layer": ["3"],
@@ -485,8 +475,7 @@ def test_main_ui_double_sine_without_fiber_ignores_old_height_override(tmp_path:
             "part_length_mm": ["40"],
             "part_width_mm": ["20"],
             "part_height_mm": ["7"],
-            "specimen_variant": ["tensile"],
-            "grip_end_length_mm": ["8"],
+            "specimen_variant": ["bending"],
             "wall_width_mm": ["2"],
             "base_cell_size_mm": ["5"],
             "surface_start_layer": ["3"],
@@ -684,7 +673,6 @@ def test_boundary_clipped_continuous_courses_are_retained_as_independent_paths()
             "part_length_mm": ["160"],
             "part_width_mm": ["60"],
             "part_height_mm": ["10"],
-            "grip_end_length_mm": ["25"],
             "wall_width_mm": ["2"],
             "base_cell_size_mm": ["10"],
             "surface_start_layer": ["1"],
@@ -699,13 +687,10 @@ def test_boundary_clipped_continuous_courses_are_retained_as_independent_paths()
     )
     assert run.path_graph is not None
     assert run.continuous_course_plan is not None
-    # Four through-routes plus three independently clipped fragments on each
-    # of the upper/lower rectangle boundaries.  Pure diagonal corner grazes
-    # are excluded because they have no horizontal pore-channel support.
-    assert len(run.continuous_course_plan.paths_xy) == 10
-    assert all(np.all(path[:, 0] >= 25.0 - 1e-9) and np.all(path[:, 0] <= 135.0 + 1e-9) for path in run.continuous_course_plan.paths_xy)
-    assert sum(np.isclose(path[:, 1], 0.0).any() for path in run.continuous_course_plan.paths_xy) == 3
-    assert sum(np.isclose(path[:, 1], 60.0).any() for path in run.continuous_course_plan.paths_xy) == 3
+    assert len(run.continuous_course_plan.paths_xy) == 14
+    assert all(np.all(path[:, 0] >= 0.0 - 1e-9) and np.all(path[:, 0] <= 160.0 + 1e-9) for path in run.continuous_course_plan.paths_xy)
+    assert sum(np.isclose(path[:, 1], 0.0).any() for path in run.continuous_course_plan.paths_xy) == 5
+    assert sum(np.isclose(path[:, 1], 60.0).any() for path in run.continuous_course_plan.paths_xy) == 5
 
     source_job = run.path_graph.to_external_base_source_job()
     first, last = derive_symmetric_curvature_fiber_interfaces(run.layer_embedding)
@@ -717,13 +702,13 @@ def test_boundary_clipped_continuous_courses_are_retained_as_independent_paths()
         fiber_layer_height_mm=0.2,
         fiber_e_per_mm=1.0,
     )
-    assert result.paths_per_layer == 10
+    assert result.paths_per_layer == 14
     roles = source_job.meta["path_roles"]["R"]["0"]
-    assert roles.count("conformal_continuous_course_fragment") == 10
+    assert roles.count("conformal_continuous_course_fragment") == 14
     resin = next(group for group in source_job.material_paths if group.material == "R" and group.layer_index == 0)
     fiber = next(group for group in source_job.material_paths if group.material == "F" and group.layer_index == result.resin_layer_indices[0])
     resin_fragments = [path for path, role in zip(resin.paths, roles) if role == "conformal_continuous_course_fragment"]
-    assert len(resin_fragments) == len(fiber.paths) == 10
+    assert len(resin_fragments) == len(fiber.paths) == 14
     for resin_path, fiber_path in zip(resin_fragments, fiber.paths):
         np.testing.assert_allclose(resin_path[:, :2], fiber_path[:, :2])
 

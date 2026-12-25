@@ -197,7 +197,6 @@ def _conformal_spec_ui_summary(payload: bytes, filename: str) -> dict[str, objec
             "wall_width_mm": float(spec.lattice["wall_width_mm"]),
             "wall_bead_count": int(spec.lattice["wall_bead_count"]),
             "base_cell_size_mm": float(spec.lattice["base_cell_size_mm"]),
-            "print_outer_contour_fiber": spec.lattice.get("print_outer_contour_fiber", False),
         },
         "fiber_reinforcement": {
             "enabled": False,
@@ -1946,7 +1945,6 @@ def _build_conformal_design_preview_payload(
         _perimeter_xy,
         estimate_material,
     )
-    from .conformal_lattice.pipeline import _layered_partition_paths, _symmetric_grip_end_length
     from .conformal_lattice.surface_field import has_nonzero_surface_curvature, height_field_from_spec
     from .surface_preview.server import conformal_lattice_config_payload
 
@@ -1958,7 +1956,6 @@ def _build_conformal_design_preview_payload(
     alpha, base_z, layer_count = _layer_schedule(spec, core)
     plan = build_continuous_course_plan(spec)
     fiber_indices = set(_fiber_interface_indices(spec, alpha)) if fiber_enabled else set()
-    print_outer_fiber = bool(spec.lattice.get("print_outer_contour_fiber", False))
 
     max_seg = 4.0 if is_curved else 50.0
     perim_xy = _perimeter_xy(spec, is_curved)
@@ -1968,14 +1965,6 @@ def _build_conformal_design_preview_payload(
         subdivide_polyline_xy(xy, max_seg) if is_curved else np.asarray(xy, dtype=np.float64)
         for xy in plan.paths_xy
     ]
-    layered_aux = None
-    if _symmetric_grip_end_length(spec) > 0.0:
-        shim = type(
-            "LayerEmbeddingShim",
-            (),
-            {"report": {"alpha_by_layer": alpha.tolist(), "base_z_by_layer_mm": base_z.tolist()}},
-        )()
-        layered_aux = _layered_partition_paths(spec, shim)
 
     def _lift_xyz(xy: np.ndarray, a_val: float, bz_val: float) -> list[list[float]]:
         h = np.asarray(surface.height(xy[:, 0], xy[:, 1]), dtype=np.float64)
@@ -1992,12 +1981,7 @@ def _build_conformal_design_preview_payload(
         fiber_paths: list[list[list[float]]] = []
         perim_xyz = _lift_xyz(perim_xy, a_val, bz_val)
         resin_paths.append({"role": "outer_contour", "points": perim_xyz})
-        if layered_aux is not None:
-            for role, pts_aux, _normals in layered_aux[idx]:
-                resin_paths.append({"role": "inner_contour", "points": np.asarray(pts_aux)[:, :3].tolist()})
         has_fiber = idx in fiber_indices
-        if has_fiber and print_outer_fiber:
-            fiber_paths.append(perim_xyz)
         for xy in courses_xy:
             pts_xyz = _lift_xyz(xy, a_val, bz_val)
             resin_paths.append({"role": "infill", "points": pts_xyz})
@@ -2040,6 +2024,57 @@ def _build_conformal_design_preview_payload(
         min_z = 0.0
         max_z = float(spec.part.get("final_height_mm", 0.0))
 
+    # Build three-point bending guide lines for design preview only (never
+    # present in final sliced Core NPZ previews).
+    bending_fixture_overlay: dict[str, object] | None = None
+    fixture_cfg = spec.part.get("bending_fixture")
+    span_candidate: float | None = None
+    if isinstance(fixture_cfg, dict) and fixture_cfg.get("span_mm") is not None:
+        span_candidate = float(fixture_cfg["span_mm"])
+    else:
+        raw_span = (
+            params.get("bending_span_mm", [None])[0]
+            or params.get("bending_span_preview_mm", [None])[0]
+        )
+        if raw_span is not None:
+            try:
+                span_candidate = float(raw_span)
+            except (TypeError, ValueError):
+                span_candidate = None
+    if (
+        span_candidate is not None
+        and math.isfinite(span_candidate)
+        and 0.0 < span_candidate < length_mm
+    ):
+        load_x = length_mm * 0.5
+        half_span = span_candidate * 0.5
+        left_support_x = load_x - half_span
+        right_support_x = load_x + half_span
+        y_samples = np.linspace(0.0, width_mm, 49 if is_curved else 2, dtype=np.float64)
+        load_xy = np.column_stack((np.full_like(y_samples, load_x), y_samples))
+        left_xy = np.column_stack((np.full_like(y_samples, left_support_x), y_samples))
+        right_xy = np.column_stack((np.full_like(y_samples, right_support_x), y_samples))
+        lines_by_layer: list[dict[str, object]] = []
+        for idx in range(layer_count):
+            a_val = float(alpha[idx])
+            bz_val = float(base_z[idx])
+            lines_by_layer.append(
+                {
+                    "layer_index": idx,
+                    "load": _lift_xyz(load_xy, a_val, bz_val),
+                    "left_support": _lift_xyz(left_xy, a_val, bz_val),
+                    "right_support": _lift_xyz(right_xy, a_val, bz_val),
+                }
+            )
+        bending_fixture_overlay = {
+            "span_mm": float(span_candidate),
+            "load_x_mm": float(load_x),
+            "left_support_x_mm": float(left_support_x),
+            "right_support_x_mm": float(right_support_x),
+            "width_mm": float(width_mm),
+            "lines_by_layer": lines_by_layer,
+        }
+
     estimate = estimate_material(config, fiber_enabled=fiber_enabled, core_params=core)
     material_usage = {
         "source": "estimate",
@@ -2076,6 +2111,7 @@ def _build_conformal_design_preview_payload(
             "fiber": DEFAULT_FIBER_LINE_WIDTH_MM,
         },
         "preview_source": "conformal_design_live_preview",
+        "bending_fixture_overlay": bending_fixture_overlay,
         "material_usage": material_usage,
         "layers": layers,
     }
@@ -2161,7 +2197,6 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
                     config["source_surface"],
                     config["lattice"],
                     extension=".json",
-                    include_outer_contour=bool(config["lattice"].get("print_outer_contour_fiber", False)),
                 ),
             )
             return
@@ -2179,7 +2214,6 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
                     config["source_surface"],
                     config["lattice"],
                     extension=".json",
-                    include_outer_contour=bool(config["lattice"].get("print_outer_contour_fiber", False)),
                 ),
             )
             return
@@ -2344,9 +2378,6 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
                             config["source_surface"],
                             config["lattice"],
                             extension=".json",
-                            include_outer_contour=bool(
-                                config["lattice"].get("print_outer_contour_fiber", False)
-                            ),
                         )
                     encoded_spec = json.dumps(config, ensure_ascii=False).encode("utf-8")
                     files = {**files, "conformal_spec": (spec_name, encoded_spec)}
@@ -3629,10 +3660,6 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
                 spec.lattice,
                 material="纤维" if conformal_fiber_enabled else "树脂",
                 extension=download_path.suffix,
-                include_outer_contour=(
-                    conformal_fiber_enabled
-                    and bool(spec.lattice.get("print_outer_contour_fiber", False))
-                ),
             ),
         )
         path_count = sum(len(group.paths) for group in conformal_source_job.material_paths)
@@ -8926,6 +8953,12 @@ def _index_html() -> str:
       border-color: var(--accent);
       background: #eef6ff;
     }}
+    .honeycombGrid3 {{
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: clamp(9px, 1.1vh, 13px) clamp(10px, 0.9vw, 14px);
+      align-items: end;
+    }}
     .honeycombGrid4 {{
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -8944,6 +8977,14 @@ def _index_html() -> str:
       border: 1px solid #cbd5e1;
       border-radius: 6px;
       background: #ffffff;
+      transition: border-color 0.14s ease, background-color 0.14s ease;
+    }}
+    .honeycombCheckPill.isActive {{
+      border-color: #0b6bcb;
+      background: #e8f3ff;
+    }}
+    .honeycombCheckPill.isActive .checkboxLabel {{
+      color: #074a8c;
     }}
     .honeycombCheckPill .checkboxLabel {{
       margin: 0;
@@ -8954,12 +8995,12 @@ def _index_html() -> str:
     }}
     .honeycombSwitchRow {{
       display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
+      grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(136px, 1.45fr);
       gap: clamp(9px, 1.1vh, 13px) clamp(10px, 0.9vw, 14px);
       align-items: end;
     }}
-    .honeycombSwitchRow > .span2 {{
-      grid-column: span 2;
+    .honeycombSectionDisabled {{
+      opacity: 0.56;
     }}
     .honeycombSubRow {{
       margin-top: clamp(9px, 1.1vh, 13px);
@@ -10946,12 +10987,12 @@ def _index_html() -> str:
 
       <div class="panel slicerCard honeycombCard">
       <details id="honeycombDisclosure" class="advancedSettings slicerDisclosure">
-        <summary><span>蜂窝共形设计</span><span id="honeycombDesignBadge" class="slicerKernelBadge">曲面件 · 弯曲版</span></summary>
+        <summary><span>蜂窝共形设计</span><span id="honeycombDesignBadge" class="slicerKernelBadge">双正弦曲面</span></summary>
         <div class="slicerFormScroll">
         <form id="honeycombForm" onsubmit="return false;">
           <div class="formSection">
             <h3>矩形实体</h3>
-            <div class="honeycombGrid4">
+            <div class="honeycombGrid3">
               <div class="fieldGroup">
                 <label for="part_length_mm" class="tooltipLabel" data-tooltip="零件沿 X 方向总长度（mm），曲面波长与波数按完整 X 长度计算。">长度 X mm</label>
                 <input id="part_length_mm" type="number" min="0.001" step="1" value="150">
@@ -10965,19 +11006,8 @@ def _index_html() -> str:
                 <input id="part_height_mm" type="number" min="0.001" step="0.1" value="8">
               </div>
               <div class="fieldGroup">
-                <label for="specimen_variant" class="tooltipLabel" data-tooltip="弯曲版：全长连续蜂窝工作段；拉伸版：两端带实心夹持区与分隔墙。">试件版本</label>
-                <select id="specimen_variant">
-                  <option value="tensile">拉伸版</option>
-                  <option value="bending" selected>弯曲版</option>
-                </select>
-              </div>
-              <div class="fieldGroup">
                 <label for="base_cell_size_mm" class="tooltipLabel" data-tooltip="正六边形孔洞参考边长 a（mm），连续纤维丝束按 2 mm 宽度贴壁生成。">六边形边长 mm</label>
                 <input id="base_cell_size_mm" type="number" min="0.001" step="0.01" value="10">
-              </div>
-              <div class="fieldGroup" id="gripEndLengthField" hidden>
-                <label for="grip_end_length_mm" class="tooltipLabel" data-tooltip="拉伸版每端实心夹持区长度（mm），中央蜂窝区 = 总长 − 2 × 夹持区。">夹持区 mm</label>
-                <input id="grip_end_length_mm" type="number" min="0.001" step="0.5" value="25">
               </div>
               <div class="fieldGroup" id="bendingPhaseField">
                 <label for="continuous_course_phase" class="tooltipLabel" data-tooltip="控制蜂窝胞元相对跨中加载线的相位；斜边中点使跨中落在斜壁中点，曲面相位不变。">蜂窝相位</label>
@@ -10987,11 +11017,8 @@ def _index_html() -> str:
                 </select>
               </div>
               <div class="fieldGroup" id="bendingSpanField">
-                <label for="bending_span_preview_mm" class="tooltipLabel" data-tooltip="三点弯曲下支承跨度预览参考（mm），不改变打印路径。">弯曲跨度 mm</label>
+                <label for="bending_span_preview_mm" class="tooltipLabel" data-tooltip="三点弯曲下支承跨度（mm）。曲面预览中以零件长度中心线为加载线、向两侧各偏置半跨度展示支撑线；切片后不展示，不改变打印路径。">弯曲跨度 mm</label>
                 <input id="bending_span_preview_mm" type="number" min="0.001" step="any" value="96.92820323027551">
-              </div>
-              <div class="fieldGroup honeycombCheckPill">
-                <label for="print_outer_contour_fiber" class="tooltipLabel checkboxLabel" data-tooltip="勾选后每个含纤维层先沿矩形外轮廓打印一圈闭合连续纤维，并在动态树脂挤出中同步扣减。"><input id="print_outer_contour_fiber" type="checkbox"> 外轮廓纤维</label>
               </div>
             </div>
             <div hidden aria-hidden="true">
@@ -11013,13 +11040,16 @@ def _index_html() -> str:
               </div>
             </div>
             <div class="honeycombSwitchRow">
+              <div class="fieldGroup honeycombCheckPill" id="planarPartPill">
+                <label for="planar_part_enabled" class="tooltipLabel checkboxLabel" data-tooltip="开启后切换为平面蜂窝件（planar_stack），可直接配合下方「启用连续纤维路径」打印平面含纤维或平面纯树脂样件。"><input id="planar_part_enabled" type="checkbox"> 平面件</label>
+              </div>
               <div class="fieldGroup honeycombCheckPill">
-                <label for="curvature_x_enabled" class="tooltipLabel checkboxLabel" data-tooltip="启用沿 X 方向的正弦起伏；X/Y 均关闭时自动切换为平面蜂窝模式。"><input id="curvature_x_enabled" type="checkbox" checked> X 曲率</label>
+                <label for="curvature_x_enabled" class="tooltipLabel checkboxLabel" data-tooltip="启用沿 X 方向的正弦起伏；X/Y 均关闭时自动切换为平面件模式。"><input id="curvature_x_enabled" type="checkbox" checked> X 曲率</label>
               </div>
               <div class="fieldGroup honeycombCheckPill">
                 <label for="curvature_y_enabled" class="tooltipLabel checkboxLabel" data-tooltip="启用沿 Y 方向的正弦起伏；仅开单向为单正弦曲面，双开为双正弦曲面。"><input id="curvature_y_enabled" type="checkbox" checked> Y 曲率</label>
               </div>
-              <div class="fieldGroup span2">
+              <div class="fieldGroup">
                 <label for="surface_parameter_mode" class="tooltipLabel" data-tooltip="中心对称波数：自动换算波长与相位使中心正峰、边界归零；手动波长/相位：直接指定 λ 与 φ。">参数策略</label>
                 <select id="surface_parameter_mode">
                   <option value="tensile_centered_wave_count" selected>中心对称波数</option>
@@ -11066,7 +11096,7 @@ def _index_html() -> str:
             <div id="hcSurfaceHint" class="honeycombDesignSummary"></div>
           </div>
 
-          <div class="formSection">
+          <div class="formSection" id="hcTransitionSection">
             <h3>对称层间渐变</h3>
             <div class="honeycombGrid4">
               <div class="fieldGroup">
@@ -11512,7 +11542,6 @@ def _index_html() -> str:
           let fiberText = summary.design_kind === 'planar_honeycomb'
             ? '；启用纤维时覆盖除顶盖外的树脂层间界面'
             : '；启用纤维时按设计曲率区间自动确定层间界面';
-          if (lattice.print_outer_contour_fiber) fiberText += '；每个含纤维层增加一条独立闭合外轮廓纤维';
           conformalSpecResult.textContent = `已识别${{selectedLatticeDesignLabel}}模式：${{part.length_mm}} × ${{part.width_mm}} × ${{part.final_height_mm}} mm；${{lattice.wall_width_mm}} mm 墙体（${{lattice.wall_bead_count}} 条 2 mm 沉积道），单元边长 ${{lattice.base_cell_size_mm}} mm${{fiberText}}。实际树脂/纤维层高由当前 Core 工艺参数决定。`;
         }}
         selectedConformalSpec = file;
@@ -14429,9 +14458,85 @@ def _index_html() -> str:
       drawFiberCutEvents(
         visibleFiberCutEvents(layer, entries.slice(0, visibleCount)),
       );
+      function drawBendingFixtureOverlay(targetLayer) {{
+        // 仅在蜂窝设计曲面/平面预览中显示加载与支撑辅助线，切片导出后的轨迹预览不显示。
+        if (previewData?.preview_source !== 'conformal_design_live_preview') return;
+        const overlay = previewData?.bending_fixture_overlay;
+        if (!overlay || !Array.isArray(overlay.lines_by_layer) || !overlay.lines_by_layer.length) return;
+        const layerIdx = Number(targetLayer?.index ?? 0);
+        const layerLines = overlay.lines_by_layer.find((item) => Number(item.layer_index) === layerIdx)
+          || overlay.lines_by_layer[Math.min(layerIdx, overlay.lines_by_layer.length - 1)]
+          || overlay.lines_by_layer[0];
+        if (!layerLines) return;
+        const drawGuide = (pts, {{ color, dash, width, label }}) => {{
+          if (!Array.isArray(pts) || pts.length < 2) return;
+          const projected = pts.map((pt) => viewport.project(pt));
+          ctx.save();
+          ctx.beginPath();
+          ctx.moveTo(projected[0][0], projected[0][1]);
+          for (let i = 1; i < projected.length; i++) {{
+            ctx.lineTo(projected[i][0], projected[i][1]);
+          }}
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          // 柔和白底描边，确保标线压在密集蜂窝路径上依然醒目清晰。
+          ctx.setLineDash([]);
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+          ctx.lineWidth = width + 2.4;
+          ctx.stroke();
+          ctx.setLineDash(dash);
+          ctx.strokeStyle = color;
+          ctx.lineWidth = width;
+          ctx.stroke();
+          ctx.setLineDash([]);
+          const endPt = projected[projected.length - 1];
+          ctx.font = '600 11px Segoe UI, Microsoft YaHei, sans-serif';
+          const textW = ctx.measureText(label).width;
+          const padX = 5;
+          const boxW = textW + padX * 2;
+          const boxH = 18;
+          const labelX = Math.max(viewport.plot.left + 4, Math.min(viewport.plot.right - boxW - 4, endPt[0] - boxW * 0.5));
+          const labelY = Math.max(viewport.plot.top + 4, Math.min(viewport.plot.bottom - boxH - 4, endPt[1] - boxH - 6));
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 1.1;
+          ctx.beginPath();
+          ctx.rect(labelX, labelY, boxW, boxH);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = color;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(label, labelX + boxW * 0.5, labelY + boxH * 0.5 + 0.5);
+          ctx.restore();
+        }};
+        const leftX = Number(overlay.left_support_x_mm);
+        const rightX = Number(overlay.right_support_x_mm);
+        const loadX = Number(overlay.load_x_mm);
+        drawGuide(layerLines.left_support, {{
+          color: '#7c3aed',
+          dash: [7, 4],
+          width: 2.3,
+          label: `左支撑 ${{leftX.toFixed(1)}}`,
+        }});
+        drawGuide(layerLines.right_support, {{
+          color: '#7c3aed',
+          dash: [7, 4],
+          width: 2.3,
+          label: `右支撑 ${{rightX.toFixed(1)}}`,
+        }});
+        drawGuide(layerLines.load, {{
+          color: '#0284c7',
+          dash: [],
+          width: 2.6,
+          label: `加载线 ${{loadX.toFixed(1)}}`,
+        }});
+      }}
+
       if (visibleCount >= entries.length) {{
         drawMaterialChangeEvents(layer?.material_change_events || []);
       }}
+      drawBendingFixtureOverlay(layer);
       if (pathPlayback.running && pathPlayback.timeline) {{
         drawPlaybackPathArrow(
           ctx,
@@ -15054,10 +15159,9 @@ def _index_html() -> str:
     const hcSurfaceHintEl = document.getElementById('hcSurfaceHint');
     const hcTransitionHintEl = document.getElementById('hcTransitionHint');
     const hcPersistedIds = [
-      'part_length_mm', 'part_width_mm', 'part_height_mm', 'specimen_variant',
-      'grip_end_length_mm', 'base_cell_size_mm', 'print_outer_contour_fiber',
-      'continuous_course_phase', 'bending_span_preview_mm',
-      'curvature_x_enabled', 'curvature_y_enabled', 'surface_parameter_mode',
+      'part_length_mm', 'part_width_mm', 'part_height_mm',
+      'base_cell_size_mm', 'continuous_course_phase', 'bending_span_preview_mm',
+      'planar_part_enabled', 'curvature_x_enabled', 'curvature_y_enabled', 'surface_parameter_mode',
       'amplitude_mm', 'z_reference_mm', 'wave_count_x', 'wave_count_y',
       'wavelength_x_mm', 'wavelength_y_mm', 'phase_x_pi', 'phase_y_pi',
       'surface_start_layer', 'transition_step_count', 'transition_step_policy',
@@ -15068,10 +15172,9 @@ def _index_html() -> str:
     ];
     const hcDefaults = {{
       part_length_mm: '150', part_width_mm: '60', part_height_mm: '8',
-      specimen_variant: 'bending', grip_end_length_mm: '25', base_cell_size_mm: '10',
-      print_outer_contour_fiber: false, continuous_course_phase: 'bending_zigzag_midline',
+      base_cell_size_mm: '10', continuous_course_phase: 'bending_zigzag_midline',
       bending_span_preview_mm: '96.92820323027551',
-      curvature_x_enabled: true, curvature_y_enabled: true,
+      planar_part_enabled: false, curvature_x_enabled: true, curvature_y_enabled: true,
       surface_parameter_mode: 'tensile_centered_wave_count',
       amplitude_mm: '1.5', z_reference_mm: '0', wave_count_x: '2.5', wave_count_y: '0.5',
       wavelength_x_mm: '100', wavelength_y_mm: '66.667', phase_x_pi: '1', phase_y_pi: '1',
@@ -15082,9 +15185,11 @@ def _index_html() -> str:
       wall_width_mm: '2', orientation_angle_deg: '0', align_load_line: false,
       honeycomb_align_x: false, honeycomb_align_x_mm: '75', honeycomb_align_y: false, honeycomb_align_y_mm: '25',
     }};
+    let hcLastCurvatureAxes = {{ x: true, y: true }};
     let hcStateDirty = false;
     let hcSaveTimer = null;
     let hcEstimateTimer = null;
+    let hcLivePreviewTimer = null;
     let hcEstimateSeq = 0;
     let hcPreviewSeq = 0;
     const hcReferenceLayerHeightMm = 0.5;
@@ -15097,6 +15202,14 @@ def _index_html() -> str:
         if (el.type === 'checkbox') out[id] = el.checked ? 'true' : 'false';
         else out[id] = el.value;
       }}
+      const isPlanar = Boolean(document.getElementById('planar_part_enabled')?.checked)
+        || (!document.getElementById('curvature_x_enabled')?.checked && !document.getElementById('curvature_y_enabled')?.checked);
+      out.planar_part = isPlanar ? 'true' : 'false';
+      if (isPlanar) {{
+        out.curvature_x_enabled = 'false';
+        out.curvature_y_enabled = 'false';
+      }}
+      out.specimen_variant = 'bending';
       out.bending_span_mm = document.getElementById('bending_span_preview_mm')?.value || '96.92820323027551';
       return out;
     }}
@@ -15117,14 +15230,28 @@ def _index_html() -> str:
         if (el.type === 'checkbox' && typeof state[id] === 'boolean') el.checked = state[id];
         else if (typeof state[id] === 'string' || typeof state[id] === 'number') el.value = String(state[id]);
       }}
+      const xEl = document.getElementById('curvature_x_enabled');
+      const yEl = document.getElementById('curvature_y_enabled');
+      const planarEl = document.getElementById('planar_part_enabled');
+      if (planarEl) {{
+        if (!Object.prototype.hasOwnProperty.call(state, 'planar_part_enabled')) {{
+          planarEl.checked = !(xEl?.checked) && !(yEl?.checked);
+        }}
+        if (planarEl.checked) {{
+          if (xEl) xEl.checked = false;
+          if (yEl) yEl.checked = false;
+        }} else if (xEl?.checked || yEl?.checked) {{
+          hcLastCurvatureAxes = {{ x: Boolean(xEl?.checked), y: Boolean(yEl?.checked) }};
+        }}
+      }}
     }}
     function honeycombDesignLabel() {{
-      const xOn = document.getElementById('curvature_x_enabled')?.checked;
-      const yOn = document.getElementById('curvature_y_enabled')?.checked;
-      const variant = document.getElementById('specimen_variant')?.value === 'tensile' ? '拉伸版' : '弯曲版';
-      if (!xOn && !yOn) return `平面蜂窝 · ${{variant}}`;
-      if (xOn && yOn) return `双正弦 · ${{variant}}`;
-      return `${{xOn ? 'X ' : 'Y '}}单正弦 · ${{variant}}`;
+      const planarOn = Boolean(document.getElementById('planar_part_enabled')?.checked);
+      const xOn = !planarOn && Boolean(document.getElementById('curvature_x_enabled')?.checked);
+      const yOn = !planarOn && Boolean(document.getElementById('curvature_y_enabled')?.checked);
+      if (!xOn && !yOn) return '平面件';
+      if (xOn && yOn) return '双正弦曲面';
+      return `${{xOn ? 'X ' : 'Y '}}单正弦曲面`;
     }}
     function hcMaximumTransitionSteps() {{
       const firstLayer = Number(document.getElementById('surface_start_layer')?.value);
@@ -15135,53 +15262,105 @@ def _index_html() -> str:
       const maxSteps = Math.floor((layerCount - 2 * legacyStart - 1) / 2);
       return maxSteps >= 1 ? maxSteps : null;
     }}
-    function syncHoneycombControls({{ restoreAuto = false }} = {{}}) {{
-      const variant = document.getElementById('specimen_variant')?.value || 'bending';
-      const bending = variant === 'bending';
-      const gripField = document.getElementById('gripEndLengthField');
-      const gripInput = document.getElementById('grip_end_length_mm');
-      const phaseField = document.getElementById('bendingPhaseField');
-      const spanField = document.getElementById('bendingSpanField');
-      if (gripField) gripField.hidden = bending;
-      if (gripInput) gripInput.disabled = bending;
-      if (phaseField) phaseField.hidden = !bending;
-      if (spanField) spanField.hidden = !bending;
+    function syncHoneycombControls({{ restoreAuto = false, sourceId = null }} = {{}}) {{
+      const planarEl = document.getElementById('planar_part_enabled');
+      const planarPill = document.getElementById('planarPartPill');
+      const xEl = document.getElementById('curvature_x_enabled');
+      const yEl = document.getElementById('curvature_y_enabled');
 
-      const xOn = Boolean(document.getElementById('curvature_x_enabled')?.checked);
-      const yOn = Boolean(document.getElementById('curvature_y_enabled')?.checked);
-      const tensileMode = document.getElementById('surface_parameter_mode')?.value === 'tensile_centered_wave_count';
+      if (sourceId === 'planar_part_enabled' && planarEl) {{
+        if (planarEl.checked) {{
+          if (xEl?.checked || yEl?.checked) {{
+            hcLastCurvatureAxes = {{ x: Boolean(xEl?.checked), y: Boolean(yEl?.checked) }};
+          }}
+          if (xEl) xEl.checked = false;
+          if (yEl) yEl.checked = false;
+        }} else {{
+          const rx = hcLastCurvatureAxes.x || !hcLastCurvatureAxes.y;
+          const ry = hcLastCurvatureAxes.y || !hcLastCurvatureAxes.x;
+          if (xEl) xEl.checked = rx;
+          if (yEl) yEl.checked = ry;
+        }}
+      }} else if ((sourceId === 'curvature_x_enabled' || sourceId === 'curvature_y_enabled') && planarEl) {{
+        const anyCurvature = Boolean(xEl?.checked) || Boolean(yEl?.checked);
+        planarEl.checked = !anyCurvature;
+        if (anyCurvature) {{
+          hcLastCurvatureAxes = {{ x: Boolean(xEl?.checked), y: Boolean(yEl?.checked) }};
+        }}
+      }} else if (planarEl) {{
+        const anyCurvature = Boolean(xEl?.checked) || Boolean(yEl?.checked);
+        if (planarEl.checked && anyCurvature) {{
+          if (xEl) xEl.checked = false;
+          if (yEl) yEl.checked = false;
+        }} else if (!anyCurvature) {{
+          planarEl.checked = true;
+        }}
+      }}
+
+      const isPlanar = Boolean(planarEl?.checked);
+      if (planarPill) planarPill.classList.toggle('isActive', isPlanar);
+      const xOn = !isPlanar && Boolean(xEl?.checked);
+      const yOn = !isPlanar && Boolean(yEl?.checked);
+      const modeEl = document.getElementById('surface_parameter_mode');
+      const tensileMode = modeEl?.value === 'tensile_centered_wave_count';
+      if (modeEl) modeEl.disabled = isPlanar;
       for (const node of document.querySelectorAll('.hcTensileField')) node.hidden = !tensileMode;
       const manualBox = document.getElementById('manualSurfaceFields');
       if (manualBox) manualBox.hidden = tensileMode;
       const wx = document.getElementById('wave_count_x');
       const wy = document.getElementById('wave_count_y');
-      if (wx) wx.disabled = !tensileMode || !xOn;
-      if (wy) wy.disabled = !tensileMode || !yOn;
+      if (wx) wx.disabled = isPlanar || !tensileMode || !xOn;
+      if (wy) wy.disabled = isPlanar || !tensileMode || !yOn;
       for (const id of ['wavelength_x_mm', 'phase_x_pi']) {{
-        const el = document.getElementById(id); if (el) el.disabled = tensileMode || !xOn;
+        const el = document.getElementById(id); if (el) el.disabled = isPlanar || tensileMode || !xOn;
       }}
       for (const id of ['wavelength_y_mm', 'phase_y_pi']) {{
-        const el = document.getElementById(id); if (el) el.disabled = tensileMode || !yOn;
+        const el = document.getElementById(id); if (el) el.disabled = isPlanar || tensileMode || !yOn;
       }}
       const amp = document.getElementById('amplitude_mm');
-      if (amp) amp.disabled = !xOn && !yOn;
+      const zRef = document.getElementById('z_reference_mm');
+      if (amp) amp.disabled = isPlanar;
+      if (zRef) zRef.disabled = isPlanar;
+
+      const transSection = document.getElementById('hcTransitionSection');
+      if (transSection) transSection.classList.toggle('honeycombSectionDisabled', isPlanar);
+      for (const id of ['surface_start_layer', 'transition_step_count', 'layer_transition', 'restoreAutomaticTransition']) {{
+        const el = document.getElementById(id);
+        if (el) el.disabled = isPlanar;
+      }}
 
       if (hcBadgeEl) hcBadgeEl.textContent = honeycombDesignLabel();
+      const previewBtn = document.getElementById('hcPreviewDesignBtn');
+      if (previewBtn && !previewBtn.disabled) {{
+        previewBtn.textContent = isPlanar ? '预览当前平面蜂窝' : '预览当前蜂窝曲面';
+      }}
+
+      const L = Number(document.getElementById('part_length_mm')?.value);
+      const W = Number(document.getElementById('part_width_mm')?.value);
+      const span = Number(document.getElementById('bending_span_preview_mm')?.value);
+      let spanNote = '';
+      if (Number.isFinite(L) && L > 0 && Number.isFinite(span) && span > 0 && span < L) {{
+        const loadX = L * 0.5;
+        const leftX = loadX - span * 0.5;
+        const rightX = loadX + span * 0.5;
+        spanNote = ` 弯曲预览线：加载 x=${{loadX.toFixed(1)}} mm，支撑 x=${{leftX.toFixed(1)}} / ${{rightX.toFixed(1)}} mm。`;
+      }} else if (Number.isFinite(L) && L > 0) {{
+        spanNote = ' 弯曲跨度需大于 0 且小于零件长度 X，方可在预览中显示加载与支撑线。';
+      }}
+
       if (hcSurfaceHintEl) {{
-        if (!xOn && !yOn) {{
-          hcSurfaceHintEl.textContent = 'X/Y 曲率均已关闭：将按平面蜂窝模式预览与导出。';
+        if (isPlanar) {{
+          hcSurfaceHintEl.textContent = '当前为平面件模式：将按平面蜂窝（planar_stack）预览与导出，可搭配下方「启用连续纤维路径」打印平面含纤维或纯树脂样件。' + spanNote;
         }} else if (tensileMode) {{
-          const L = Number(document.getElementById('part_length_mm')?.value);
-          const W = Number(document.getElementById('part_width_mm')?.value);
           const nx = Number(document.getElementById('wave_count_x')?.value);
           const ny = Number(document.getElementById('wave_count_y')?.value);
           const phasePi = (w) => (((0.5 - w) % 2 + 2) % 2).toFixed(3);
           const parts = [];
           if (xOn && L > 0 && nx > 0) parts.push(`λx=${{(L / nx).toFixed(2)}} mm, φx=${{phasePi(nx)}}π`);
           if (yOn && W > 0 && ny > 0) parts.push(`λy=${{(W / ny).toFixed(2)}} mm, φy=${{phasePi(ny)}}π`);
-          hcSurfaceHintEl.textContent = parts.length ? `中心对称换算：${{parts.join('；')}}（中心正峰、边界 H=0）。` : '';
+          hcSurfaceHintEl.textContent = (parts.length ? `中心对称换算：${{parts.join('；')}}（中心正峰、边界 H=0）。` : '') + spanNote;
         }} else {{
-          hcSurfaceHintEl.textContent = '手动波长与相位模式（相位单位为 π）。';
+          hcSurfaceHintEl.textContent = '手动波长与相位模式（相位单位为 π）。' + spanNote;
         }}
       }}
 
@@ -15193,10 +15372,14 @@ def _index_html() -> str:
         stepsEl.value = String(maxSteps);
       }}
       if (hcTransitionHintEl) {{
-        const modeTxt = policyEl?.value === 'manual' ? '手动步数' : '自动对称步数';
-        hcTransitionHintEl.textContent = maxSteps !== null
-          ? `${{modeTxt}}（按 0.5 mm 参考层高估算上限 ${{maxSteps}} 步；导出时按当前 Core 实际层高重算）。`
-          : '请检查厚度与起始曲率层设置。';
+        if (isPlanar) {{
+          hcTransitionHintEl.textContent = '平面件模式按平面层叠（planar_stack）生成，不启用对称层间曲率渐变。';
+        }} else {{
+          const modeTxt = policyEl?.value === 'manual' ? '手动步数' : '自动对称步数';
+          hcTransitionHintEl.textContent = maxSteps !== null
+            ? `${{modeTxt}}（按 0.5 mm 参考层高估算上限 ${{maxSteps}} 步；导出时按当前 Core 实际层高重算）。`
+            : '请检查厚度与起始曲率层设置。';
+        }}
       }}
     }}
     function saveHoneycombState() {{
@@ -15347,12 +15530,26 @@ def _index_html() -> str:
         statusEl.className = 'status error';
         statusEl.textContent = '蜂窝设计预览失败：' + err.message;
       }} finally {{
-        if (btn) {{ btn.disabled = false; btn.textContent = oldLabel; }}
+        if (btn) {{
+          btn.disabled = false;
+          const planarNow = Boolean(document.getElementById('planar_part_enabled')?.checked);
+          btn.textContent = planarNow ? '预览当前平面蜂窝' : '预览当前蜂窝曲面';
+        }}
       }}
     }}
     function triggerHoneycombJsonDownload(endpoint) {{
       const params = new URLSearchParams(collectHoneycombDesignerParams());
       window.location.href = endpoint + '?' + params.toString();
+    }}
+    function scheduleLiveDesignPreviewIfActive() {{
+      if (previewData?.preview_source !== 'conformal_design_live_preview') return;
+      const L = Number(document.getElementById('part_length_mm')?.value);
+      const span = Number(document.getElementById('bending_span_preview_mm')?.value);
+      if (!Number.isFinite(L) || L <= 0 || !Number.isFinite(span) || span <= 0 || span >= L) return;
+      window.clearTimeout(hcLivePreviewTimer);
+      hcLivePreviewTimer = window.setTimeout(() => {{
+        requestConformalDesignPreview();
+      }}, 260);
     }}
     if (hcForm) {{
       syncHoneycombControls();
@@ -15362,18 +15559,22 @@ def _index_html() -> str:
           const p = document.getElementById('transition_step_policy');
           if (p) p.value = 'manual';
         }}
-        syncHoneycombControls();
+        syncHoneycombControls({{ sourceId: event.target?.id || null }});
         saveHoneycombState();
         scheduleHoneycombEstimate();
+        if (event.target?.id === 'bending_span_preview_mm') scheduleLiveDesignPreviewIfActive();
       }});
       hcForm.addEventListener('change', (event) => {{
         if (event.target?.id === 'transition_step_count') {{
           const p = document.getElementById('transition_step_policy');
           if (p) p.value = 'manual';
         }}
-        syncHoneycombControls();
+        syncHoneycombControls({{ sourceId: event.target?.id || null }});
         saveHoneycombState();
         scheduleHoneycombEstimate();
+        if (['planar_part_enabled', 'curvature_x_enabled', 'curvature_y_enabled', 'bending_span_preview_mm'].includes(event.target?.id)) {{
+          scheduleLiveDesignPreviewIfActive();
+        }}
       }});
     }}
     if (honeycombDisclosure) {{
@@ -15388,6 +15589,9 @@ def _index_html() -> str:
       scheduleHoneycombEstimate();
     }});
     document.getElementById('applyTensilePreset')?.addEventListener('click', () => {{
+      const planarEl = document.getElementById('planar_part_enabled');
+      if (planarEl) planarEl.checked = false;
+      hcLastCurvatureAxes = {{ x: true, y: true }};
       document.getElementById('surface_parameter_mode').value = 'tensile_centered_wave_count';
       document.getElementById('curvature_x_enabled').checked = true;
       document.getElementById('curvature_y_enabled').checked = true;
@@ -15397,6 +15601,7 @@ def _index_html() -> str:
       syncHoneycombControls();
       saveHoneycombState();
       scheduleHoneycombEstimate();
+      scheduleLiveDesignPreviewIfActive();
     }});
     document.getElementById('hcPreviewDesignBtn')?.addEventListener('click', requestConformalDesignPreview);
     document.getElementById('hcExportConformalJson')?.addEventListener('click', () => triggerHoneycombJsonDownload('/api/export-conformal-lattice-config'));

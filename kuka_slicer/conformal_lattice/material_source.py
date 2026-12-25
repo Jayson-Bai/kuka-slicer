@@ -126,7 +126,6 @@ def prepare_material_source(spec, core_params, params=None, *, progress=None, ph
             planned_resin_layer_indices=planned_fiber_layers,
             dynamic_resin_extrusion=True,
             fiber_line_width_mm=fiber_line_width_mm,
-            print_outer_contour_fiber=spec.lattice.get("print_outer_contour_fiber", False),
         ),
         fiber_layer_height_mm=float(core_params.fiber.layer_height_mm),
         fiber_e_per_mm=float(core_params.fiber.e_per_mm()),

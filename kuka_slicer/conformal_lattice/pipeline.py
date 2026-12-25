@@ -203,26 +203,13 @@ def run_conformal_lattice_pipeline(
     if not isinstance(validate_fill_ratio, bool):
         raise ValueError("validate_fill_ratio must be a boolean")
 
-    grip_end_length_mm = _symmetric_grip_end_length(spec)
-    # The generated source field is always global. Only the honeycomb generator
-    # is restricted to the central working region; perimeter and grip paths
-    # below still use the original whole-part field.
-    full_domain = _build_generated_surface_domain(spec)
-    lattice_bounds = _central_lattice_bounds(spec, grip_end_length_mm)
-    domain = full_domain if lattice_bounds is None else _build_generated_surface_domain(
-        spec,
-        xy_bounds_mm=lattice_bounds,
-    )
+    domain = _build_generated_surface_domain(spec)
     parameterization = parameterize_spec_lscm(spec, domain)
     design_fields = compose_design_fields_from_spec(domain, spec)
     orientation = _orientation_from_spec(domain, spec)
     phase = solve_phase_coordinates(domain, parameterization, design_fields, orientation)
     requested_boundary_mode = str(spec.lattice["boundary_mode"])
-    # ``inset`` intentionally keeps all cells away from a boundary, which is
-    # unsuitable for a load-bearing internal separator: it would recreate the
-    # visible unconnected gap.  Partitioned parts therefore clip the central
-    # honeycomb only at its shared walls.
-    boundary_mode = "clip" if grip_end_length_mm > 0.0 else requested_boundary_mode
+    boundary_mode = requested_boundary_mode
     if boundary_mode not in ("clip", "inset"):
         raise ValueError("first-version UI pipeline supports lattice.boundary_mode=clip or inset")
     requested_phase_origin = tuple(float(value) for value in spec.lattice["phase_origin"])
@@ -261,10 +248,10 @@ def run_conformal_lattice_pipeline(
             "boundary_phase": boundary_phase_report,
             "load_line_alignment": load_line_alignment,
             "partition_connection": {
-                "mode": "shared_separator_wall_endpoints" if grip_end_length_mm > 0.0 else "not_partitioned",
+                "mode": "not_partitioned",
                 "requested_boundary_mode": requested_boundary_mode,
                 "effective_boundary_mode": boundary_mode,
-                "honeycomb_xy_bounds_mm": list(lattice_bounds) if lattice_bounds is not None else None,
+                "honeycomb_xy_bounds_mm": None,
             },
         },
         load_line_alignment=load_line_alignment,
@@ -297,13 +284,11 @@ def run_conformal_lattice_pipeline(
     )
     target_node_normals = _lattice_node_normals(domain, orientation, geometry)
     layer_tool_normals = _symmetric_tool_normals(target_node_normals, layer_embedding)
-    boundary_orientation = orientation if domain is full_domain else _orientation_from_spec(full_domain, spec)
     outer_boundary, outer_boundary_tool_normals = (
-        _layered_outer_boundary(full_domain, boundary_orientation, spec, layer_embedding)
+        _layered_outer_boundary(domain, orientation, spec, layer_embedding)
         if spec.part
         else (None, None)
     )
-    auxiliary_paths = _layered_partition_paths(spec, layer_embedding) if grip_end_length_mm > 0.0 else None
     path_graph = None if extrusion is None else build_conformal_lattice_path_graph(
         geometry,
         extrusion,
@@ -315,7 +300,6 @@ def run_conformal_lattice_pipeline(
         outer_boundary_paths_xyz=outer_boundary,
         layer_tool_normals_xyz=layer_tool_normals,
         outer_boundary_tool_normals_xyz=outer_boundary_tool_normals,
-        auxiliary_deposition_paths_by_layer=auxiliary_paths,
     )
     return ConformalLatticeRun(
         spec=spec,
@@ -364,94 +348,6 @@ def write_conformal_lattice_outputs(
         write_conformal_lattice_external_npz(run.path_graph, path_path, material=material)  # type: ignore[arg-type]
         outputs["paths"] = path_path
     return outputs
-
-
-def _symmetric_grip_end_length(spec: ConformalLatticeSpec) -> float:
-    """Read the optional geometry-only tensile grip partition from the spec."""
-
-    if not spec.part:
-        return 0.0
-    value = float(spec.part.get("symmetric_grip_end_length_mm", 0.0))
-    if value < 0.0 or not math.isfinite(value):
-        raise ValueError("part.symmetric_grip_end_length_mm must be a finite non-negative value")
-    return value
-
-
-def _central_lattice_bounds(spec: ConformalLatticeSpec, grip_end_length_mm: float) -> tuple[float, float, float, float] | None:
-    """Return the exact framed honeycomb region, including its connection line.
-
-    The clipped honeycomb edge endpoints must land on the two explicit
-    separator walls.  Moving this domain inward leaves a visible and physical
-    gap, whereas sharing isolated endpoints with a wall creates the intended
-    continuous structural joint.  Boundary-phase selection prevents a whole
-    honeycomb edge from becoming collinear with the wall and being deposited
-    twice.
-    """
-
-    if grip_end_length_mm <= 0.0:
-        return None
-    if not spec.part:
-        raise ValueError("symmetric grip regions require a rectangular part")
-    length = float(spec.part["length_mm"])
-    width = float(spec.part["width_mm"])
-    bounds = (grip_end_length_mm, 0.0, length - grip_end_length_mm, width)
-    if bounds[2] <= bounds[0] or bounds[3] <= bounds[1]:
-        raise ValueError("grip region and explicit wall clearance leave no printable central honeycomb area")
-    return bounds
-
-
-def _layered_partition_paths(
-    spec: ConformalLatticeSpec,
-    layer_embedding: LayerEmbedding,
-) -> tuple[tuple[tuple[str, np.ndarray, np.ndarray], ...], ...]:
-    """Reuse 2-D X-zigzag planning, then embed all paths with one surface law.
-
-    No process controls are read from the JSON.  The portable config supplies
-    only the grip range; the fixed resin bead width from the active conformal
-    manufacturing contract supplies the planning envelope.
-    """
-
-    if not spec.part:
-        raise ValueError("partition paths require a rectangular part")
-    grip = _symmetric_grip_end_length(spec)
-    if grip <= 0.0:
-        return ()
-    length = float(spec.part["length_mm"])
-    width = float(spec.part["width_mm"])
-    bead_width = float(spec.manufacturing["nominal_bead_width_mm"])
-    # Reserve the global perimeter and both separator lines.  This avoids
-    # depositing a second bead on their common edges while preserving a full
-    # density resin fill within each end grip.
-    left_bounds = (bead_width, bead_width, grip - bead_width, width - bead_width)
-    right_bounds = (length - grip + bead_width, bead_width, length - bead_width, width - bead_width)
-    if left_bounds[2] <= left_bounds[0] or right_bounds[2] <= right_bounds[0] or left_bounds[3] <= left_bounds[1]:
-        raise ValueError("grip region is too narrow after reserving the perimeter and separator wall")
-    left_zigzag = _horizontal_one_stroke_zigzag(left_bounds, bead_width)
-    right_zigzag = _horizontal_one_stroke_zigzag(right_bounds, bead_width)
-    points_per_separator = max(3, int(math.ceil(width / bead_width)) + 1)
-    separator_left = np.column_stack((np.full(points_per_separator, grip), np.linspace(0.0, width, points_per_separator)))
-    separator_right = np.column_stack((np.full(points_per_separator, length - grip), np.linspace(0.0, width, points_per_separator)))
-    if has_nonzero_surface_curvature(spec.source_surface):
-        left_zigzag = subdivide_polyline_xy(left_zigzag, DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM)
-        right_zigzag = subdivide_polyline_xy(right_zigzag, DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM)
-        separator_left = subdivide_polyline_xy(separator_left, DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM)
-        separator_right = subdivide_polyline_xy(separator_right, DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM)
-    alpha = np.asarray(layer_embedding.report.get("alpha_by_layer"), dtype=np.float64)
-    base_z = np.asarray(layer_embedding.report.get("base_z_by_layer_mm"), dtype=np.float64)
-    if alpha.shape != base_z.shape or alpha.ndim != 1:
-        raise ValueError("symmetric layer embedding is missing per-layer alpha/base-Z data")
-    surface = height_field_from_spec(spec)
-    result: list[tuple[tuple[str, np.ndarray, np.ndarray], ...]] = []
-    for layer_alpha, layer_base_z in zip(alpha, base_z):
-        result.append(
-            (
-                ("conformal_partition_wall", *_embed_planar_path(separator_left, surface, layer_alpha, layer_base_z)),
-                ("conformal_partition_wall", *_embed_planar_path(separator_right, surface, layer_alpha, layer_base_z)),
-                ("conformal_grip_zigzag_x_one_stroke", *_embed_planar_path(left_zigzag, surface, layer_alpha, layer_base_z)),
-                ("conformal_grip_zigzag_x_one_stroke", *_embed_planar_path(right_zigzag, surface, layer_alpha, layer_base_z)),
-            )
-        )
-    return tuple(result)
 
 
 def _horizontal_one_stroke_zigzag(

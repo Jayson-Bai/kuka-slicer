@@ -47,7 +47,6 @@ class DynamicResinExtrusionConfig:
     fiber_line_width_mm: float = DEFAULT_FIBER_LINE_WIDTH_MM
     fiber_layer_height_mm: float = 0.1
     fiber_occupancy_factor: float = DEFAULT_FIBER_OCCUPANCY_FACTOR
-    print_outer_contour_fiber: bool = False
     use_surface_normal_thickness: bool = True
     min_extrusion_ratio: float = DEFAULT_MIN_EXTRUSION_RATIO
     max_extrusion_ratio: float = DEFAULT_MAX_EXTRUSION_RATIO
@@ -421,7 +420,6 @@ def apply_dynamic_resin_extrusion_to_job(
         "fiber_layer_height_mm": float(config.fiber_layer_height_mm) if config.fiber_enabled else 0.0,
         "fiber_occupancy_factor": float(config.fiber_occupancy_factor) if config.fiber_enabled else 0.0,
         "fiber_area_deduction_mm2": config.fiber_area_deduction_mm2,
-        "print_outer_contour_fiber": bool(config.print_outer_contour_fiber),
         "affected_resin_layer_indices_above_fiber": sorted(affected_fiber_layers),
         "min_extrusion_ratio_bound": float(config.min_extrusion_ratio),
         "max_extrusion_ratio_bound": float(config.max_extrusion_ratio),
@@ -482,8 +480,6 @@ def _resolve_segment_fiber_mask(
         )
     if role == "conformal_continuous_course_fragment":
         return np.ones(seg_count, dtype=bool)
-    if role == "conformal_outer_boundary":
-        return np.full(seg_count, bool(config.print_outer_contour_fiber), dtype=bool)
     return np.zeros(seg_count, dtype=bool)
 
 

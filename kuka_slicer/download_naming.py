@@ -11,7 +11,6 @@ def honeycomb_download_filename(
     *,
     material: str | None = None,
     extension: str,
-    include_outer_contour: bool,
 ) -> str:
     """Name an already validated design/artifact without modifying its fields.
 
@@ -33,5 +32,4 @@ def honeycomb_download_filename(
         shape += f"（{a:.12g}-{nx:.12g}-{ny:.12g}）"
     cell = float(lattice["base_cell_size_mm"])
     material_part = f"-{material}" if material else ""
-    outer = "（含外轮廓）" if include_outer_contour else ""
-    return f"{shape}-{cell:.12g}mm{material_part}{outer}{extension}"
+    return f"{shape}-{cell:.12g}mm{material_part}{extension}"

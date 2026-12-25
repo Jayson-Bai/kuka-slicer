@@ -50,7 +50,6 @@ def _planar_config(
     width: str = "30",
     height: str = "7",
     cell: str = "6",
-    print_outer_fiber: bool = False,
 ):
     return planar_lattice_config_payload(
         {
@@ -60,7 +59,6 @@ def _planar_config(
             "specimen_variant": ["bending"],
             "wall_width_mm": ["2"],
             "base_cell_size_mm": [cell],
-            "print_outer_contour_fiber": ["true" if print_outer_fiber else "false"],
         }
     )
 
@@ -74,7 +72,6 @@ def _conformal_config(
     amplitude: str = "1.5",
     surface_start_layer: str = "0",
     transition: str = "linear",
-    print_outer_fiber: bool = False,
 ):
     return conformal_lattice_config_payload(
         {
@@ -89,7 +86,6 @@ def _conformal_config(
             "layer_transition": [transition],
             "samples_x": ["24"],
             "samples_y": ["12"],
-            "print_outer_contour_fiber": ["true" if print_outer_fiber else "false"],
         }
     )
 
@@ -99,9 +95,9 @@ def test_planar_pure_resin_and_fiber_dynamic_deduction_exact():
     e_nom = float(core.resin.e_per_mm())
     fiber_e_nom = float(core.fiber.e_per_mm())
 
-    spec_no_outer = load_conformal_lattice_spec(_planar_config(print_outer_fiber=False))
+    spec = load_conformal_lattice_spec(_planar_config())
     job_pr, _run_pr, _brim_pr, rep_pr = prepare_material_source(
-        spec_no_outer, core, {"conformal_fiber_enabled": ["false"]}
+        spec, core, {"conformal_fiber_enabled": ["false"]}
     )
     dyn_pr = rep_pr.report["dynamic_resin_extrusion"]
     assert dyn_pr["enabled"] is True
@@ -116,7 +112,7 @@ def test_planar_pure_resin_and_fiber_dynamic_deduction_exact():
             np.testing.assert_allclose(np.diff(prof), seg_len * e_nom, rtol=1e-9, atol=1e-9)
 
     job_pf, _run_pf, _brim_pf, rep_pf = prepare_material_source(
-        spec_no_outer, core, {"conformal_fiber_enabled": ["true"]}
+        spec, core, {"conformal_fiber_enabled": ["true"]}
     )
     selected = set(rep_pf.resin_layer_indices)
     assert selected == set(range(1, 13))
@@ -136,21 +132,18 @@ def test_planar_pure_resin_and_fiber_dynamic_deduction_exact():
             expected_ratio = 0.8 if (has_fiber_below and role == "conformal_continuous_course_fragment") else 1.0
             np.testing.assert_allclose(np.diff(prof), seg_len * e_nom * expected_ratio, rtol=1e-9, atol=1e-9)
 
-    # Enabling outer contour fiber switches outer perimeter layers above fiber to 0.8x too.
-    spec_with_outer = load_conformal_lattice_spec(_planar_config(print_outer_fiber=True))
-    job_pfo, _run_pfo, _brim_pfo, rep_pfo = prepare_material_source(
-        spec_with_outer, core, {"conformal_fiber_enabled": ["true"]}
-    )
-    selected_o = set(rep_pfo.resin_layer_indices)
-    for group in job_pfo.material_paths:
-        if group.material != "R":
-            continue
-        roles = job_pfo.meta["path_roles"]["R"][str(group.layer_index)]
-        has_fiber_below = (group.layer_index - 1) in selected_o
-        for path, prof, role in zip(group.paths, group.extrusion, roles):
-            seg_len = np.linalg.norm(np.diff(path[:, :3], axis=0), axis=1)
-            expected_ratio = 0.8 if has_fiber_below else 1.0
-            np.testing.assert_allclose(np.diff(prof), seg_len * e_nom * expected_ratio, rtol=1e-9, atol=1e-9)
+    # Outer contour fiber has been removed and must be rejected.
+    with pytest.raises(ValueError, match="print_outer_contour_fiber"):
+        planar_lattice_config_payload(
+            {
+                "part_length_mm": ["60"],
+                "part_width_mm": ["30"],
+                "part_height_mm": ["7"],
+                "wall_width_mm": ["2"],
+                "base_cell_size_mm": ["6"],
+                "print_outer_contour_fiber": ["true"],
+            }
+        )
 
 
 def test_unequal_widths_occupancy_factor_and_partial_spatial_fiber_coverage():
