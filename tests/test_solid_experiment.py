@@ -131,7 +131,7 @@ def test_source_paths_carry_two_fiber_strokes_and_real_curve_e(design):
     assert all(len(group.paths) == 1 for group in fiber_groups)
     assert all(group.paths[0].shape[1] == 6 for group in resin_groups)
     assert all(np.array_equal(group.paths[0][0], group.paths[0][-1]) for group in resin_groups)
-    np.testing.assert_allclose(resin_groups[0].paths[1][:, 2], 0.5 * process.resin.layer_height_mm)
+    np.testing.assert_allclose(resin_groups[0].paths[1][:, 2], 1.0 * process.resin.layer_height_mm)
     for group in resin_groups:
         for path, profile in zip(group.paths, group.extrusion):
             assert len(path) == len(profile)
@@ -186,12 +186,12 @@ def test_source_paths_carry_two_fiber_strokes_and_real_curve_e(design):
     })
     # Verify each fiber's absolute Z = its resin base + alpha·H + fiber lift.
     fiber1_expected = (
-        9.5 * process.resin.layer_height_mm
+        10.0 * process.resin.layer_height_mm
         + surface.height(fiber1[:, 0], fiber1[:, 1])
         + 0.18
     )
     fiber2_expected = (
-        10.5 * process.resin.layer_height_mm
+        11.0 * process.resin.layer_height_mm
         + surface.height(fiber2[:, 0], fiber2[:, 1])
         + 0.18
     )
@@ -213,7 +213,7 @@ def test_source_paths_carry_two_fiber_strokes_and_real_curve_e(design):
 
     assert len(cover_zigzag) > 20  # Long hatch lines are subdivided before embedding.
     sample = cover_zigzag[len(cover_zigzag) // 3]
-    expected_z = 10.5 * process.resin.layer_height_mm + surface.height(sample[0], sample[1])
+    expected_z = 11.0 * process.resin.layer_height_mm + surface.height(sample[0], sample[1])
     assert sample[2] == pytest.approx(expected_z, abs=1e-10)
     from kuka_slicer.surface_mapper.orientation import kuka_abc_for_surface
 

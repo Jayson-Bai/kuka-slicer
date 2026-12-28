@@ -180,7 +180,7 @@ def build_solid_experiment_source_job(
     # The same XY centreline is laid on every layer. Check the *entire*
     # analytical rectangular surface, including extrema missed by hatch lines.
     for index, alpha in enumerate(alphas):
-        base_z = (index + 0.5) * resin_height
+        base_z = (index + 1.0) * resin_height
         if base_z + alpha * offset_min < -1e-9:
             raise ValueError(f"solid experiment layer {index + 1} falls below the print plane")
     for index, increment in enumerate(np.diff(alphas)):
@@ -190,7 +190,7 @@ def build_solid_experiment_source_job(
     material_paths: list[MaterialPaths] = []
     resin_roles: dict[str, list[str]] = {}
     for index, alpha in enumerate(alphas):
-        base_z = (index + 0.5) * resin_height
+        base_z = (index + 1.0) * resin_height
         outline_xyz, outline_normals = _embed_planar_path(sampled_perimeter, surface, float(alpha), base_z)
         infill_xyz, infill_normals = _embed_planar_path(sampled_zigzag, surface, float(alpha), base_z)
         outline = _with_kuka_surface_orientation(outline_xyz, outline_normals)
@@ -206,7 +206,7 @@ def build_solid_experiment_source_job(
     # sparser one-stroke zigzag (doubled Y pitch), lifted by the fiber head
     # offset along KUKA world Z (not the surface normal).
     last_alpha = float(alphas[-1])
-    last_base_z = (spec.resin_layer_count - 1 + 0.5) * resin_height
+    last_base_z = (spec.resin_layer_count - 1 + 1.0) * resin_height
     fiber1_xyz, fiber1_normals = _embed_planar_path(
         sampled_fiber_zigzag, surface, last_alpha, last_base_z
     )
@@ -220,7 +220,7 @@ def build_solid_experiment_source_job(
     # printed stack (fiber occupies no layer index), then a second fiber stroke
     # is laid on that new resin surface with the same XY and world-Z lift.
     cover_index = spec.resin_layer_count
-    cover_base_z = (cover_index + 0.5) * resin_height
+    cover_base_z = (cover_index + 1.0) * resin_height
     cover_outline_xyz, cover_outline_normals = _embed_planar_path(
         sampled_perimeter, surface, 1.0, cover_base_z
     )

@@ -44,7 +44,7 @@ def _layer_schedule(spec, core):
 
     layer_height = float(core.resin.layer_height_mm)
     count = nearest_resin_layer_count(float(spec.part["final_height_mm"]), layer_height)
-    base_z = (np.arange(count, dtype=np.float64) + 0.5) * layer_height
+    base_z = (np.arange(count, dtype=np.float64) + 1.0) * layer_height
     if spec.source_provider == "planar":
         return np.zeros(count, dtype=np.float64), base_z, count
     from .layer_embedding import _symmetric_alphas_at_physical_z
@@ -116,23 +116,56 @@ def _fiber_interface_indices(spec, alpha) -> tuple[int, ...]:
     return schedule.after_resin_layer_indices
 
 
-def _compute_fast_estimate(config, *, fiber_enabled, core, core_explicit):
+def _segment_coasting_removed_e(xyz: np.ndarray, e: np.ndarray, coast_distance_mm: float) -> float:
+    coast = float(coast_distance_mm)
+    if coast <= 0.0 or len(e) < 2:
+        return 0.0
+    distance = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(xyz[:, :3], axis=0), axis=1))]
+    path_length = float(distance[-1])
+    if path_length <= 2.0 * coast:
+        return 0.0
+    return max(0.0, float(e[-1] - np.interp(path_length - coast, distance, e)))
+
+
+def _resolve_layer_last_coast_distance_mm(core) -> float:
+    base_coast = max(0.0, float(getattr(core.resin, "coast_distance_mm", 0.0)))
+    raw_last = getattr(core.resin, "layer_last_coast_distance_mm", None)
+    # Match Core npz_exporter semantics: inherit base coast ONLY when None;
+    # an explicit 0.0 disables coasting on the last resin path of each layer.
+    if raw_last is None:
+        return base_coast
+    last_val = float(raw_last)
+    if not math.isfinite(last_val) or last_val < 0.0:
+        raise ValueError("layer_last_coast_distance_mm must be finite and nonnegative")
+    return last_val
+
+
+def _compute_fast_estimate(
+    config,
+    *,
+    fiber_enabled,
+    core,
+    core_explicit,
+    fiber_line_width_mm: float | None = None,
+    fiber_filament_diameter_mm: float | None = None,
+):
     from ..ui_server import _core_print_params_path
     from .contracts import load_conformal_lattice_spec
     from .continuous_course import (
         DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM,
         DEFAULT_RESIN_STAGGERED_SEAM_OFFSET_MM,
         build_continuous_course_plan,
+        build_fiber_smoothed_course_plan,
         build_resin_staggered_course_xy,
+        resolve_fiber_corner_smoothing_params,
         subdivide_polyline_xy,
         subdivide_polyline_xy_with_segment_scales,
     )
     from .dynamic_extrusion import (
-        DEFAULT_FIBER_FILAMENT_DIAMETER_MM,
-        DEFAULT_FIBER_LINE_WIDTH_MM,
         DynamicResinExtrusionConfig,
         compute_layer_dynamic_resin_profiles,
     )
+    from .fiber_params import resolve_conformal_fiber_process_params
     from .surface_field import has_nonzero_surface_curvature, height_field_from_spec
 
     spec = load_conformal_lattice_spec(json.dumps(config).encode("utf-8"))
@@ -149,9 +182,17 @@ def _compute_fast_estimate(config, *, fiber_enabled, core, core_explicit):
     resin = core.resin
     fiber = core.fiber
     resin_line_width = float(spec.manufacturing.get("nominal_bead_width_mm", RESIN_FIXED_BEAD_WIDTH_MM))
-    fiber_h = float(fiber.layer_height_mm) if fiber_enabled else 0.0
-    fiber_w = float(getattr(fiber, "line_width_mm", DEFAULT_FIBER_LINE_WIDTH_MM))
-    fiber_d = float(getattr(fiber, "filament_diameter_mm", DEFAULT_FIBER_FILAMENT_DIAMETER_MM))
+    resolved_fiber = resolve_conformal_fiber_process_params(
+        spec,
+        core_params=core,
+        fiber_deposited_width_mm=fiber_line_width_mm,
+        fiber_filament_diameter_mm=fiber_filament_diameter_mm,
+    )
+    fiber_h = float(resolved_fiber.fiber_layer_height_mm) if fiber_enabled else 0.0
+    fiber_w = float(resolved_fiber.fiber_deposited_width_mm)
+    fiber_d = float(resolved_fiber.fiber_filament_diameter_mm)
+    coast_distance_mm = max(0.0, float(getattr(resin, "coast_distance_mm", 0.0)))
+    layer_last_coast_distance_mm = _resolve_layer_last_coast_distance_mm(core)
     dyn_config = DynamicResinExtrusionConfig(
         nominal_resin_layer_height_mm=float(resin.layer_height_mm),
         nominal_resin_line_width_mm=resin_line_width,
@@ -169,12 +210,37 @@ def _compute_fast_estimate(config, *, fiber_enabled, core, core_explicit):
     seam_offset_mm = float(
         spec.lattice.get("resin_staggered_seam_offset_mm", DEFAULT_RESIN_STAGGERED_SEAM_OFFSET_MM)
     )
+    fiber_corner_smoothing = bool(spec.lattice.get("fiber_corner_smoothing_enabled", False))
     sampled_courses_xy = tuple(
         subdivide_polyline_xy(xy, DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM)
         if should_subdivide
         else np.asarray(xy, dtype=np.float64)
         for xy in plan.paths_xy
     )
+    if fiber_enabled and valid_fiber_layers and fiber_corner_smoothing:
+        resolved_smooth = resolve_fiber_corner_smoothing_params(
+            spec,
+            fiber_deposited_width_mm=fiber_w,
+        )
+        smoothed_fiber_plan = build_fiber_smoothed_course_plan(
+            plan,
+            horizontal_outward_offset_mm=float(resolved_smooth["horizontal_outward_offset_mm"]),
+            diagonal_outward_offset_mm=float(resolved_smooth["diagonal_outward_offset_mm"]),
+            corner_radius_mm=float(resolved_smooth["corner_radius_mm"]),
+            min_bending_radius_mm=float(resolved_smooth["min_bending_radius_mm"]),
+            fiber_deposited_width_mm=float(resolved_smooth["fiber_deposited_width_mm"]),
+            fiber_pair_clearance_mm=float(resolved_smooth["fiber_pair_clearance_mm"]),
+            nominal_tow_width_mm=resin_line_width,
+            compute_band_diagnostics=False,
+        )
+        sampled_fiber_courses_xy = tuple(
+            subdivide_polyline_xy(xy, DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM)
+            if should_subdivide
+            else np.asarray(xy, dtype=np.float64)
+            for xy in smoothed_fiber_plan.paths_xy
+        )
+    else:
+        sampled_fiber_courses_xy = sampled_courses_xy
     perim_xy = _perimeter_xy(spec, should_subdivide)
 
     def _embed_surface_xyz_and_normals(xy: np.ndarray, a_val: float, bz_val: float) -> tuple[np.ndarray, np.ndarray]:
@@ -191,8 +257,12 @@ def _compute_fast_estimate(config, *, fiber_enabled, core, core_explicit):
 
     resin_length_mm = 0.0
     resin_feed_mm = 0.0
+    resin_coasting_removed_mm = 0.0
+    resin_path_count = 0
+    layer_last_paths: list[dict[str, object]] = []
     fiber_length_mm = 0.0
-    prev_fiber_paths: list[np.ndarray] | None = None
+    fiber_path_count = 0
+    prev_fiber_paths: list[np.ndarray] = []
     for index in range(layer_count):
         a = float(alpha[index])
         bz = float(base_z[index])
@@ -232,24 +302,49 @@ def _compute_fast_estimate(config, *, fiber_enabled, core, core_explicit):
             prev_fiber_paths=prev_fiber_paths,
             segment_width_scales_per_path=layer_resin_scales,
         )
-        for pts_r, prof_r in zip(layer_resin_paths, profiles):
+        n_layer_paths = len(layer_resin_paths)
+        for p_idx, (pts_r, prof_r) in enumerate(zip(layer_resin_paths, profiles)):
             resin_length_mm += _polyline_length_mm(pts_r)
             resin_feed_mm += float(prof_r[-1] - prof_r[0])
+            active_coast = (
+                layer_last_coast_distance_mm
+                if p_idx == n_layer_paths - 1
+                else coast_distance_mm
+            )
+            removed_i = _segment_coasting_removed_e(pts_r, prof_r, active_coast)
+            resin_coasting_removed_mm += removed_i
+            if p_idx == n_layer_paths - 1 and len(pts_r) >= 2:
+                layer_last_paths.append(
+                    {
+                        "layer_index": int(index),
+                        "path_idx": int(p_idx),
+                        "role": str(layer_resin_roles[p_idx]),
+                        "start_xy": [float(pts_r[0, 0]), float(pts_r[0, 1])],
+                        "end_xy": [float(pts_r[-1, 0]), float(pts_r[-1, 1])],
+                        "length_mm": float(_polyline_length_mm(pts_r)),
+                        "coast_distance_mm": float(active_coast),
+                        "tail_e_removed_mm": float(removed_i),
+                    }
+                )
+            resin_path_count += 1
 
         # Embed normal-offset fiber paths for this layer so both fiber arc
         # length and next layer's spatial fiber-volume deduction match Core exactly.
         if fiber_enabled and index in valid_fiber_set:
             curr_fiber_paths: list[np.ndarray] = []
-            for xy in sampled_courses_xy:
+            for xy in sampled_fiber_courses_xy:
                 base_xyz, norms = _embed_surface_xyz_and_normals(xy, a, bz)
                 fiber_xyz = base_xyz + fiber_h * norms
                 curr_fiber_paths.append(fiber_xyz)
                 fiber_length_mm += _polyline_length_mm(fiber_xyz)
+                fiber_path_count += 1
             prev_fiber_paths = curr_fiber_paths
         else:
-            prev_fiber_paths = None
+            prev_fiber_paths = []
 
     resin_volume_mm3 = resin_feed_mm * RESIN_FILAMENT_AREA_MM2
+    resin_effective_feed_mm = max(0.0, resin_feed_mm - resin_coasting_removed_mm)
+    resin_effective_volume_mm3 = resin_effective_feed_mm * RESIN_FILAMENT_AREA_MM2
     fiber_feed_mm = fiber_length_mm * float(fiber.e_per_mm())
 
     return {
@@ -257,14 +352,20 @@ def _compute_fast_estimate(config, *, fiber_enabled, core, core_explicit):
             "path_length_mm": resin_length_mm,
             "volume_mm3": resin_volume_mm3,
             "feed_mm": resin_feed_mm,
+            "source_feed_mm": resin_feed_mm,
+            "coasting_removed_feed_mm": resin_coasting_removed_mm,
+            "effective_print_feed_mm": resin_effective_feed_mm,
+            "source_coasting_feed_mm": resin_effective_feed_mm,
+            "effective_print_volume_mm3": resin_effective_volume_mm3,
+            "source_coasting_volume_mm3": resin_effective_volume_mm3,
             "layer_count": layer_count,
-            "path_count": 0,
+            "path_count": resin_path_count,
         },
         "F": {
             "path_length_mm": fiber_length_mm,
             "feed_mm": fiber_feed_mm,
             "layer_count": len(valid_fiber_layers) if fiber_enabled else 0,
-            "path_count": 0,
+            "path_count": fiber_path_count,
         },
         "basis": "dynamic_local_layer_thickness_curvature_and_prepreg_volume_v3",
         "resin_e_per_mm": float(resin.e_per_mm()),
@@ -273,7 +374,22 @@ def _compute_fast_estimate(config, *, fiber_enabled, core, core_explicit):
         "fiber_layer_height_mm": float(fiber.layer_height_mm),
         "fiber_filament_diameter_mm": fiber_d,
         "fiber_line_width_mm": fiber_w,
+        "resolved_fiber_process_params": resolved_fiber.to_report_dict(),
         "resin_extrusion_scale": float(resin.extrusion_scale),
+        "resin_coast_distance_mm": coast_distance_mm,
+        "resin_layer_last_coast_distance_mm": layer_last_coast_distance_mm,
+        "coasting_audit": {
+            "coast_distance_mm": coast_distance_mm,
+            "layer_last_coast_distance_mm": layer_last_coast_distance_mm,
+            "removed_feed_mm": resin_coasting_removed_mm,
+            "removed_volume_mm3": resin_coasting_removed_mm * RESIN_FILAMENT_AREA_MM2,
+            "prime_length_mm": float(getattr(resin, "prime_length_mm", 0.0)),
+            "retract_length_mm": float(getattr(resin, "retract_length_mm", 0.0)),
+            "layer_start_prime_mm": getattr(resin, "layer_start_prime_mm", None),
+            "layer_end_retract_mm": getattr(resin, "layer_end_retract_mm", None),
+            "layer_last_paths": layer_last_paths,
+            "includes_min_travel_order": False,
+        },
         "bead_width_mm": resin_line_width,
         "filament_diameter_mm": RESIN_FILAMENT_DIAMETER_MM,
         "design_kind": "planar" if is_planar else "conformal",
@@ -285,17 +401,40 @@ def _compute_fast_estimate(config, *, fiber_enabled, core, core_explicit):
     }
 
 
-def estimate_material(config, *, fiber_enabled=True, core_params=None, brim_params=None, include_auxiliary=False, exact=False):
-    from ..ui_server import _load_core_print_params
+def estimate_material(
+    config,
+    *,
+    fiber_enabled=True,
+    core_params=None,
+    brim_params=None,
+    include_auxiliary=False,
+    exact=False,
+    fiber_line_width_mm: float | None = None,
+    fiber_filament_diameter_mm: float | None = None,
+):
+    from ..ui_server import _load_core_print_params, _load_prusa_params
     core_explicit = core_params is not None
     core = core_params if core_explicit else _load_core_print_params()
     core_sha = hashlib.sha256(repr(core).encode()).hexdigest()
+    # Resolve actual saved brim configuration BEFORE computing the cache key
+    # so on-disk Brim updates never return a stale cached auxiliary result.
+    resolved_brim_params = brim_params
+    if exact and include_auxiliary and resolved_brim_params is None:
+        resolved_brim_params = _load_prusa_params()
+    brim_key = (
+        json.dumps(resolved_brim_params, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        if resolved_brim_params is not None
+        else None
+    )
     cache_key = (
         json.dumps(config, sort_keys=True, ensure_ascii=False, separators=(",", ":")),
         bool(fiber_enabled),
         core_sha,
         bool(exact),
         bool(include_auxiliary),
+        brim_key,
+        None if fiber_line_width_mm is None else float(fiber_line_width_mm),
+        None if fiber_filament_diameter_mm is None else float(fiber_filament_diameter_mm),
     )
     with _estimate_cache_lock:
         cached = _estimate_cache.get(cache_key)
@@ -304,12 +443,23 @@ def estimate_material(config, *, fiber_enabled=True, core_params=None, brim_para
 
     if exact:
         result = _compute_exact_estimate(
-            config, fiber_enabled=fiber_enabled, core=core, core_explicit=core_explicit,
-            brim_params=brim_params, include_auxiliary=include_auxiliary,
+            config,
+            fiber_enabled=fiber_enabled,
+            core=core,
+            core_explicit=core_explicit,
+            brim_params=resolved_brim_params,
+            include_auxiliary=include_auxiliary,
+            fiber_line_width_mm=fiber_line_width_mm,
+            fiber_filament_diameter_mm=fiber_filament_diameter_mm,
         )
     else:
         result = _compute_fast_estimate(
-            config, fiber_enabled=fiber_enabled, core=core, core_explicit=core_explicit,
+            config,
+            fiber_enabled=fiber_enabled,
+            core=core,
+            core_explicit=core_explicit,
+            fiber_line_width_mm=fiber_line_width_mm,
+            fiber_filament_diameter_mm=fiber_filament_diameter_mm,
         )
     with _estimate_cache_lock:
         if len(_estimate_cache) >= _ESTIMATE_CACHE_LIMIT:
@@ -318,23 +468,48 @@ def estimate_material(config, *, fiber_enabled=True, core_params=None, brim_para
     return result
 
 
-def _compute_exact_estimate(config, *, fiber_enabled, core, core_explicit, brim_params, include_auxiliary):
+def _compute_exact_estimate(
+    config,
+    *,
+    fiber_enabled,
+    core,
+    core_explicit,
+    brim_params,
+    include_auxiliary,
+    fiber_line_width_mm: float | None = None,
+    fiber_filament_diameter_mm: float | None = None,
+):
     """Authoritative-source estimate with course ordering and Core fitting.
 
     Kept for calibration/comparison only. The UI fast path does not call this.
     """
     from .contracts import load_conformal_lattice_spec
+    from .fiber_params import resolve_conformal_fiber_process_params
     from .material_source import prepare_material_source
     from ..ui_server import _core_print_params_path, _load_prusa_params
     from .brim import ConformalBrimSettings, apply_conformal_brim
 
     spec = load_conformal_lattice_spec(json.dumps(config).encode("utf-8"))
     is_planar = spec.source_provider == "planar"
-    job, run, _, _ = prepare_material_source(
-        spec, core, {"conformal_fiber_enabled": [str(fiber_enabled).lower()]},
+    resolved_fiber = resolve_conformal_fiber_process_params(
+        spec,
+        core_params=core,
+        fiber_deposited_width_mm=fiber_line_width_mm,
+        fiber_filament_diameter_mm=fiber_filament_diameter_mm,
     )
-    coast_distance_mm = float(getattr(core.resin, "coast_distance_mm", 0.0))
-    result = _measure_source(job, coast_distance_mm)
+    source_params: dict[str, list[str]] = {"conformal_fiber_enabled": [str(fiber_enabled).lower()]}
+    if fiber_line_width_mm is not None:
+        source_params["conformal_fiber_line_width_mm"] = [str(float(fiber_line_width_mm))]
+    if fiber_filament_diameter_mm is not None:
+        source_params["conformal_fiber_filament_diameter_mm"] = [str(float(fiber_filament_diameter_mm))]
+    job, run, _, _ = prepare_material_source(spec, core, source_params)
+    coast_distance_mm = max(0.0, float(getattr(core.resin, "coast_distance_mm", 0.0)))
+    layer_last_coast_distance_mm = _resolve_layer_last_coast_distance_mm(core)
+    result = _measure_source(
+        job,
+        coast_distance_mm,
+        layer_last_coast_distance_mm=layer_last_coast_distance_mm,
+    )
     if include_auxiliary:
         saved = _load_prusa_params() if brim_params is None else brim_params
         brim = apply_conformal_brim(job, ConformalBrimSettings(
@@ -345,7 +520,11 @@ def _compute_exact_estimate(config, *, fiber_enabled, core, core_explicit, brim_
             one_stroke=saved.get("prusa_brim_one_stroke", False) is True,
             line_width_mm=2.0,
         ))
-        with_brim = _measure_source(job, coast_distance_mm)
+        with_brim = _measure_source(
+            job,
+            coast_distance_mm,
+            layer_last_coast_distance_mm=layer_last_coast_distance_mm,
+        )
         brim_volume = with_brim["R"]["volume_mm3"] - result["R"]["volume_mm3"]
         primeline_volume = (core.primeline_length_mm * core.resin.e_per_mm() * RESIN_FILAMENT_AREA_MM2
                            if core.primeline_enabled else 0.0)
@@ -360,7 +539,23 @@ def _compute_exact_estimate(config, *, fiber_enabled, core, core_explicit, brim_
         design_label="平面件" if is_planar else "曲面件",
         resin_e_per_mm=core.resin.e_per_mm(),
         fiber_e_per_mm=core.fiber.e_per_mm(),
+        fiber_line_width_mm=float(resolved_fiber.fiber_deposited_width_mm),
+        fiber_filament_diameter_mm=float(resolved_fiber.fiber_filament_diameter_mm),
+        resolved_fiber_process_params=resolved_fiber.to_report_dict(),
         resin_coast_distance_mm=coast_distance_mm,
+        resin_layer_last_coast_distance_mm=layer_last_coast_distance_mm,
+        coasting_audit={
+            "coast_distance_mm": coast_distance_mm,
+            "layer_last_coast_distance_mm": layer_last_coast_distance_mm,
+            "removed_feed_mm": result["R"]["coasting_removed_feed_mm"],
+            "removed_volume_mm3": result["R"]["coasting_removed_feed_mm"] * RESIN_FILAMENT_AREA_MM2,
+            "prime_length_mm": float(getattr(core.resin, "prime_length_mm", 0.0)),
+            "retract_length_mm": float(getattr(core.resin, "retract_length_mm", 0.0)),
+            "layer_start_prime_mm": getattr(core.resin, "layer_start_prime_mm", None),
+            "layer_end_retract_mm": getattr(core.resin, "layer_end_retract_mm", None),
+            "layer_last_paths": result["R"].get("layer_last_paths", []),
+            "includes_min_travel_order": True,
+        },
         filament_diameter_mm=1.75,
         physical_stack_plan=run.layer_embedding.report.get("physical_stack_plan", {}),
         exclusions=["brim", "primeline", "stationary priming", "retraction", "cut waste"],
@@ -368,21 +563,41 @@ def _compute_exact_estimate(config, *, fiber_enabled, core, core_explicit, brim_
     return result
 
 
-def _measure_source(job, coast_distance_mm=0.0):
+def _measure_source(job, coast_distance_mm=0.0, *, layer_last_coast_distance_mm=None):
     coast = float(coast_distance_mm)
     if not math.isfinite(coast) or coast < 0:
         raise ValueError("coast distance must be finite and nonnegative")
+    if layer_last_coast_distance_mm is None:
+        last_coast = coast
+    else:
+        last_coast = float(layer_last_coast_distance_mm)
+        if not math.isfinite(last_coast) or last_coast < 0:
+            raise ValueError("layer_last_coast_distance_mm must be finite and nonnegative")
+    resin_roles_map = (job.meta.get("path_roles") or {}).get("R", {}) if isinstance(job.meta, dict) else {}
     totals = {}
     for material in ("R", "F"):
         length = feed = removed = 0.0
         count = 0
         layers = set()
+        layer_last_paths: list[dict[str, object]] = []
         for group in job.material_paths:
             if group.material != material:
                 continue
             if group.extrusion is None or len(group.extrusion) != len(group.paths):
                 raise ValueError("material accounting requires authoritative E profiles")
-            for path, profile in zip(group.paths, group.extrusion):
+            roles = resin_roles_map.get(str(group.layer_index)) if material == "R" else None
+            valid_indices = [
+                idx for idx, profile in enumerate(group.extrusion)
+                if len(np.asarray(profile, dtype=float)) >= 2
+            ]
+            last_non_brim_idx = None
+            if material == "R" and valid_indices:
+                for idx in reversed(valid_indices):
+                    role_name = roles[idx] if isinstance(roles, list) and idx < len(roles) else ""
+                    if role_name != "brim":
+                        last_non_brim_idx = idx
+                        break
+            for idx, (path, profile) in enumerate(zip(group.paths, group.extrusion)):
                 xyz = np.asarray(path, dtype=float)[:, :3]
                 e = np.asarray(profile, dtype=float)
                 if len(xyz) != len(e) or not np.isfinite(xyz).all() or not np.isfinite(e).all():
@@ -395,14 +610,42 @@ def _measure_source(job, coast_distance_mm=0.0):
                 path_length = float(distance[-1])
                 length += path_length
                 feed += float(e[-1] - e[0])
-                if material == "R" and coast > 0 and path_length > 2 * coast:
-                    removed += float(e[-1] - np.interp(path_length - coast, distance, e))
+                if material == "R":
+                    role_name = roles[idx] if isinstance(roles, list) and idx < len(roles) else ""
+                    if role_name != "brim":
+                        active_coast = last_coast if idx == last_non_brim_idx else coast
+                        removed_i = 0.0
+                        if active_coast > 0 and path_length > 2 * active_coast:
+                            removed_i = float(e[-1] - np.interp(path_length - active_coast, distance, e))
+                            removed += removed_i
+                        if idx == last_non_brim_idx:
+                            layer_last_paths.append(
+                                {
+                                    "layer_index": int(group.layer_index),
+                                    "path_idx": int(idx),
+                                    "role": str(role_name),
+                                    "start_xy": [float(xyz[0, 0]), float(xyz[0, 1])],
+                                    "end_xy": [float(xyz[-1, 0]), float(xyz[-1, 1])],
+                                    "length_mm": path_length,
+                                    "coast_distance_mm": float(active_coast),
+                                    "tail_e_removed_mm": removed_i,
+                                }
+                            )
                 count += 1
                 layers.add(group.layer_index)
-        totals[material] = dict(path_length_mm=length, feed_mm=feed,
-                                source_coasting_feed_mm=feed - removed,
-                                coasting_removed_feed_mm=removed,
-                                path_count=count, layer_count=len(layers))
+        eff_feed = feed - removed
+        totals[material] = dict(
+            path_length_mm=length,
+            feed_mm=feed,
+            source_feed_mm=feed,
+            effective_print_feed_mm=eff_feed,
+            source_coasting_feed_mm=eff_feed,
+            coasting_removed_feed_mm=removed,
+            path_count=count,
+            layer_count=len(layers),
+            **({"layer_last_paths": layer_last_paths} if material == "R" else {}),
+        )
     totals["R"]["volume_mm3"] = totals["R"]["feed_mm"] * RESIN_FILAMENT_AREA_MM2
+    totals["R"]["effective_print_volume_mm3"] = totals["R"]["effective_print_feed_mm"] * RESIN_FILAMENT_AREA_MM2
     totals["R"]["source_coasting_volume_mm3"] = totals["R"]["source_coasting_feed_mm"] * RESIN_FILAMENT_AREA_MM2
     return totals

@@ -17,8 +17,18 @@ def prepare_material_source(spec, core_params, params=None, *, progress=None, ph
     bead_area = 2.0 * layer_height * float(resin.extrusion_scale)
     if bead_area <= 0.0:
         raise ValueError("当前 Core 树脂挤出倍率必须为正数")
+    from .fiber_params import resolve_conformal_fiber_process_params
     from .path_bridge import ExtrusionVolumeModel
     from .pipeline import run_conformal_lattice_pipeline
+
+    resolved_fiber = resolve_conformal_fiber_process_params(
+        spec,
+        core_params=core_params,
+        runtime_params=params,
+    )
+    fiber_line_width_mm = resolved_fiber.fiber_deposited_width_mm
+    fiber_filament_diameter_mm = resolved_fiber.fiber_filament_diameter_mm
+    fiber_layer_height_mm = resolved_fiber.fiber_layer_height_mm
 
     if progress is not None:
         progress(
@@ -44,10 +54,12 @@ def prepare_material_source(spec, core_params, params=None, *, progress=None, ph
         # keeping it out of this request lets the prepared one-stroke
         # conformal paths proceed directly to Core.
         validate_fill_ratio=False,
-        fiber_layer_height_mm=float(core_params.fiber.layer_height_mm),
+        fiber_layer_height_mm=fiber_layer_height_mm,
+        fiber_deposited_width_mm=fiber_line_width_mm,
         # Plan resin layers independently of fiber. Fiber interfaces are
         # selected on that grid and get a local Z lift afterward.
         plan_for_continuous_fiber=conformal_fiber_enabled,
+        include_fiber_courses=conformal_fiber_enabled,
     )
     if run.path_graph is None:
         raise RuntimeError("共形蜂窝路径桥接未生成一笔画路径")
@@ -97,23 +109,9 @@ def prepare_material_source(spec, core_params, params=None, *, progress=None, ph
     # physical stack contract alongside it so the final UI report does not
     # mistake the last centre-line Z for the printed part extent.
     conformal_source_job.meta["physical_stack_plan"] = dict(stack_plan)
+    conformal_source_job.meta["resolved_fiber_process_params"] = resolved_fiber.to_report_dict()
     planned_fiber_layers = tuple(int(value) for value in stack_plan.get("fiber_layer_indices", []))
     resin_z_preplanned_for_fiber = bool(stack_plan.get("resin_z_preplanned_for_fiber", False))
-    from .dynamic_extrusion import (
-        DEFAULT_FIBER_FILAMENT_DIAMETER_MM,
-        DEFAULT_FIBER_LINE_WIDTH_MM,
-    )
-
-    fiber_line_width_mm = _float_param(
-        params,
-        "conformal_fiber_line_width_mm",
-        float(getattr(core_params.fiber, "line_width_mm", DEFAULT_FIBER_LINE_WIDTH_MM)),
-    )
-    fiber_filament_diameter_mm = _float_param(
-        params,
-        "conformal_fiber_filament_diameter_mm",
-        float(getattr(core_params.fiber, "filament_diameter_mm", DEFAULT_FIBER_FILAMENT_DIAMETER_MM)),
-    )
     conformal_min_travel = _bool_param(params, "conformal_min_travel", True)
     initial_start_xy: tuple[float, float] | None = None
     if conformal_min_travel and bool(getattr(core_params, "primeline_enabled", False)) and spec.part:
@@ -128,12 +126,20 @@ def prepare_material_source(spec, core_params, params=None, *, progress=None, ph
         shift_x = float(getattr(core_params, "start_x_mm", 0.0)) - part_cx
         shift_y = float(getattr(core_params, "start_y_mm", 0.0)) - part_cy
         initial_start_xy = (pl_end_x - shift_x, pl_end_y - shift_y)
+    fiber_courses = run.fiber_course_paths_by_layer or run.continuous_course_paths_by_layer
+    resin_courses = run.resin_course_paths_by_layer or run.continuous_course_paths_by_layer
+    fiber_smoothing_report = (
+        run.fiber_smoothed_course_plan.to_report_dict()
+        if run.fiber_smoothed_course_plan is not None
+        else None
+    )
     fiber_reinforcement = apply_continuous_course_fiber_strategy(
         source_job=conformal_source_job,
         graph=run.path_graph,
-        course_paths_by_layer=run.continuous_course_paths_by_layer,
-        resin_course_paths_by_layer=run.resin_course_paths_by_layer or None,
+        course_paths_by_layer=fiber_courses,
+        resin_course_paths_by_layer=resin_courses,
         resin_course_segment_width_scales_by_layer=run.resin_course_segment_width_scales_by_layer or None,
+        fiber_corner_smoothing_report=fiber_smoothing_report,
         settings=ContinuousCourseFiberSettings(
             enabled=conformal_fiber_enabled,
             first_after_resin_layer_physical=first_fiber_interface,
@@ -147,7 +153,7 @@ def prepare_material_source(spec, core_params, params=None, *, progress=None, ph
             min_travel=conformal_min_travel,
             initial_start_xy=initial_start_xy,
         ),
-        fiber_layer_height_mm=float(core_params.fiber.layer_height_mm),
+        fiber_layer_height_mm=fiber_layer_height_mm,
         fiber_e_per_mm=float(core_params.fiber.e_per_mm()),
     )
     return conformal_source_job, run, brim_report, fiber_reinforcement

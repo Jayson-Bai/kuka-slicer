@@ -40,20 +40,20 @@ def test_eight_mm_target_reaches_core_for_all_four_groups(tmp_path, curved, fibe
          "conformal_fiber_enabled": [str(fiber).lower()]},
         {"conformal_spec": ("target_8mm.json", json.dumps(config).encode("utf-8"))},
     ))
-    expected_count, expected_height = (14, 8.2) if fiber else (16, 8.0)
+    expected_count, expected_height = (16, 8.0)
     assert result["layers"] == expected_count
     plan = result["height_plan"]
     assert plan["target_final_height_mm"] == 8
     assert plan["planned_final_height_mm"] == pytest.approx(expected_height)
     assert plan["height_error_mm"] == pytest.approx(expected_height - 8)
-    assert plan["fiber_layer_count"] == (12 if fiber else 0)
+    assert plan["fiber_layer_count"] == (14 if fiber else 0)
     assert result["nominal_final_height_mm"] == pytest.approx(expected_height)
     filename = "conformal_lattice_core.npz" if curved else "planar_honeycomb_core.npz"
     directory = tmp_path / result["download_url"].split("/")[-2]
     with np.load(directory / filename, allow_pickle=False) as output:
         resin_print = (output["event_flag"] == 0) & (output["tool_id"] == 2) & (output["move_type"] == 1)
-        # Core stores bead centres. The top extent adds half a resin layer.
-        assert float(output["z"][resin_print].max()) + 0.25 == pytest.approx(expected_height, abs=2e-3)
+        # Core uses nozzle-exit/top-surface datum (first layer = layer_height_mm).
+        assert float(output["z"][resin_print].max()) == pytest.approx(expected_height, abs=2e-3)
 
 
 @pytest.mark.parametrize("curved", [False, True])
@@ -62,24 +62,25 @@ def test_resin_rounding_uses_complete_layers_and_lower_ties(curved, target, coun
     spec = load_conformal_lattice_spec(config_for(curved, target))
     actual, z, plan = _physical_layer_schedule(spec, None, physical_layer_height_mm=.5)
     assert actual == count
+    assert z[0] == pytest.approx(.5)
     assert np.diff(z) == pytest.approx([.5] * (count - 1))
-    assert z[-1] + .25 == pytest.approx(count * .5)
+    assert z[-1] == pytest.approx(count * .5)
     assert plan["planned_final_height_mm"] == count * .5
 
 
 @pytest.mark.parametrize("curved", [False, True])
 def test_fiber_ties_and_active_preset_replanning(curved):
+    # Fiber is embedded inside resin and never adds to the resin layer Z stack.
     spec = load_conformal_lattice_spec(config_for(curved, 7.9))
     count, _, plan = _physical_layer_schedule(spec, None, physical_layer_height_mm=.5,
         fiber_layer_height_mm=.1, plan_for_continuous_fiber=True)
-    # 13*.5+11*.1=7.6 and 14*.5+12*.1=8.2 are equally distant.
-    assert count == 13
-    assert plan["planned_final_height_mm"] == pytest.approx(7.6)
+    assert count == 16
+    assert plan["planned_final_height_mm"] == pytest.approx(8.0)
     spec = load_conformal_lattice_spec(config_for(curved))
     count, _, plan = _physical_layer_schedule(spec, None, physical_layer_height_mm=.4,
         fiber_layer_height_mm=.1, plan_for_continuous_fiber=True)
-    assert count == 16
-    assert plan["planned_final_height_mm"] == pytest.approx(7.8)
+    assert count == 20
+    assert plan["planned_final_height_mm"] == pytest.approx(8.0)
 
 
 def test_nonintegral_target_preview_has_no_partial_top_layer():
@@ -89,4 +90,4 @@ def test_nonintegral_target_preview_has_no_partial_top_layer():
     assert stack["target_final_height_mm"] == 8.25
     assert stack["final_height_mm"] == 8
     assert len(stack["layers"]) == 16
-    assert stack["layers"][-1]["base_z_mm"] == pytest.approx(7.75)
+    assert stack["layers"][-1]["base_z_mm"] == pytest.approx(8.0)

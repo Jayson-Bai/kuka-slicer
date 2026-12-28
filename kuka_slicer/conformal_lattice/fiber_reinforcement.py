@@ -398,6 +398,7 @@ def apply_continuous_course_fiber_strategy(
     fiber_e_per_mm: float,
     resin_course_paths_by_layer: tuple[tuple[tuple[np.ndarray, np.ndarray], ...], ...] | None = None,
     resin_course_segment_width_scales_by_layer: tuple[tuple[np.ndarray, ...], ...] | None = None,
+    fiber_corner_smoothing_report: Mapping[str, object] | None = None,
 ) -> FiberReinforcementResult:
     """Replace legacy honeycomb walls with the preview's continuous courses.
 
@@ -459,6 +460,17 @@ def apply_continuous_course_fiber_strategy(
                 fiber_layer_height_mm=0.0,
                 settings=settings,
             )
+            core_processing = source_job.meta.get("core_processing")
+            core_processing = dict(core_processing) if isinstance(core_processing, dict) else {}
+            core_processing.update(
+                {
+                    "source_e_profile_mode": "piecewise_preserve_v1",
+                    "zero_e_connector_semantics": "print_context_constant_e",
+                    "required_core_capabilities": ["resin_coasting"],
+                    "recommended_runtime_workflow": "offline_core_4ms_base_npz_then_upper_local_injector",
+                }
+            )
+            source_job.meta["core_processing"] = core_processing
             height = _height_guided_final_height(source_job)
             return FiberReinforcementResult(
                 enabled=False,
@@ -692,6 +704,35 @@ def apply_continuous_course_fiber_strategy(
                 if fiber_index:
                     records.append({"kind": "fiber_travel", "index": fiber_travel_indexes[str(layer_index)][fiber_index - 1]})
                 records.append({"kind": "fiber_deposit", "index": fiber_index})
+    continuous_roles = source_job.meta.get("continuous_deposition_roles")
+    if isinstance(continuous_roles, dict):
+        # Always route conformal honeycomb continuous-fiber courses through
+        # Core's shape-preserving FIBER_PRINT POLYLINE sampler (independent of
+        # whether Plan A corner smoothing is enabled), so smoothed and baseline
+        # raw-polyline runs share identical Core interpolation semantics.
+        continuous_roles = dict(continuous_roles)
+        continuous_roles["F"] = []
+        source_job.meta["continuous_deposition_roles"] = continuous_roles
+    core_processing = source_job.meta.get("core_processing")
+    if isinstance(core_processing, dict):
+        core_processing = dict(core_processing)
+    else:
+        core_processing = {}
+    core_processing.update(
+        {
+            "source_e_profile_mode": "piecewise_preserve_v1",
+            "zero_e_connector_semantics": "print_context_constant_e",
+            "fiber_geometry_policy": "preserve_polyline",
+            "required_core_capabilities": [
+                "fiber_preserve_polyline",
+                "fiber_corner_slowdown",
+                "resin_coasting",
+                "fiber_lead_in_feed",
+            ],
+            "recommended_runtime_workflow": "offline_core_4ms_base_npz_then_upper_local_injector",
+        }
+    )
+    source_job.meta["core_processing"] = core_processing
     source_job.meta["fiber_reinforcement"] = {
         "enabled": True,
         "mode": "continuous_course_network_v1",
@@ -700,8 +741,14 @@ def apply_continuous_course_fiber_strategy(
         "active_resin_layer_indices": list(selected_layers),
         "fiber_surface_normal_offset": True,
         "fiber_extrusion_basis": "true_surface_normal_offset_3d_arc_length",
+        "core_geometry_policy": "preserve_polyline",
         "course_semantics": "every rectangle-clipped continuous-course fragment is an independent resin/F path with normal Core travel/cut boundaries",
         "planar_skeleton_then_surface_embedding": True,
+        **(
+            {"corner_smoothing": dict(fiber_corner_smoothing_report)}
+            if fiber_corner_smoothing_report is not None
+            else {}
+        ),
     }
     final_height = _height_guided_final_height(source_job)
     nominal_resin_height = final_height
@@ -734,6 +781,11 @@ def apply_continuous_course_fiber_strategy(
         "course_semantics": "every rectangle-clipped continuous-course fragment is an independent resin/F path with normal Core travel/cut boundaries",
         "resin_path_strategy": "preview_continuous_courses_then_conformal_embedding",
         "planar_skeleton_then_surface_embedding": True,
+        **(
+            {"fiber_corner_smoothing": dict(fiber_corner_smoothing_report)}
+            if fiber_corner_smoothing_report is not None
+            else {}
+        ),
     }
     return FiberReinforcementResult(
         enabled=True,
@@ -1945,7 +1997,7 @@ def _apply_dynamic_resin_extrusion_for_graph(
         step = (
             float(np.median(np.diff([layer_medians[i] for i in sorted_layers])))
             if len(sorted_layers) > 1
-            else float(layer_medians[sorted_layers[0]] * 2.0)
+            else float(layer_medians[sorted_layers[0]])
         )
         first_z = layer_medians[sorted_layers[0]] - sorted_layers[0] * step
         base_z_by_layer = np.asarray(
@@ -1963,7 +2015,7 @@ def _apply_dynamic_resin_extrusion_for_graph(
         if isinstance(manufacturing, Mapping) and isinstance(manufacturing.get("layer_height_mm"), (int, float)):
             resin_height = float(manufacturing["layer_height_mm"])
     if resin_height is None:
-        resin_height = float(np.median(np.diff(base_z_by_layer))) if len(base_z_by_layer) > 1 else float(base_z_by_layer[0] * 2.0)
+        resin_height = float(np.median(np.diff(base_z_by_layer))) if len(base_z_by_layer) > 1 else float(base_z_by_layer[0])
 
     manufacturing = additional.get("manufacturing") if isinstance(additional, Mapping) else None
     resin_line_width = (

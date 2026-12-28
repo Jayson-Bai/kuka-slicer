@@ -673,19 +673,26 @@ def test_npz_exporter_preserves_varying_collinear_e_rate_and_runtime_4ms_frames(
         # Real conformal dynamic variation must span well beyond constant nominal E/mm.
         assert float(np.percentile(resin_rates, 95)) > float(np.percentile(resin_rates, 5)) * 1.35
 
-        # Check fiber PRINT_FIT frames conserve the exact total fiber feed from source_job.
+        # Check fiber shape-preserving PRINT polyline frames conserve the exact total fiber feed
+        # from source_job (conformal fiber stays POLYLINE even when smoothing is disabled).
         expected_fiber_e = sum(
             float(prof[-1] - prof[0])
             for g in source_job.material_paths
             if g.material == "F"
             for prof in g.extrusion
         )
-        fiber_mask = (rt["event_flag"] == 0) & (rt["tool_id"] == 1) & (rt["move_type"] == 3)
+        fiber_fit_mask = (rt["event_flag"] == 0) & (rt["tool_id"] == 1) & (rt["move_type"] == 3)
+        assert np.count_nonzero(fiber_fit_mask) == 0
+        fiber_mask = (rt["event_flag"] == 0) & (rt["tool_id"] == 1) & (rt["move_type"] == 1)
         assert np.count_nonzero(fiber_mask) > 20
         runtime_fiber_e = 0.0
         for pid in np.unique(rt["path_id"][fiber_mask]):
-            sel = fiber_mask & (rt["path_id"] == pid)
-            ee = rt["e"][sel].astype(np.float64)
+            idx_all = np.flatnonzero(fiber_mask & (rt["path_id"] == pid))
+            # Split at event rows (e.g. post-print RESET_E / CUT anchors sharing path_id)
+            # and inspect the contiguous fiber deposition stroke.
+            gaps = np.flatnonzero(np.diff(idx_all) > 1)
+            stroke_idx = np.split(idx_all, gaps + 1)[0]
+            ee = rt["e"][stroke_idx].astype(np.float64)
             if len(ee) >= 2:
                 de = np.diff(ee)
                 assert np.all(de >= -1e-5)
