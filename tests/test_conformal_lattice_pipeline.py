@@ -368,7 +368,7 @@ def test_rectangular_physical_part_derives_monotonic_layer_centres_and_requires_
         extrusion=ExtrusionVolumeModel(0.2, 0.1),
     )
 
-    assert run.layer_embedding.report["base_z_by_layer_mm"] == pytest.approx([1.0, 3.0, 5.0, 7.0, 9.0])
+    assert run.layer_embedding.report["base_z_by_layer_mm"] == pytest.approx([2.0, 4.0, 6.0, 8.0, 10.0])
     assert run.layer_embedding.report["surface_start_layer"] == 1
     assert run.path_graph is not None
     assert run.path_graph.outer_boundary_paths_xyz is not None

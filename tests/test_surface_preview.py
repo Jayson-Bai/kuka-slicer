@@ -666,8 +666,8 @@ def test_conformal_solid_stack_reuses_the_symmetric_smoothstep_layer_progression
     assert stack["layers"][-1]["alpha"] == pytest.approx(0.0)
     assert stack["layers"][9]["alpha"] == pytest.approx(1.0)
     assert stack["layers"][10]["alpha"] == pytest.approx(1.0)
-    assert stack["layers"][0]["xz_points"][0][1] == pytest.approx(0.5)
-    assert stack["layers"][9]["base_z_mm"] == pytest.approx(4.75)
+    assert stack["layers"][0]["xz_points"][0][1] == pytest.approx(0.75)
+    assert stack["layers"][9]["base_z_mm"] == pytest.approx(5.0)
 
 
 def test_designer_first_nonzero_physical_layer_semantics_map_to_the_legacy_progression_boundary():

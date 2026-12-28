@@ -180,6 +180,53 @@ def load_conformal_lattice_spec(data: bytes | str | Mapping[str, object]) -> Con
         seam_offset = _finite(lattice["resin_staggered_seam_offset_mm"], "lattice.resin_staggered_seam_offset_mm")
         if seam_offset < 0.0 or seam_offset > 0.75:
             raise ValueError("lattice.resin_staggered_seam_offset_mm must be in [0, 0.75]")
+    if "fiber_corner_smoothing_enabled" in lattice:
+        if not isinstance(lattice["fiber_corner_smoothing_enabled"], bool):
+            raise ValueError("lattice.fiber_corner_smoothing_enabled must be a boolean")
+    if "fiber_corner_outward_offset_mm" in lattice:
+        outward_offset = _finite(
+            lattice["fiber_corner_outward_offset_mm"], "lattice.fiber_corner_outward_offset_mm"
+        )
+        if outward_offset < 0.0 or outward_offset > 0.65:
+            raise ValueError("lattice.fiber_corner_outward_offset_mm must be in [0, 0.65]")
+    if "fiber_corner_horizontal_outward_offset_mm" in lattice:
+        h_offset = _finite(
+            lattice["fiber_corner_horizontal_outward_offset_mm"],
+            "lattice.fiber_corner_horizontal_outward_offset_mm",
+        )
+        if h_offset < 0.0 or h_offset > 0.65:
+            raise ValueError("lattice.fiber_corner_horizontal_outward_offset_mm must be in [0, 0.65]")
+    if "fiber_corner_diagonal_outward_offset_mm" in lattice:
+        d_offset = _finite(
+            lattice["fiber_corner_diagonal_outward_offset_mm"],
+            "lattice.fiber_corner_diagonal_outward_offset_mm",
+        )
+        if d_offset < 0.0 or d_offset > 0.65:
+            raise ValueError("lattice.fiber_corner_diagonal_outward_offset_mm must be in [0, 0.65]")
+    dep_width_val = 1.5
+    if "fiber_deposited_width_mm" in lattice:
+        dep_width_val = _finite(lattice["fiber_deposited_width_mm"], "lattice.fiber_deposited_width_mm")
+        if dep_width_val <= 0.1 or dep_width_val > 4.0:
+            raise ValueError("lattice.fiber_deposited_width_mm must be in (0.1, 4.0]")
+    if "fiber_pair_clearance_mm" in lattice:
+        pair_clr = _finite(lattice["fiber_pair_clearance_mm"], "lattice.fiber_pair_clearance_mm")
+        if pair_clr < 0.0 or pair_clr > 2.0:
+            raise ValueError("lattice.fiber_pair_clearance_mm must be in [0, 2.0]")
+    min_bend_r_val = 1.0
+    if "fiber_corner_min_radius_mm" in lattice:
+        min_bend_r_val = _finite(lattice["fiber_corner_min_radius_mm"], "lattice.fiber_corner_min_radius_mm")
+        if min_bend_r_val <= 0.5 * dep_width_val or min_bend_r_val > 8.0:
+            raise ValueError("lattice.fiber_corner_min_radius_mm must be in (0.5 * fiber_deposited_width_mm, 8.0]")
+    if "fiber_corner_radius_mm" in lattice:
+        corner_radius = _finite(lattice["fiber_corner_radius_mm"], "lattice.fiber_corner_radius_mm")
+        smoothing_on = bool(lattice.get("fiber_corner_smoothing_enabled", False))
+        if smoothing_on:
+            if corner_radius <= 0.0 or corner_radius > 8.0:
+                raise ValueError("lattice.fiber_corner_radius_mm must be in (0, 8.0] when smoothing is enabled")
+            if corner_radius < min_bend_r_val - 1e-9:
+                raise ValueError("lattice.fiber_corner_radius_mm must be >= lattice.fiber_corner_min_radius_mm")
+        elif corner_radius < 0.0 or corner_radius > 8.0:
+            raise ValueError("lattice.fiber_corner_radius_mm must be in [0, 8.0]")
     if part:
         bead_count = lattice.get("wall_bead_count")
         if not isinstance(bead_count, int) or isinstance(bead_count, bool) or bead_count < 1:

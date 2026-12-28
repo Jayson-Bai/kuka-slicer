@@ -376,8 +376,8 @@ def _conformal_solid_stack_payload(
     base_z_by_layer: list[float] = []
     accumulated = 0.0
     for thickness in layer_thicknesses:
-        base_z_by_layer.append(accumulated + thickness * 0.5)
         accumulated += thickness
+        base_z_by_layer.append(accumulated)
     y_mm = section_y_mm
     target_displacements = [
         float(surface.height(x_mm, y_mm)) - surface.z_reference_mm
@@ -829,6 +829,45 @@ def _rectangular_lattice_config_payload(
         seam_offset_mm = _query_float(params, "resin_staggered_seam_offset_mm", 0.40, positive=False)
         config["lattice"]["resin_staggered_seam_enabled"] = True  # type: ignore[index]
         config["lattice"]["resin_staggered_seam_offset_mm"] = seam_offset_mm  # type: ignore[index]
+    fiber_corner_smoothing_enabled = _query_bool(params, "fiber_corner_smoothing_enabled", False)
+    if fiber_corner_smoothing_enabled:
+        has_legacy_offset = "fiber_corner_outward_offset_mm" in params
+        legacy_offset_mm = _query_float(params, "fiber_corner_outward_offset_mm", 0.10, positive=False)
+        h_offset_mm = _query_float(
+            params,
+            "fiber_corner_horizontal_outward_offset_mm",
+            legacy_offset_mm if has_legacy_offset else 0.10,
+            positive=False,
+        )
+        d_offset_mm = _query_float(
+            params,
+            "fiber_corner_diagonal_outward_offset_mm",
+            legacy_offset_mm if has_legacy_offset else 0.25,
+            positive=False,
+        )
+        corner_radius_mm = _query_float(params, "fiber_corner_radius_mm", 3.0, positive=True)
+        config["lattice"]["fiber_corner_smoothing_enabled"] = True  # type: ignore[index]
+        config["lattice"]["fiber_corner_outward_offset_mm"] = h_offset_mm  # type: ignore[index]
+        config["lattice"]["fiber_corner_horizontal_outward_offset_mm"] = h_offset_mm  # type: ignore[index]
+        config["lattice"]["fiber_corner_diagonal_outward_offset_mm"] = d_offset_mm  # type: ignore[index]
+        config["lattice"]["fiber_corner_radius_mm"] = corner_radius_mm  # type: ignore[index]
+        if "fiber_corner_min_radius_mm" in params:
+            config["lattice"]["fiber_corner_min_radius_mm"] = _query_float(  # type: ignore[index]
+                params, "fiber_corner_min_radius_mm", 1.0, positive=True
+            )
+    if "fiber_deposited_width_mm" in params or "fiber_line_width_mm" in params:
+        width_key = (
+            "fiber_deposited_width_mm"
+            if "fiber_deposited_width_mm" in params
+            else "fiber_line_width_mm"
+        )
+        config["lattice"]["fiber_deposited_width_mm"] = _query_float(  # type: ignore[index]
+            params, width_key, 1.5, positive=True
+        )
+    if "fiber_pair_clearance_mm" in params:
+        config["lattice"]["fiber_pair_clearance_mm"] = _query_float(  # type: ignore[index]
+            params, "fiber_pair_clearance_mm", 0.10, positive=False
+        )
     if "bending_span_mm" in params:
         config["part"]["bending_fixture"] = {  # type: ignore[index]
             "mode": "symmetric_three_point_y_lines",

@@ -13,8 +13,10 @@ from .contracts import ConformalLatticeSpec, load_conformal_lattice_spec
 from .continuous_course import (
     ContinuousCoursePlan,
     DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM,
+    FiberSmoothedCoursePlan,
     build_continuous_course_plan,
     embed_continuous_course_plan,
+    embed_fiber_smoothed_course_plan,
     embed_resin_staggered_course_plan,
     subdivide_polyline_xy,
 )
@@ -59,6 +61,8 @@ class ConformalLatticeRun:
     continuous_course_paths_by_layer: tuple[tuple[tuple[np.ndarray, np.ndarray], ...], ...]
     resin_course_paths_by_layer: tuple[tuple[tuple[np.ndarray, np.ndarray], ...], ...] = ()
     resin_course_segment_width_scales_by_layer: tuple[tuple[np.ndarray, ...], ...] = ()
+    fiber_smoothed_course_plan: FiberSmoothedCoursePlan | None = None
+    fiber_course_paths_by_layer: tuple[tuple[tuple[np.ndarray, np.ndarray], ...], ...] = ()
 
     def preview_payload(self) -> dict[str, object]:
         """Return Gate 7 diagnostics without changing any generated geometry."""
@@ -163,7 +167,9 @@ def run_conformal_lattice_pipeline(
     logical_layer_count: int | None = None,
     physical_layer_height_mm: float | None = None,
     fiber_layer_height_mm: float | None = None,
+    fiber_deposited_width_mm: float | None = None,
     plan_for_continuous_fiber: bool = False,
+    include_fiber_courses: bool = True,
     resin_only_reference_height_mm: float | None = None,
     extrusion: ExtrusionVolumeModel | None = None,
     validate_fill_ratio: bool = False,
@@ -292,6 +298,30 @@ def run_conformal_lattice_pipeline(
     else:
         resin_course_paths_by_layer = ()
         resin_course_segment_width_scales_by_layer = ()
+    fiber_corner_smoothing = bool(spec.lattice.get("fiber_corner_smoothing_enabled", False))
+    has_planned_fiber_layers = True
+    if plan_for_continuous_fiber and isinstance(physical_stack_plan, Mapping):
+        planned_idx = physical_stack_plan.get("fiber_layer_indices")
+        if isinstance(planned_idx, (list, tuple)) and len(planned_idx) == 0:
+            has_planned_fiber_layers = False
+    if (
+        continuous_course_plan is not None
+        and include_fiber_courses
+        and has_planned_fiber_layers
+        and fiber_corner_smoothing
+    ):
+        fiber_smoothed_course_plan, fiber_course_paths_by_layer = (
+            embed_fiber_smoothed_course_plan(
+                continuous_course_plan,
+                spec,
+                layer_embedding,
+                fiber_deposited_width_mm=fiber_deposited_width_mm,
+                fiber_layer_height_mm=float(fiber_layer_height_mm or 0.0),
+            )
+        )
+    else:
+        fiber_smoothed_course_plan = None
+        fiber_course_paths_by_layer = ()
     target_node_normals = _lattice_node_normals(domain, orientation, geometry)
     layer_tool_normals = _symmetric_tool_normals(target_node_normals, layer_embedding)
     outer_boundary, outer_boundary_tool_normals = (
@@ -326,6 +356,8 @@ def run_conformal_lattice_pipeline(
         continuous_course_paths_by_layer=continuous_course_paths_by_layer,
         resin_course_paths_by_layer=resin_course_paths_by_layer,
         resin_course_segment_width_scales_by_layer=resin_course_segment_width_scales_by_layer,
+        fiber_smoothed_course_plan=fiber_smoothed_course_plan,
+        fiber_course_paths_by_layer=fiber_course_paths_by_layer,
     )
 
 
@@ -734,8 +766,8 @@ def _physical_layer_schedule(
         actual_height = count * nominal_height
         if requested_count is not None and requested_count != count:
             raise ValueError("logical_layer_count must match the height-guided continuous-fiber stack plan")
-        resin_centres = (np.arange(count, dtype=np.float64) + 0.5) * nominal_height
-        return count, resin_centres, {
+        resin_tops = (np.arange(count, dtype=np.float64) + 1.0) * nominal_height
+        return count, resin_tops, {
             "target_final_height_mm": final_height,
             "planned_final_height_mm": actual_height,
             "height_error_mm": actual_height - final_height,
@@ -753,8 +785,8 @@ def _physical_layer_schedule(
     count = nearest_resin_layer_count(final_height, nominal_height)
     if requested_count is not None and requested_count != count:
         raise ValueError("logical_layer_count must match the rectangular part final_height_mm and active physical layer height")
-    centres = (np.arange(count, dtype=np.float64) + 0.5) * nominal_height
-    return count, centres, {
+    tops = (np.arange(count, dtype=np.float64) + 1.0) * nominal_height
+    return count, tops, {
         "target_final_height_mm": final_height,
         "planned_final_height_mm": count * nominal_height,
         "height_error_mm": count * nominal_height - final_height,
