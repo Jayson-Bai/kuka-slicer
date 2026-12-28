@@ -34,6 +34,20 @@ class ResinProcessParams:
     layer_end_retract_mm: float | None = field(default=None, kw_only=True)
     coast_distance_mm: float = field(default=5.0, kw_only=True)
     layer_last_coast_distance_mm: float = field(default=7.0, kw_only=True)
+    # Dedicated water-soluble PVA support overrides (only affect support_pva layers;
+    # ordinary resin/PLA layers keep extrusion_scale and feed_mm_s unchanged).
+    pva_extrusion_scale: float = field(default=1.08, kw_only=True)
+    pva_feed_mm_s: float = field(default=10.0, kw_only=True)
+    pva_corner_slowdown_enabled: bool = field(default=True, kw_only=True)
+    pva_corner_min_speed_ratio: float = field(default=0.35, kw_only=True)
+    # Automatic dense full-layer fiber detection: when a fiber layer densely covers
+    # the entire resin footprint, subsequent resin layers directly above it use
+    # ``dense_fiber_extrusion_scale`` (default 0.8), while first-layer resin is
+    # always preserved at the nominal extrusion scale.
+    auto_dense_fiber_extrusion_enabled: bool = field(default=True, kw_only=True)
+    dense_fiber_extrusion_scale: float = field(default=0.8, kw_only=True)
+    dense_fiber_coverage_threshold: float = field(default=0.75, kw_only=True)
+    dense_fiber_bead_width_mm: float = field(default=2.0, kw_only=True)
 
     def __post_init__(self) -> None:
         if not math.isfinite(float(self.coast_distance_mm)) or float(self.coast_distance_mm) < 0.0:
@@ -44,6 +58,22 @@ class ResinProcessParams:
             value = getattr(self, name)
             if value is not None and (not math.isfinite(float(value)) or float(value) < 0.0):
                 raise ValueError(f"resin.{name} must be finite and >= 0, or None")
+        if not math.isfinite(float(self.pva_extrusion_scale)) or float(self.pva_extrusion_scale) < 0.0:
+            raise ValueError("resin.pva_extrusion_scale must be finite and >= 0")
+        if not math.isfinite(float(self.pva_feed_mm_s)) or float(self.pva_feed_mm_s) <= 0.0:
+            raise ValueError("resin.pva_feed_mm_s must be finite and > 0")
+        ratio = float(self.pva_corner_min_speed_ratio)
+        if not math.isfinite(ratio) or not (0.1 <= ratio <= 1.0):
+            raise ValueError("resin.pva_corner_min_speed_ratio must be finite and in [0.1, 1.0]")
+        dense_scale = float(self.dense_fiber_extrusion_scale)
+        if not math.isfinite(dense_scale) or dense_scale < 0.0:
+            raise ValueError("resin.dense_fiber_extrusion_scale must be finite and >= 0")
+        dense_cov = float(self.dense_fiber_coverage_threshold)
+        if not math.isfinite(dense_cov) or not (0.0 < dense_cov <= 1.0):
+            raise ValueError("resin.dense_fiber_coverage_threshold must be finite and in (0, 1]")
+        dense_w = float(self.dense_fiber_bead_width_mm)
+        if not math.isfinite(dense_w) or dense_w <= 0.0:
+            raise ValueError("resin.dense_fiber_bead_width_mm must be finite and > 0")
 
     def e_per_mm(self) -> float:
         if self.e_per_mm_override is not None:
@@ -52,6 +82,26 @@ class ResinProcessParams:
             RESIN_FIXED_BEAD_WIDTH_MM
             * float(self.layer_height_mm)
             * float(self.extrusion_scale)
+            * RESIN_FILAMENT_LENGTH_PER_MM3
+        )
+
+    def pva_e_per_mm(self) -> float:
+        if self.e_per_mm_override is not None:
+            return float(self.e_per_mm_override)
+        return (
+            RESIN_FIXED_BEAD_WIDTH_MM
+            * float(self.layer_height_mm)
+            * float(self.pva_extrusion_scale)
+            * RESIN_FILAMENT_LENGTH_PER_MM3
+        )
+
+    def dense_fiber_e_per_mm(self) -> float:
+        if self.e_per_mm_override is not None:
+            return float(self.e_per_mm_override)
+        return (
+            RESIN_FIXED_BEAD_WIDTH_MM
+            * float(self.layer_height_mm)
+            * float(self.dense_fiber_extrusion_scale)
             * RESIN_FILAMENT_LENGTH_PER_MM3
         )
 
@@ -76,9 +126,22 @@ class FiberProcessParams:
     corner_max_extrusion_scale: float = field(default=1.25, kw_only=True)
     corner_curvature_window_mm: float = field(default=1.5, kw_only=True)
     corner_cap_extrusion_rate: bool = field(default=True, kw_only=True)
+    # Optional quarter-arc lead-in before every fiber stroke: offset outward
+    # by ``lead_in_distance_mm`` and lift by ``lead_in_distance_mm``, then
+    # descend along a tangent quarter-circle arc with zero extrusion at
+    # ``lead_in_feed_mm_s``.
+    lead_in_enabled: bool = field(default=False, kw_only=True)
+    lead_in_distance_mm: float = field(default=3.0, kw_only=True)
+    lead_in_feed_mm_s: float = field(default=5.0, kw_only=True)
 
     def __post_init__(self) -> None:
         self.corner_compensation_config()
+        lead_dist = float(self.lead_in_distance_mm)
+        if not math.isfinite(lead_dist) or lead_dist < 0.0:
+            raise ValueError("fiber.lead_in_distance_mm must be finite and >= 0")
+        lead_feed = float(self.lead_in_feed_mm_s)
+        if not math.isfinite(lead_feed) or lead_feed <= 0.0:
+            raise ValueError("fiber.lead_in_feed_mm_s must be finite and > 0")
 
     def e_per_mm(self) -> float:
         # Base 1.0 means fiber feed speed equals TCP movement speed.

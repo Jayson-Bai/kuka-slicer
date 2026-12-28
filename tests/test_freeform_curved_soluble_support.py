@@ -359,7 +359,7 @@ def test_adaptive_nested_support_zero_overhang_curvature_ramp_and_patterns() -> 
     volumes: dict[str, float] = {}
     for key, sup_kwargs in (
         ("grid_i2", {"pattern": "rectilinear-grid", "interface_layers": 2}),
-        ("grid_i1", {"pattern": "rectilinear-grid", "interface_layers": 1}),
+        ("grid_i1", {"pattern": "rectilinear-grid", "interface_layers": 1, "curved_max_thickness_ratio": 2.0}),
         ("rect_i2", {"pattern": "rectilinear", "interface_layers": 2}),
         ("honey_i2", {"pattern": "honeycomb", "interface_layers": 2}),
     ):
@@ -395,18 +395,28 @@ def test_adaptive_nested_support_zero_overhang_curvature_ramp_and_patterns() -> 
         body_layers = int(s["pva_body_layer_count"])
         pva_layers = int(s["pva_layer_count"])
         assert body_layers >= 4
-        # Bottom layer stays nearly flat near build plate; top interface reaches full target tilt.
+        # First build-plate layer (L00) must be strictly flat at exact first_layer_height (0 deg tilt,
+        # zero curvature), then smoothly ramp curvature through mid layers to full target tilt at top.
         l0 = res.curved_source.arrays["layer_0000_R"]
         l0_pts = l0[np.isfinite(l0[..., 0])]
+        lmid = res.curved_source.arrays[f"layer_{body_layers // 2:04d}_R"]
+        lmid_pts = lmid[np.isfinite(lmid[..., 0])]
         lt = res.curved_source.arrays[f"layer_{pva_layers - 1:04d}_R"]
         lt_pts = lt[np.isfinite(lt[..., 0])]
         tilt_l0 = float(np.max(np.hypot(l0_pts[:, 4], l0_pts[:, 5])))
+        tilt_mid = float(np.max(np.hypot(lmid_pts[:, 4], lmid_pts[:, 5])))
         tilt_top = float(np.max(np.hypot(lt_pts[:, 4], lt_pts[:, 5])))
-        assert tilt_l0 < 4.5
+        assert float(l0_pts[:, 2].min()) == pytest.approx(cfg.first_layer_height, abs=1e-3)
+        assert float(l0_pts[:, 2].max()) == pytest.approx(cfg.first_layer_height, abs=1e-3)
+        assert tilt_l0 < 1e-3
+        assert tilt_l0 + 0.5 < tilt_mid < tilt_top - 2.0
         assert tilt_top > tilt_l0 + 5.0
 
-        # Nested footprints shrink monotonically along X toward the elevated leading edge (no mid-air waist).
+        # Nested footprints shrink monotonically along X toward the elevated leading edge (no mid-air waist),
+        # and gentle thickness schedule prevents abrupt layer-to-layer thickness jumps on PVA support body.
         prev_x_span = float("inf")
+        prev_z_peak = 0.0
+        prev_dz = None
         for idx in range(body_layers):
             arr = res.curved_source.arrays[f"layer_{idx:04d}_R"]
             pts = arr[np.isfinite(arr[..., 0])]
@@ -415,6 +425,13 @@ def test_adaptive_nested_support_zero_overhang_curvature_ramp_and_patterns() -> 
             prev_x_span = x_span
             # Full span coverage along Y (no middle contraction / side overhang).
             assert float(pts[:, 1].max() - pts[:, 1].min()) >= 75.0
+            z_peak = float(pts[:, 2].max())
+            dz = z_peak - prev_z_peak
+            assert dz <= 1.45 * cfg.layer_height + 1e-3
+            if prev_dz is not None:
+                assert abs(dz - prev_dz) <= 0.12
+            prev_z_peak = z_peak
+            prev_dz = dz
 
         # Verify minimal low-end Z elevation (no wasted 10 mm flat base).
         expected_min_top = 0.5 * sup_kwargs["interface_layers"]
@@ -539,6 +556,11 @@ def test_bottom_support_spacing_capped_at_two_line_widths() -> None:
             bp = build_non_overlapping_wall_blueprint(
                 poly, gx_rms=1.0, gy_rms=0.0, pattern=pat, spacing_mm=sp, line_width=lw
             )
+            # All freeform support body walls must be strictly straight (no sawtooth oscillation).
+            assert bp.wave_amplitude_mm == pytest.approx(0.0, abs=1e-9)
+            for wall_curve in bp.wall_curves_uv:
+                assert len(wall_curve) == 2
+                assert float(wall_curve[0, 0]) == pytest.approx(float(wall_curve[1, 0]), abs=1e-9)
             diffs = np.diff(np.asarray(bp.wall_u_centers, dtype=np.float64))
             assert len(diffs) >= 1
             assert float(np.max(diffs)) <= 2.0 * lw + 1e-6
@@ -583,3 +605,291 @@ def test_flat_bottom_box_skips_graded_support_body() -> None:
     assert s["pva_interface_layer_count"] == 1
     assert s["pva_layer_count"] == 1
     assert s["pva_max_z_mm"] == pytest.approx(0.5, abs=1e-3)
+
+
+def test_pva_independent_core_extrusion_feed_and_corner_slowdown(tmp_path) -> None:
+    import importlib
+
+    from kuka_slicer.external_npz import external_source_job_to_core_source_job
+    from kuka_slicer.ui_server import (
+        _ensure_offline_planner_import_paths,
+        _index_html,
+        _parse_core_process_params,
+        _source_npz_to_external_source_job,
+    )
+
+    require_native()
+    _ensure_offline_planner_import_paths()
+    param_config = importlib.import_module("external_npz_preprocessor.param_config")
+    pp_mod = importlib.import_module("external_npz_preprocessor.process_params")
+    export_runner = importlib.import_module("external_npz_preprocessor.export_runner")
+    npz_contract = importlib.import_module("path_processing_core.npz_contract")
+    SourceJob = importlib.import_module("external_npz_preprocessor.source_npz").SourceJob
+
+    # 1. UI HTML 控件与默认 print_params.json 校验（原有树脂参数保持不变，PVA 独立默认值生效）
+    html = _index_html()
+    for elem_id in (
+        "coreResinPvaExtrusionScale",
+        "coreResinPvaFeed",
+        "coreResinPvaCornerMinSpeedRatio",
+        "coreResinPvaCornerSlowdown",
+    ):
+        assert elem_id in html
+    assert "{{" not in html and "}}" not in html
+
+    default_params = param_config.load_print_params()
+    assert default_params.resin.extrusion_scale == pytest.approx(1.0, abs=1e-9)
+    assert default_params.resin.feed_mm_s == pytest.approx(10.0, abs=1e-9)
+    assert default_params.resin.first_layer_feed_mm_s == pytest.approx(10.0, abs=1e-9)
+    assert default_params.resin.temperature_c == pytest.approx(240.0, abs=1e-9)
+    assert default_params.fiber.temperature_c == pytest.approx(260.0, abs=1e-9)
+    assert default_params.resin.pva_extrusion_scale == pytest.approx(1.08, abs=1e-9)
+    assert default_params.resin.pva_feed_mm_s == pytest.approx(10.0, abs=1e-9)
+    assert default_params.resin.pva_corner_slowdown_enabled is True
+    assert default_params.resin.pva_corner_min_speed_ratio == pytest.approx(0.35, abs=1e-9)
+
+    parsed_custom = _parse_core_process_params(
+        {
+            "core_resin_extrusion_scale": ["0.95"],
+            "core_resin_feed": ["15.0"],
+            "core_resin_first_layer_feed": ["7.5"],
+            "core_resin_pva_extrusion_scale": ["1.12"],
+            "core_resin_pva_feed": ["9.0"],
+            "core_resin_pva_corner_slowdown": ["true"],
+            "core_resin_pva_corner_min_speed_ratio": ["0.30"],
+        },
+        pp_mod,
+    )
+    assert parsed_custom.resin.pva_extrusion_scale == pytest.approx(1.12, abs=1e-9)
+    assert parsed_custom.resin.pva_feed_mm_s == pytest.approx(9.0, abs=1e-9)
+    assert parsed_custom.resin.pva_corner_slowdown_enabled is True
+    assert parsed_custom.resin.pva_corner_min_speed_ratio == pytest.approx(0.30, abs=1e-9)
+    assert parsed_custom.resin.first_layer_feed_mm_s == pytest.approx(7.5, abs=1e-9)
+
+    # 2. 构造自由曲面支撑 + 本体抽样任务（2 层 PVA + 2 层 PLA）
+    wing = _make_pitched_airfoil_wing_mesh()
+    cfg = SliceConfig(
+        slicing_kernel="prusa",
+        layer_height=0.5,
+        first_layer_height=0.5,
+        line_width=2.0,
+        perimeter_count=2,
+        infill_pattern="rectilinear",
+        infill_density=0.35,
+        prusa_geometry=PrusaGeometryConfig(min_travel=True, infill_zigzag_one_stroke=True),
+        prusa_support=PrusaSupportConfig(
+            enabled=True,
+            stage_before_part=True,
+            curved_mode="freeform_conformal",
+            pattern="rectilinear-grid",
+            interface_layers=2,
+        ),
+    )
+    res = build_freeform_curved_soluble_support_job(wing, cfg)
+    pva_n = int(res.soluble_support_summary["pva_layer_count"])
+    assert pva_n >= 2
+    mapped_job = _source_npz_to_external_source_job(res.curved_source)
+    core_job = external_source_job_to_core_source_job(mapped_job, default_abc=(0.0, 0.0, 0.0))
+    sample_layers = [
+        core_job.layers[0],
+        core_job.layers[1],
+        core_job.layers[pva_n],
+        core_job.layers[pva_n + 1],
+    ]
+    sample_job = SourceJob(layers=sample_layers, meta=core_job.meta)
+
+    def _export_layer_metrics(tag: str, params) -> dict[int, dict[str, float]]:
+        out_dir = tmp_path / tag
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_p = out_dir / f"{tag}_core.npz"
+        export_runner.convert_source_job(
+            sample_job,
+            source_path=out_dir / "source.npz",
+            output_path=out_p,
+            params=params,
+            reuse_parallel_workers=False,
+        )
+        files = sorted(out_dir.glob(f"{tag}_core*.npz"))
+        assert files
+        xs, ys, zs, es, layers, roles = [], [], [], [], [], []
+        for f in files:
+            assert npz_contract.validate_system_npz_contract(str(f)) == 1
+            with np.load(f, allow_pickle=True) as d:
+                inv_role = {
+                    int(v): str(k)
+                    for k, v in zip(
+                        d["core_injection_role_vocab_keys"],
+                        d["core_injection_role_vocab_vals"],
+                    )
+                }
+                xs.append(np.asarray(d["x"], dtype=float))
+                ys.append(np.asarray(d["y"], dtype=float))
+                zs.append(np.asarray(d["z"], dtype=float))
+                es.append(np.asarray(d["e"], dtype=float))
+                layers.append(np.asarray(d["layer_index"], dtype=int))
+                roles.extend(inv_role.get(int(rv), str(rv)) for rv in d["core_injection_role"])
+        x = np.concatenate(xs)
+        y = np.concatenate(ys)
+        z = np.concatenate(zs)
+        e = np.concatenate(es)
+        layer = np.concatenate(layers)
+        role_arr = np.asarray(roles)
+        dt = float(params.dt)
+        ds = np.sqrt(np.diff(x) ** 2 + np.diff(y) ** 2 + np.diff(z) ** 2)
+        de = np.diff(e)
+        v = ds / dt
+        de_ds = np.divide(de, ds, out=np.zeros_like(de), where=ds > 1e-6)
+        is_print = (de > 1e-7) & (ds > 1e-5) & (role_arr[:-1] != "external_npz_primeline")
+        metrics: dict[int, dict[str, float]] = {}
+        for li in (0, 1, pva_n, pva_n + 1):
+            idx = np.flatnonzero(is_print & (layer[:-1] == li))
+            assert len(idx) > 100
+            inner = idx[200:-200] if len(idx) > 500 else idx[20:-20]
+            iv = v[inner]
+            id_ds = de_ds[inner]
+            cruise = float(np.percentile(iv, 90))
+            low = float(np.percentile(iv, 2))
+            fast_mask = iv >= 0.95 * cruise
+            slow_mask = iv <= 0.55 * cruise
+            metrics[li] = {
+                "count": float(len(idx)),
+                "cruise": cruise,
+                "low": low,
+                "deds_fast": float(np.median(id_ds[fast_mask])),
+                "deds_slow": float(np.median(id_ds[slow_mask])) if np.any(slow_mask) else float("nan"),
+            }
+        return metrics
+
+    m_def = _export_layer_metrics("default", default_params)
+    # PVA L00/L01 巡航 10.0 mm/s，拐角平滑降速至 ~3.5 mm/s，且直道与拐角 dE/ds 严格体积守恒
+    assert m_def[0]["cruise"] == pytest.approx(10.0, abs=0.25)
+    assert m_def[0]["low"] == pytest.approx(3.5, abs=0.35)
+    assert m_def[0]["deds_slow"] == pytest.approx(m_def[0]["deds_fast"], rel=0.02)
+    assert m_def[1]["cruise"] == pytest.approx(10.0, abs=0.25)
+    assert m_def[1]["low"] == pytest.approx(3.5, abs=0.35)
+    # PLA 本体层保持 15.0 mm/s 巡航，且 PVA 相对 PLA 挤出倍率按 1.08 / 0.95 独立放大
+    assert m_def[pva_n]["cruise"] == pytest.approx(15.0, abs=0.25)
+    assert m_def[pva_n + 1]["cruise"] == pytest.approx(15.0, abs=0.25)
+    ratio_pva_to_pla = m_def[0]["deds_fast"] / m_def[pva_n]["deds_fast"]
+    assert ratio_pva_to_pla == pytest.approx(1.08 / 0.95, rel=0.04)
+
+    # 首层速度调为 7.5 mm/s 时：PVA L00 巡航降为 7.5 mm/s（拐角同步按 0.35x 降到 2.625 mm/s），L01 保持 10.0 mm/s
+    p_first = _parse_core_process_params({"core_resin_first_layer_feed": ["7.5"]}, pp_mod)
+    m_first = _export_layer_metrics("first75", p_first)
+    assert m_first[0]["cruise"] == pytest.approx(7.5, abs=0.25)
+    assert m_first[0]["low"] == pytest.approx(7.5 * 0.35, abs=0.35)
+    assert m_first[1]["cruise"] == pytest.approx(10.0, abs=0.25)
+
+    # 关闭 PVA 拐角降速对照组：PVA 拐角维持 ~10 mm/s，且 PLA 本体点数与速度零变动
+    p_noslow = _parse_core_process_params({"core_resin_pva_corner_slowdown": ["false"]}, pp_mod)
+    m_noslow = _export_layer_metrics("noslow", p_noslow)
+    assert m_noslow[0]["low"] >= 9.5
+    assert m_noslow[1]["low"] >= 9.5
+    assert m_noslow[pva_n]["count"] == m_def[pva_n]["count"]
+    assert m_noslow[pva_n + 1]["count"] == m_def[pva_n + 1]["count"]
+    assert m_noslow[pva_n]["cruise"] == pytest.approx(m_def[pva_n]["cruise"], abs=1e-6)
+
+
+def test_pva_interface_layers_eliminate_sharp_turns_and_hairpins() -> None:
+    from shapely.geometry import Point, Polygon, box
+
+    from kuka_slicer.soluble_support_one_stroke import (
+        audit_layer_non_overlapping,
+        plan_smooth_conformal_interface_layer,
+    )
+
+    require_native()
+    wing = _make_pitched_airfoil_wing_mesh()
+    for iface_n in (2, 1):
+        cfg = SliceConfig(
+            slicing_kernel="prusa",
+            layer_height=0.5,
+            first_layer_height=0.5,
+            line_width=2.0,
+            perimeter_count=2,
+            infill_pattern="rectilinear",
+            infill_density=0.35,
+            prusa_geometry=PrusaGeometryConfig(min_travel=True, infill_zigzag_one_stroke=True),
+            prusa_support=PrusaSupportConfig(
+                enabled=True,
+                stage_before_part=True,
+                curved_mode="freeform_conformal",
+                pattern="rectilinear-grid",
+                interface_layers=iface_n,
+            ),
+        )
+        res = build_freeform_curved_soluble_support_job(wing, cfg)
+        s = res.soluble_support_summary
+        assert s["overlap_audit"]["self_crossing_count"] == 0
+        assert s["overlap_audit"]["overlapping_segment_count"] == 0
+        assert s["overhang_audit"]["unsupported_body_points"] == 0
+        pva_n = int(s["pva_layer_count"])
+        body_n = int(s["pva_body_layer_count"])
+        for li in range(body_n, pva_n):
+            arr = res.curved_source.arrays[f"layer_{li:04d}_R"]
+            e_arr = res.curved_source.arrays[f"layer_{li:04d}_R_E"]
+            assert arr.shape[0] == 1
+            m = np.isfinite(arr[0, :, 0])
+            pts = arr[0, m, :2]
+            es = e_arr[0, m]
+            assert np.all(np.diff(es) > 0.0)
+            v = np.diff(pts, axis=0)
+            lens = np.hypot(v[:, 0], v[:, 1])
+            keep = lens > 1e-4
+            v, lens = v[keep], lens[keep]
+            u = v / lens[:, None]
+            ang = np.degrees(np.arccos(np.clip(np.sum(u[:-1] * u[1:], axis=1), -1.0, 1.0)))
+            u_turns = sum(
+                1 for k in range(1, len(u) - 1) if lens[k] < 5.0 and np.dot(u[k - 1], u[k + 1]) < -0.7
+            )
+            assert int(np.sum(ang >= 115.0)) == 0
+            assert u_turns == 0
+            assert float(np.max(ang)) <= 25.0
+            # Interface tool orientation must follow the smooth conformal surface cleanly
+            # with zero terraced-cliff negative B flips and zero zigzag sign reversals.
+            xyz3 = arr[0, m, :3]
+            abc = arr[0, m, 3:6]
+            ds3 = np.linalg.norm(np.diff(xyz3, axis=0), axis=1)
+            v3 = ds3 > 1e-4
+            slope_b = np.diff(abc[:, 1])[v3] / ds3[v3]
+            flips_b = int(
+                np.sum((slope_b[:-1] * slope_b[1:] < 0.0) & (np.abs(slope_b[:-1]) > 0.25) & (np.abs(slope_b[1:]) > 0.25))
+            )
+            assert flips_b == 0
+            assert float(np.min(abc[:, 1])) >= -0.5
+            assert float(np.max(np.abs(abc[:, 2]))) <= 3.0
+
+    # Verify arbitrary polygon robustness (circle, trapezoid, L-shape, narrow strip).
+    shapes = (
+        box(0.0, 0.0, 69.23, 140.0),
+        box(0.0, 0.0, 120.0, 50.0),
+        Point(35.0, 35.0).buffer(35.0, quad_segs=24),
+        Polygon([(0.0, 0.0), (70.0, 0.0), (55.0, 110.0), (15.0, 110.0)]),
+        box(0.0, 0.0, 80.0, 30.0).union(box(0.0, 0.0, 30.0, 90.0)),
+        box(0.0, 0.0, 12.0, 80.0),
+    )
+    for poly in shapes:
+        for mode in ("cross_fermat", "concentric_spiral"):
+            for swap_xy in (False, True):
+                runs, _ = plan_smooth_conformal_interface_layer(
+                    poly,
+                    pitch_mm=2.35 if mode == "concentric_spiral" else 2.80,
+                    line_width=2.0,
+                    swap_xy=swap_xy,
+                    mode=mode,
+                )
+                paths = [r.points_xy for r in runs]
+                assert len(paths) >= 1
+                c, o = audit_layer_non_overlapping(paths)
+                assert c == 0 and o == 0
+                for pts in paths:
+                    v = np.diff(pts, axis=0)
+                    lens = np.hypot(v[:, 0], v[:, 1])
+                    keep = lens > 1e-4
+                    v, lens = v[keep], lens[keep]
+                    if len(v) >= 2:
+                        u = v / lens[:, None]
+                        ang = np.degrees(np.arccos(np.clip(np.sum(u[:-1] * u[1:], axis=1), -1.0, 1.0)))
+                        assert int(np.sum(ang >= 115.0)) == 0
+
+

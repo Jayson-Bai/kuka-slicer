@@ -690,3 +690,35 @@ def test_resin_extrusion_scale_and_override_apply_to_prusa_source_e_without_doub
         ),
     )
     assert [m.delta_e for m in _print_moves(conformal_cmds)] == pytest.approx([4.0, 0.0, 6.0])
+
+
+def test_origin_primeline_emits_initial_z_startup_travel_from_zero():
+    commands = source_job_to_parsed_commands(
+        _job(resin_paths=[_path("R", [[50, 95, 0.25], [60, 95, 0.25]])]),
+        ProcessParams(
+            start_x_mm=0.0,
+            start_y_mm=0.0,
+            primeline_enabled=True,
+            primeline_x_mm=0.0,
+            primeline_y_mm=0.0,
+            primeline_length_mm=80.0,
+        ),
+    )
+    startup = next(
+        cmd
+        for cmd in commands
+        if isinstance(cmd, MoveCommand) and cmd.raw == "external_npz_start_xy_travel"
+    )
+    primeline = next(
+        cmd
+        for cmd in commands
+        if isinstance(cmd, MoveCommand) and cmd.raw == "external_npz_primeline"
+    )
+    assert (startup.start_pos.x, startup.start_pos.y, startup.start_pos.z) == pytest.approx(
+        (0.0, 0.0, 0.0)
+    )
+    assert (startup.pos.x, startup.pos.y, startup.pos.z) == pytest.approx(
+        (0.0, 0.0, 0.5)
+    )
+    assert primeline.start_pos == startup.pos
+    assert primeline.pos.z == pytest.approx(0.5)

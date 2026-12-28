@@ -496,6 +496,214 @@ def _final_core_npz_parts(core_npz_path: Path) -> list[Path]:
     return parts
 
 
+_PRINT_TIME_CUT_FIRMWARE_S = 11.3
+_PRINT_TIME_TOOL_CHANGE_FIXED_S = 15.0
+_PRINT_TIME_FALLBACK_DT_S = 0.004
+
+
+def _timing_sidecar_path_for_core_npz(core_npz_path: Path) -> Path:
+    """Resolve the sibling ``.timing.json`` path matching Core/C++ loader rules."""
+
+    stem = core_npz_path.stem
+    part_match = re.fullmatch(r"(.+)_part\d+", stem)
+    if part_match is not None:
+        stem = part_match.group(1)
+    return core_npz_path.parent / f"{stem}.timing.json"
+
+
+def _load_timing_sidecar_summary(core_npz_path: Path) -> dict[str, object] | None:
+    """Load and validate an optional Core ``.timing.json`` sidecar."""
+
+    sidecar = _timing_sidecar_path_for_core_npz(core_npz_path)
+    if not sidecar.is_file():
+        return None
+    try:
+        parsed = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    total = parsed.get("total_planned_time_s")
+    if (
+        not isinstance(total, (int, float))
+        or isinstance(total, bool)
+        or not math.isfinite(float(total))
+        or float(total) < 0.0
+    ):
+        return None
+    return parsed
+
+
+def _polyline_3d_length_mm(points: object) -> float:
+    """Return 3-D polyline length in millimeters for preview point lists."""
+
+    arr = np.asarray(points, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] < 2 or arr.shape[1] < 3:
+        return 0.0
+    xyz = arr[:, :3]
+    if not np.all(np.isfinite(xyz)):
+        return 0.0
+    return float(np.linalg.norm(np.diff(xyz, axis=0), axis=1).sum())
+
+
+def _safe_positive_speed(value: object, fallback: float) -> float:
+    try:
+        speed = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    return speed if math.isfinite(speed) and speed > 0.0 else fallback
+
+
+def _estimate_print_time_from_preview_layers(
+    layers: list[dict[str, object]],
+    *,
+    core_params=None,
+    basis: str = "path_speed_estimate",
+) -> dict[str, object] | None:
+    """Estimate total print duration (seconds) for pre-Core and live-design previews."""
+
+    if not layers:
+        return None
+    core = core_params
+    if core is None:
+        try:
+            core = _load_core_print_params()
+        except Exception:  # noqa: BLE001
+            core = None
+
+    resin_cfg = getattr(core, "resin", None)
+    fiber_cfg = getattr(core, "fiber", None)
+    export_cfg = getattr(core, "export", None)
+
+    resin_v = _safe_positive_speed(getattr(resin_cfg, "feed_mm_s", None), 15.0)
+    resin_first_v = _safe_positive_speed(getattr(resin_cfg, "first_layer_feed_mm_s", None), 10.0)
+    pva_v = _safe_positive_speed(getattr(resin_cfg, "pva_feed_mm_s", None), 10.0)
+    fiber_v = _safe_positive_speed(getattr(fiber_cfg, "feed_mm_s", None), 15.0)
+    fiber_first_v = _safe_positive_speed(getattr(fiber_cfg, "first_layer_feed_mm_s", None), fiber_v)
+    travel_v = _safe_positive_speed(getattr(core, "travel_feed_mm_s", None), 20.0)
+    travel_first_v = _safe_positive_speed(getattr(core, "first_layer_travel_feed_mm_s", None), 15.0)
+
+    try:
+        initial_tool_id = int(getattr(export_cfg, "initial_tool_id", 2))
+    except (TypeError, ValueError):
+        initial_tool_id = 2
+    try:
+        cut_lift_mm = max(0.0, float(getattr(export_cfg, "cut_lift_mm", 20.0)))
+    except (TypeError, ValueError):
+        cut_lift_mm = 20.0
+    try:
+        cut_retract_delay_s = max(0.0, float(getattr(export_cfg, "cut_retract_delay_s", 0.5)))
+    except (TypeError, ValueError):
+        cut_retract_delay_s = 0.5
+    try:
+        cut_travel_delay_s = max(0.0, float(getattr(export_cfg, "cut_travel_delay_s", 1.0)))
+    except (TypeError, ValueError):
+        cut_travel_delay_s = 1.0
+
+    active_tool = initial_tool_id if initial_tool_id in (1, 2) else 2
+    last_xyz: np.ndarray | None = None
+    print_motion_s = 0.0
+    travel_motion_s = 0.0
+    total_path_length_mm = 0.0
+    tool_change_count = 0
+    cut_count = 0
+
+    for layer_pos, layer in enumerate(layers):
+        is_first_layer = layer_pos == 0
+        layer_travel_v = travel_first_v if is_first_layer else travel_v
+        explicit_travels = layer.get("travel_paths") or []
+        has_explicit_travel = bool(explicit_travels)
+        motion_paths = layer.get("motion_paths") or []
+
+        def _account_segment(points: object, *, is_fiber: bool, role: str | None) -> None:
+            nonlocal active_tool, last_xyz, print_motion_s, travel_motion_s
+            nonlocal total_path_length_mm, tool_change_count, cut_count
+
+            seg_len = _polyline_3d_length_mm(points)
+            if seg_len <= 0.0:
+                return
+            arr = np.asarray(points, dtype=np.float64)
+            start_xyz = arr[0, :3]
+            end_xyz = arr[-1, :3]
+            target_tool = 1 if is_fiber else 2
+            if active_tool != target_tool:
+                tool_change_count += 1
+                active_tool = target_tool
+            if not has_explicit_travel and last_xyz is not None:
+                gap_mm = float(np.linalg.norm(start_xyz - last_xyz))
+                if gap_mm > 1e-6:
+                    travel_motion_s += gap_mm / layer_travel_v
+            if is_fiber:
+                speed = fiber_first_v if is_first_layer else fiber_v
+                cut_count += 1
+            elif role in {"soluble_support", "soluble_support_interface"}:
+                speed = pva_v
+            else:
+                speed = resin_first_v if is_first_layer else resin_v
+            print_motion_s += seg_len / speed
+            total_path_length_mm += seg_len
+            last_xyz = end_xyz
+
+        if motion_paths:
+            motion_has_fiber = False
+            for entry in motion_paths:
+                if not isinstance(entry, dict):
+                    continue
+                kind = entry.get("kind")
+                pts = entry.get("points")
+                if kind == "travel":
+                    t_len = _polyline_3d_length_mm(pts)
+                    if t_len > 0.0:
+                        travel_motion_s += t_len / layer_travel_v
+                        total_path_length_mm += t_len
+                        arr = np.asarray(pts, dtype=np.float64)
+                        last_xyz = arr[-1, :3]
+                elif kind == "deposit":
+                    role = str(entry.get("role") or "")
+                    if role == "fiber":
+                        motion_has_fiber = True
+                    _account_segment(pts, is_fiber=(role == "fiber"), role=role)
+            if not motion_has_fiber:
+                for fp in layer.get("fiber_paths") or []:
+                    _account_segment(fp, is_fiber=True, role="fiber")
+        else:
+            for rp in layer.get("resin_paths") or []:
+                if isinstance(rp, dict):
+                    _account_segment(rp.get("points"), is_fiber=False, role=str(rp.get("role") or ""))
+                else:
+                    _account_segment(rp, is_fiber=False, role=None)
+            for fp in layer.get("fiber_paths") or []:
+                _account_segment(fp, is_fiber=True, role="fiber")
+            for tp in explicit_travels:
+                t_len = _polyline_3d_length_mm(tp)
+                if t_len > 0.0:
+                    travel_motion_s += t_len / layer_travel_v
+                    total_path_length_mm += t_len
+
+    if total_path_length_mm <= 0.0:
+        return None
+
+    lift_time_s = cut_lift_mm / travel_v
+    cut_per_event_s = max(_PRINT_TIME_CUT_FIRMWARE_S, lift_time_s) + cut_retract_delay_s + cut_travel_delay_s
+    cut_total_s = float(cut_count) * cut_per_event_s
+    tool_change_time_s = float(tool_change_count) * _PRINT_TIME_TOOL_CHANGE_FIXED_S
+    trajectory_s = print_motion_s + travel_motion_s
+    total_s = trajectory_s + cut_total_s + tool_change_time_s
+
+    return {
+        "source": "estimate",
+        "basis": basis,
+        "total_seconds": float(total_s),
+        "trajectory_seconds": float(trajectory_s),
+        "cut_blocking_wait_seconds": float(cut_total_s),
+        "tool_change_seconds": float(tool_change_time_s),
+        "cut_count": int(cut_count),
+        "tool_change_count": int(tool_change_count),
+        "cut_firmware_seconds": float(_PRINT_TIME_CUT_FIRMWARE_S),
+        "tool_change_fixed_seconds": float(_PRINT_TIME_TOOL_CHANGE_FIXED_S),
+    }
+
+
 def _core_vocab_codes(data, keys_name: str, values_name: str, names: set[str]) -> set[int]:
     """Resolve named Core vocabulary entries without assuming numeric codes."""
 
@@ -933,6 +1141,12 @@ def _preview_payload_from_final_core_npz(
     fiber_feed_mm = 0.0
     fiber_path_length_mm = 0.0
     source_npz_rows = 0
+    non_event_row_count = 0
+    npz_planned_time_max_s: float | None = None
+    npz_tool_change_count = 0
+    npz_cut_count = 0
+    npz_cut_blocking_wait_s = 0.0
+    pending_cut_time_s: float | None = None
     source_preview_points = 0
     display_preview_points = 0
     order = 0
@@ -960,6 +1174,19 @@ def _preview_payload_from_final_core_npz(
                 candidate_extrusion = np.asarray(data["e"], dtype=np.float64)
                 if candidate_extrusion.ndim == 1 and len(candidate_extrusion) == count:
                     extrusion = candidate_extrusion
+            planned_time_arr = None
+            if "planned_time_s" in data.files:
+                candidate_pt = np.asarray(data["planned_time_s"], dtype=np.float64)
+                if candidate_pt.ndim == 1 and len(candidate_pt) == count:
+                    planned_time_arr = candidate_pt
+                    finite_pt = candidate_pt[np.isfinite(candidate_pt) & (candidate_pt >= 0.0)]
+                    if finite_pt.size:
+                        part_max_pt = float(finite_pt.max())
+                        npz_planned_time_max_s = (
+                            part_max_pt
+                            if npz_planned_time_max_s is None
+                            else max(npz_planned_time_max_s, part_max_pt)
+                        )
             tool_id = np.asarray(data["tool_id"], dtype=np.int64)
             move_type = np.asarray(data["move_type"], dtype=np.int64)
             event_flag = (
@@ -967,6 +1194,62 @@ def _preview_payload_from_final_core_npz(
                 if "event_flag" in data.files
                 else np.zeros(count, dtype=np.int64)
             )
+            non_event_row_count += int(np.count_nonzero(event_flag != 1))
+            if "event_type" in data.files:
+                event_indices = np.flatnonzero(event_flag == 1)
+                if event_indices.size:
+                    ev_type_arr = np.asarray(data["event_type"], dtype=np.int64)
+                    ev_payload_arr = data["payload"] if "payload" in data.files else None
+                    tc_codes = _core_vocab_codes(
+                        data,
+                        "event_type_vocab_keys",
+                        "event_type_vocab_vals",
+                        {"TOOL_CHANGE_CF", "TOOL_CHANGE_RESIN"},
+                    )
+                    ev_cut_codes = _core_vocab_codes(
+                        data,
+                        "event_type_vocab_keys",
+                        "event_type_vocab_vals",
+                        {"CUT"},
+                    )
+                    sync_codes = _core_vocab_codes(
+                        data,
+                        "event_type_vocab_keys",
+                        "event_type_vocab_vals",
+                        {"EXTRUDE_SYNC"},
+                    )
+                    if tc_codes:
+                        npz_tool_change_count += int(
+                            np.count_nonzero(np.isin(ev_type_arr[event_indices], list(tc_codes)))
+                        )
+                    if ev_cut_codes:
+                        npz_cut_count += int(
+                            np.count_nonzero(np.isin(ev_type_arr[event_indices], list(ev_cut_codes)))
+                        )
+                    if (ev_cut_codes or sync_codes) and planned_time_arr is not None:
+                        for ev_idx in event_indices.tolist():
+                            code = int(ev_type_arr[ev_idx])
+                            ev_time = float(planned_time_arr[ev_idx])
+                            if not math.isfinite(ev_time):
+                                continue
+                            if code in ev_cut_codes:
+                                raw_pl = ""
+                                if ev_payload_arr is not None:
+                                    item_pl = ev_payload_arr[ev_idx]
+                                    raw_pl = (
+                                        item_pl.decode("utf-8", errors="ignore")
+                                        if isinstance(item_pl, bytes)
+                                        else str(item_pl)
+                                    )
+                                if "sync_v1:2" in raw_pl.split():
+                                    pending_cut_time_s = ev_time
+                            elif code in sync_codes and pending_cut_time_s is not None:
+                                overlap_s = max(0.0, ev_time - pending_cut_time_s)
+                                npz_cut_blocking_wait_s += max(
+                                    0.0,
+                                    _PRINT_TIME_CUT_FIRMWARE_S - overlap_s,
+                                )
+                                pending_cut_time_s = None
             layer = np.asarray(
                 data["preview_layer_index"]
                 if "preview_layer_index" in data.files
@@ -1117,8 +1400,24 @@ def _preview_payload_from_final_core_npz(
             } if "core_injection_role_vocab_keys" in data.files else set()
             is_wipe = (np.isin(data["core_injection_role"], list(wipe_codes)) & ~is_print
                        if wipe_codes and "core_injection_role" in data.files else np.zeros(count, dtype=bool))
+            lead_in_codes = {
+                int(value) for key, value in zip(
+                    data["core_injection_role_vocab_keys"], data["core_injection_role_vocab_vals"],
+                ) if (key.decode() if isinstance(key, bytes) else str(key)) == "fiber_lead_in_arc"
+            } if "core_injection_role_vocab_keys" in data.files else set()
+            if lead_in_codes and "core_injection_role" in data.files:
+                lead_in_rows = np.isin(data["core_injection_role"], list(lead_in_codes)) & (~is_print) & (event_flag != 1)
+                if np.any(lead_in_rows):
+                    # Include row 0 (post_anchor) of the same dedicated arc path_id
+                    # so the rendered quarter-circle arc starts right at P_lead.
+                    lead_in_path_ids = np.unique(path_id[lead_in_rows])
+                    is_fiber_lead_in = (~is_print) & (event_flag != 1) & np.isin(path_id, lead_in_path_ids)
+                else:
+                    is_fiber_lead_in = np.zeros(count, dtype=bool)
+            else:
+                is_fiber_lead_in = np.zeros(count, dtype=bool)
             indices = np.flatnonzero(valid)
-            role_names = ("travel", "resin_wipe", "final_resin", "fiber", "soluble_support")
+            role_names = ("travel", "resin_wipe", "final_resin", "fiber", "soluble_support", "fiber_lead_in")
             is_soluble_layer = (
                 np.isin(layer, list(soluble_support_layer_set))
                 if soluble_support_layer_set
@@ -1130,7 +1429,11 @@ def _preview_payload_from_final_core_npz(
                 np.where(
                     is_print & is_soluble_layer,
                     4,
-                    np.where(is_print, 2, np.where(is_wipe, 1, 0)),
+                    np.where(
+                        is_print,
+                        2,
+                        np.where(is_fiber_lead_in, 5, np.where(is_wipe, 1, 0)),
+                    ),
                 ),
             )
             v_layer = layer[indices]
@@ -1173,7 +1476,7 @@ def _preview_payload_from_final_core_npz(
                 role = role_names[r_code]
                 is_fiber = r_code == 3
                 is_soluble = r_code == 4
-                is_travel = r_code < 2
+                is_travel = r_code in (0, 1, 5)
                 sx = x[first:last]
                 sy = y[first:last]
                 sz = z[first:last]
@@ -1378,6 +1681,9 @@ def _preview_payload_from_final_core_npz(
         fiber_paths = [
             entry["points"] for entry in entries if entry["role"] == "fiber"
         ]
+        fiber_lead_in_paths = [
+            entry["points"] for entry in entries if entry["role"] == "fiber_lead_in"
+        ]
         travel_paths = [
             entry["points"] for entry in entries if entry["role"] in {"travel", "resin_wipe"}
         ]
@@ -1392,6 +1698,7 @@ def _preview_payload_from_final_core_npz(
                 "stage_role": layer_stage_role,
                 "resin_paths": resin_paths,
                 "fiber_paths": fiber_paths,
+                "fiber_lead_in_paths": fiber_lead_in_paths,
                 "fiber_cut_events": fiber_cut_events_by_layer.get(layer_index, []),
                 "material_change_events": material_change_events_by_layer.get(layer_index, []),
                 "travel_paths": travel_paths,
@@ -1464,9 +1771,80 @@ def _preview_payload_from_final_core_npz(
             "path_length_mm": float(fiber_path_length_mm),
         },
     }
+    timing_sidecar = _load_timing_sidecar_summary(core_npz_path)
+    cut_firmware_s = _PRINT_TIME_CUT_FIRMWARE_S
+    if timing_sidecar is not None:
+        trajectory_time_s = max(0.0, float(timing_sidecar["total_planned_time_s"]))
+        raw_fw = timing_sidecar.get("cut_firmware_time_s")
+        if (
+            isinstance(raw_fw, (int, float))
+            and not isinstance(raw_fw, bool)
+            and math.isfinite(float(raw_fw))
+            and float(raw_fw) >= 0.0
+        ):
+            cut_firmware_s = float(raw_fw)
+        raw_cut_blocking = timing_sidecar.get("planned_cut_blocking_wait_time_s")
+        if (
+            isinstance(raw_cut_blocking, (int, float))
+            and not isinstance(raw_cut_blocking, bool)
+            and math.isfinite(float(raw_cut_blocking))
+            and float(raw_cut_blocking) >= 0.0
+        ):
+            cut_blocking_wait_s = float(raw_cut_blocking)
+        else:
+            cut_blocking_wait_s = float(npz_cut_blocking_wait_s)
+        raw_tc = timing_sidecar.get("planned_tool_change_count")
+        if (
+            isinstance(raw_tc, (int, float))
+            and not isinstance(raw_tc, bool)
+            and math.isfinite(float(raw_tc))
+            and int(raw_tc) >= 0
+        ):
+            tool_change_count = int(raw_tc)
+        else:
+            tool_change_count = int(npz_tool_change_count)
+        raw_cut = timing_sidecar.get("planned_cut_count")
+        if (
+            isinstance(raw_cut, (int, float))
+            and not isinstance(raw_cut, bool)
+            and math.isfinite(float(raw_cut))
+            and int(raw_cut) >= 0
+        ):
+            cut_count = int(raw_cut)
+        else:
+            cut_count = int(npz_cut_count)
+        print_time_basis = "final_core_timing_sidecar"
+    elif npz_planned_time_max_s is not None:
+        trajectory_time_s = max(0.0, float(npz_planned_time_max_s))
+        cut_blocking_wait_s = float(npz_cut_blocking_wait_s)
+        tool_change_count = int(npz_tool_change_count)
+        cut_count = int(npz_cut_count)
+        print_time_basis = "final_core_npz_planned_time"
+    else:
+        trajectory_time_s = max(0, non_event_row_count - 1) * _PRINT_TIME_FALLBACK_DT_S
+        cut_blocking_wait_s = float(npz_cut_blocking_wait_s)
+        tool_change_count = int(npz_tool_change_count)
+        cut_count = int(npz_cut_count)
+        print_time_basis = "final_core_npz_row_count_fallback"
+
+    tool_change_time_s = float(tool_change_count) * _PRINT_TIME_TOOL_CHANGE_FIXED_S
+    total_print_time_s = trajectory_time_s + cut_blocking_wait_s + tool_change_time_s
+    print_time = {
+        "source": "final",
+        "basis": print_time_basis,
+        "total_seconds": float(total_print_time_s),
+        "trajectory_seconds": float(trajectory_time_s),
+        "cut_blocking_wait_seconds": float(cut_blocking_wait_s),
+        "tool_change_seconds": float(tool_change_time_s),
+        "cut_count": int(cut_count),
+        "tool_change_count": int(tool_change_count),
+        "cut_firmware_seconds": float(cut_firmware_s),
+        "tool_change_fixed_seconds": float(_PRINT_TIME_TOOL_CHANGE_FIXED_S),
+    }
     return {
         "bounds": bounds,
         "material_usage": material_usage,
+        "print_time": print_time,
         "material_stages": material_stages_payload,
         "soluble_support": soluble_support_summary,
         "origin": [0.0, 0.0],
@@ -1936,7 +2314,9 @@ def _build_conformal_design_preview_payload(
     """Build a main-UI-compatible 3D/2D preview payload directly from designer params."""
     from .conformal_lattice.contracts import load_conformal_lattice_spec
     from .conformal_lattice.continuous_course import (
+        DEFAULT_RESIN_STAGGERED_SEAM_OFFSET_MM,
         build_continuous_course_plan,
+        build_resin_staggered_course_xy,
         subdivide_polyline_xy,
     )
     from .conformal_lattice.material_estimate import (
@@ -1961,6 +2341,10 @@ def _build_conformal_design_preview_payload(
     perim_xy = _perimeter_xy(spec, is_curved)
     if is_curved:
         perim_xy = subdivide_polyline_xy(perim_xy, max_seg)
+    staggered_resin = bool(spec.lattice.get("resin_staggered_seam_enabled", False))
+    seam_offset_mm = float(
+        spec.lattice.get("resin_staggered_seam_offset_mm", DEFAULT_RESIN_STAGGERED_SEAM_OFFSET_MM)
+    )
     courses_xy = [
         subdivide_polyline_xy(xy, max_seg) if is_curved else np.asarray(xy, dtype=np.float64)
         for xy in plan.paths_xy
@@ -1982,11 +2366,24 @@ def _build_conformal_design_preview_payload(
         perim_xyz = _lift_xyz(perim_xy, a_val, bz_val)
         resin_paths.append({"role": "outer_contour", "points": perim_xyz})
         has_fiber = idx in fiber_indices
-        for xy in courses_xy:
-            pts_xyz = _lift_xyz(xy, a_val, bz_val)
-            resin_paths.append({"role": "infill", "points": pts_xyz})
+        if staggered_resin:
+            resin_layer_xy = [
+                subdivide_polyline_xy(xy, max_seg) if is_curved else np.asarray(xy, dtype=np.float64)
+                for xy, _scales in build_resin_staggered_course_xy(
+                    plan, layer_index=idx, seam_offset_mm=seam_offset_mm
+                )
+            ]
+            for xy in resin_layer_xy:
+                resin_paths.append({"role": "infill", "points": _lift_xyz(xy, a_val, bz_val)})
             if has_fiber:
-                fiber_paths.append(pts_xyz)
+                for xy in courses_xy:
+                    fiber_paths.append(_lift_xyz(xy, a_val, bz_val))
+        else:
+            for xy in courses_xy:
+                pts_xyz = _lift_xyz(xy, a_val, bz_val)
+                resin_paths.append({"role": "infill", "points": pts_xyz})
+                if has_fiber:
+                    fiber_paths.append(pts_xyz)
         layer_resin_min_z = float("inf")
         layer_resin_max_z = float("-inf")
         for rp in resin_paths:
@@ -2090,6 +2487,11 @@ def _build_conformal_design_preview_payload(
             "path_length_mm": float(estimate["F"]["path_length_mm"]),
         },
     }
+    print_time = _estimate_print_time_from_preview_layers(
+        layers,
+        core_params=core,
+        basis="conformal_design_path_speed_estimate",
+    )
     preview = {
         "bounds": {
             "min_x": 0.0,
@@ -2113,6 +2515,7 @@ def _build_conformal_design_preview_payload(
         "preview_source": "conformal_design_live_preview",
         "bending_fixture_overlay": bending_fixture_overlay,
         "material_usage": material_usage,
+        "print_time": print_time,
         "layers": layers,
     }
     return {
@@ -2124,6 +2527,14 @@ def _build_conformal_design_preview_payload(
             "layer_count": layer_count,
             "fiber_layer_count": len(fiber_indices),
             "course_count": len(courses_xy),
+            "effective_edge_mm": float(plan.edge_length_mm),
+            "course_pitch_width_mm": float(plan.course_pitch_width_mm),
+            "double_wall_overlap_enabled": bool(plan.double_wall_overlap_enabled),
+            "double_wall_overlap_mm": float(plan.double_wall_overlap_mm),
+            "outer_frame_overlap_auto_fit": bool(plan.outer_frame_overlap_auto_fit),
+            "actual_outer_frame_overlap_mm": float(plan.actual_outer_frame_overlap_mm),
+            "resin_staggered_seam_enabled": bool(staggered_resin),
+            "resin_staggered_seam_offset_mm": float(seam_offset_mm) if staggered_resin else 0.0,
             "length_mm": length_mm,
             "width_mm": width_mm,
             "final_height_mm": float(spec.part["final_height_mm"]),
@@ -2279,8 +2690,22 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
                     for k, v in raw_params.items()
                 }
                 fiber_enabled = bool(raw.get("fiber_enabled", True))
+                parsed_core_params = None
+                raw_core_params = raw.get("core_params")
+                if isinstance(raw_core_params, dict) and raw_core_params:
+                    try:
+                        _ensure_offline_planner_import_paths()
+                        process_params_mod = importlib.import_module("external_npz_preprocessor.process_params")
+                        core_param_map = {
+                            str(k): [str(v)] if not isinstance(v, list) else [str(item) for item in v]
+                            for k, v in raw_core_params.items()
+                        }
+                        parsed_core_params = _parse_core_process_params(core_param_map, process_params_mod)
+                    except Exception:  # noqa: BLE001
+                        parsed_core_params = None
                 result = _build_conformal_design_preview_payload(
                     params,
+                    core_params=parsed_core_params,
                     fiber_enabled=fiber_enabled,
                 )
             except Exception as exc:  # noqa: BLE001
@@ -3425,6 +3850,9 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
             "core_export_seconds": float(core_stats.get("total_s", 0.0)),
             "core_rows": int(core_stats.get("rows", 0)),
             "core_parts": int(core_stats.get("parts", 0)),
+            "dense_fiber_resin_override": core_stats.get(
+                "dense_fiber_resin_override"
+            ),
             "soluble_support": job.meta.get("soluble_support"),
         }
 
@@ -4244,6 +4672,32 @@ def _parse_core_process_params(
             if "core_resin_e_override" in params
             else resin_defaults.e_per_mm_override
         ),
+        pva_extrusion_scale=_float_param(
+            params, "core_resin_pva_extrusion_scale", resin_defaults.pva_extrusion_scale
+        ),
+        pva_feed_mm_s=_float_param(
+            params, "core_resin_pva_feed", resin_defaults.pva_feed_mm_s
+        ),
+        pva_corner_slowdown_enabled=_bool_param(
+            params,
+            "core_resin_pva_corner_slowdown",
+            resin_defaults.pva_corner_slowdown_enabled,
+        ),
+        pva_corner_min_speed_ratio=_float_param(
+            params,
+            "core_resin_pva_corner_min_speed_ratio",
+            resin_defaults.pva_corner_min_speed_ratio,
+        ),
+        auto_dense_fiber_extrusion_enabled=_bool_param(
+            params,
+            "core_resin_auto_dense_fiber_extrusion",
+            getattr(resin_defaults, "auto_dense_fiber_extrusion_enabled", True),
+        ),
+        dense_fiber_extrusion_scale=_float_param(
+            params,
+            "core_resin_dense_fiber_extrusion_scale",
+            getattr(resin_defaults, "dense_fiber_extrusion_scale", 0.8),
+        ),
     )
     fiber = module.FiberProcessParams(
         layer_height_mm=_float_param(params, "core_fiber_layer_height", fiber_defaults.layer_height_mm),
@@ -4291,6 +4745,21 @@ def _parse_core_process_params(
             params,
             "core_fiber_corner_cap_extrusion_rate",
             fiber_defaults.corner_cap_extrusion_rate,
+        ),
+        lead_in_enabled=_bool_param(
+            params,
+            "core_fiber_lead_in_enabled",
+            fiber_defaults.lead_in_enabled,
+        ),
+        lead_in_distance_mm=_float_param(
+            params,
+            "core_fiber_lead_in_distance",
+            fiber_defaults.lead_in_distance_mm,
+        ),
+        lead_in_feed_mm_s=_float_param(
+            params,
+            "core_fiber_lead_in_feed",
+            fiber_defaults.lead_in_feed_mm_s,
         ),
     )
     export = module.CoreExportParams(
@@ -5618,6 +6087,11 @@ def _preview_payload(
     part_origin = [float(config.start_x_mm), float(config.start_y_mm)]
     if bounds["min_x"] is not None:
         _expand_bounds(bounds, part_origin[0], part_origin[1], float(bounds["min_z"] or 0.0))
+    layers_list = list(layers_by_index.values())
+    print_time = _estimate_print_time_from_preview_layers(
+        layers_list,
+        basis="pre_core_path_speed_estimate",
+    )
     return {
         "bounds": bounds,
         "origin": [0.0, 0.0],
@@ -5636,7 +6110,8 @@ def _preview_payload(
             "fiber": DEFAULT_FIBER_LINE_WIDTH_MM,
         },
         "preview_source": "pre_core_source_npz",
-        "layers": list(layers_by_index.values()),
+        "print_time": print_time,
+        "layers": layers_list,
     }
 
 
@@ -6662,11 +7137,13 @@ def _index_html() -> str:
       grid-column: 1 / -1;
     }}
     .coreMaterialColumns > .prusaAdvancedGroup > .coreParameterSubgroup:nth-of-type(1),
-    .coreMaterialColumns > .prusaAdvancedGroup > .coreParameterSubgroup:nth-of-type(4) {{
+    .coreMaterialColumns > .prusaAdvancedGroup > .coreParameterSubgroup:nth-of-type(4),
+    .coreMaterialColumns > .prusaAdvancedGroup > .coreParameterSubgroup:nth-of-type(5) {{
       grid-column: 1 / -1;
     }}
     .coreMaterialColumns > .prusaAdvancedGroup > .coreParameterSubgroup:nth-of-type(1) .prusaSettingsGrid,
-    .coreMaterialColumns > .prusaAdvancedGroup > .coreParameterSubgroup:nth-of-type(4) .prusaSettingsGrid {{
+    .coreMaterialColumns > .prusaAdvancedGroup > .coreParameterSubgroup:nth-of-type(4) .prusaSettingsGrid,
+    .coreMaterialColumns > .prusaAdvancedGroup > .coreParameterSubgroup:nth-of-type(5) .prusaSettingsGrid {{
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }}
     .coreMaterialColumns > .prusaAdvancedGroup > .coreParameterSubgroup:nth-of-type(2) .prusaSettingsGrid,
@@ -7292,6 +7769,10 @@ def _index_html() -> str:
       border: 2px solid #713f12;
       background: #ffd400;
       box-shadow: 0 0 0 2px rgba(255, 212, 0, .3);
+    }}
+    .fiberLeadInSwatch {{
+      height: 3.5px;
+      background: #00a8b5;
     }}
     .travelSwatch {{
       height: 4px;
@@ -7998,7 +8479,8 @@ def _index_html() -> str:
       border-left: 1px solid #e2e8f0;
     }}
     .coreAdvancedPopup .coreMaterialColumns > .prusaAdvancedGroup > .coreParameterSubgroup:nth-of-type(1) .prusaSettingsGrid,
-    .coreAdvancedPopup .coreMaterialColumns > .prusaAdvancedGroup > .coreParameterSubgroup:nth-of-type(4) .prusaSettingsGrid {{
+    .coreAdvancedPopup .coreMaterialColumns > .prusaAdvancedGroup > .coreParameterSubgroup:nth-of-type(4) .prusaSettingsGrid,
+    .coreAdvancedPopup .coreMaterialColumns > .prusaAdvancedGroup > .coreParameterSubgroup:nth-of-type(5) .prusaSettingsGrid {{
       grid-template-columns: repeat(4, minmax(0, 1fr));
     }}
     .coreAdvancedPopup .coreMaterialColumns > .prusaAdvancedGroup > .coreParameterSubgroup:nth-of-type(2) .prusaSettingsGrid,
@@ -8510,7 +8992,7 @@ def _index_html() -> str:
     }}
     .resultsColumn .summary {{
       display: grid;
-      grid-template-columns: 74px minmax(0, 1.05fr) minmax(0, 0.95fr) minmax(0, 1.25fr) minmax(0, 0.85fr);
+      grid-template-columns: 64px minmax(0, 1.15fr) minmax(0, 0.9fr) minmax(0, 1.15fr) minmax(0, 0.78fr) minmax(0, 0.85fr);
       gap: 9px;
     }}
     .resultsColumn .metric.usageMetric {{
@@ -10101,6 +10583,10 @@ def _index_html() -> str:
           <span id="fiberUsageLabel">理论纤维用量</span>
           <strong id="fiberUsage">-</strong>
         </div>
+        <div class="metric usageMetric" id="printTimeCard" data-source="none" title="预览时显示当前轨迹的预计总计打印耗时。">
+          <span id="printTimeLabel">预计打印时间</span>
+          <strong id="printTime">-</strong>
+        </div>
       </div>
       <div class="viewerControls">
         <div class="viewerStack">
@@ -10138,6 +10624,7 @@ def _index_html() -> str:
         <label class="legendItem"><input id="showSolubleSupport" type="checkbox" checked><span class="swatch solubleSupportSwatch"></span>水溶支撑（PVA）</label>
         <label class="legendItem" hidden data-raft-hidden="true"><input id="showRaftPaths" type="checkbox" checked><span class="swatch raftSwatch"></span>Prusa 筏层</label>
         <label class="legendItem"><input id="showFiberPaths" type="checkbox" checked><span class="swatch fiberSwatch"></span>纤维路径</label>
+        <label class="legendItem"><input id="showFiberLeadInPaths" type="checkbox" checked><span class="swatch fiberLeadInSwatch"></span>纤维起始切入</label>
         <label class="legendItem"><input id="showFiberCutEvents" type="checkbox" checked><span class="swatch fiberCutSwatch"></span>纤维剪切点（CUT）</label>
         <label class="legendItem"><input id="showTravelPaths" type="checkbox" checked><span class="swatch travelSwatch"></span>空移 Travel</label>
         <label class="legendItem"><input id="showCoreTravelPaths" type="checkbox" checked><span class="swatch coreTravelSwatch"></span>Core 转场 / 回擦</label>
@@ -10328,7 +10815,7 @@ def _index_html() -> str:
                   </select>
                 </div>
                 <div class="fieldGroup">
-                  <label for="prusaSupportPattern" class="tooltipLabel" data-tooltip="自由曲面模式下采用零重叠波纹蛇形一笔画：推荐正交网格（瓦楞波纹，兼顾双轴抗倾覆与零重叠通水），平行直线最极简，蜂窝为反相非接触波纹。">主干网格图案</label>
+                  <label for="prusaSupportPattern" class="tooltipLabel" data-tooltip="2.5D 平面模式按所选 Prusa 图案生成；自由曲面共形底座模式统一采用无锯齿纯直蛇形一笔画支撑墙，确保高层变姿态打印时层间精准粘接、零交叉且零重叠。">主干网格图案</label>
                   <select id="prusaSupportPattern">
                     <option value="rectilinear-grid"{prusa_selected('prusa_support_pattern', DEFAULT_PRUSA_SUPPORT_PATTERN, 'rectilinear-grid')}>正交网格（推荐）</option>
                     <option value="rectilinear"{prusa_selected('prusa_support_pattern', DEFAULT_PRUSA_SUPPORT_PATTERN, 'rectilinear')}>平行直线</option>
@@ -10362,8 +10849,8 @@ def _index_html() -> str:
                     <input id="prusaSupportCurvedMaxSlopeDeg" type="number" min="5" max="45" step="1" value="{prusa_num('prusa_support_curved_max_slope_deg', DEFAULT_PRUSA_SUPPORT_CURVED_MAX_SLOPE_DEG)}">
                   </div>
                   <div class="fieldGroup">
-                    <label for="prusaSupportCurvedMaxThicknessRatio" class="tooltipLabel" data-tooltip="PVA 渐变底座允许的最大单层局部厚度比（默认 2.0×，即 0.5 mm 基准层高下局部最厚 1.0 mm）；越大底座越薄，越小挤出越温和。">最大变厚挤出比</label>
-                    <input id="prusaSupportCurvedMaxThicknessRatio" type="number" min="1.2" max="2.45" step="0.05" value="{prusa_num('prusa_support_curved_max_thickness_ratio', DEFAULT_PRUSA_SUPPORT_CURVED_MAX_THICKNESS_RATIO)}">
+                    <label for="prusaSupportCurvedMaxThicknessRatio" class="tooltipLabel" data-tooltip="PVA 渐变底座允许的最大单层局部厚度比（默认 1.5×，支撑体按缓慢软起步曲线渐进变厚至 ≤0.68 mm，保证高粘弹 PVA 每层被充分压扁粘牢；调低更柔和保守，调高更少层数）。">最大变厚挤出比</label>
+                    <input id="prusaSupportCurvedMaxThicknessRatio" type="number" min="1.15" max="2.45" step="0.05" value="{prusa_num('prusa_support_curved_max_thickness_ratio', DEFAULT_PRUSA_SUPPORT_CURVED_MAX_THICKNESS_RATIO)}">
                   </div>
                   <div class="fieldGroup">
                     <label for="prusaSupportCurvedXyExpansion" class="tooltipLabel" data-tooltip="PVA 曲面底座相对零件 XY 投影的外扩余量（mm），为曲面边缘提供稳固托底。">曲面底座外扩 mm</label>
@@ -10790,7 +11277,7 @@ def _index_html() -> str:
               <div class="prusaSettingsGrid">
                 <div class="fieldGroup"><label for="coreResinLayerHeight">层高 mm</label><input id="coreResinLayerHeight" type="number" min="0.001" step="0.001" value="0.5"></div>
                 <div class="fieldGroup"><label for="coreResinExtrusionScale">挤出倍率</label><input id="coreResinExtrusionScale" type="number" min="0" step="0.001" value="1"></div>
-                <div class="fieldGroup"><label for="coreResinTemp">温度 °C</label><input id="coreResinTemp" type="number" min="0" max="500" step="1" value="250"></div>
+                <div class="fieldGroup"><label for="coreResinTemp">温度 °C</label><input id="coreResinTemp" type="number" min="0" max="500" step="1" value="240"></div>
                 <div class="fieldGroup"><label for="coreResinEOverride">E/mm 覆盖</label><input id="coreResinEOverride" type="number" min="0" step="0.001" placeholder="默认"></div>
               </div>
             </div>
@@ -10819,6 +11306,15 @@ def _index_html() -> str:
                 <div class="fieldGroup"><label for="coreResinLayerLastCoastDistance">层末停料 mm</label><input id="coreResinLayerLastCoastDistance" type="number" min="0" step="0.001" value="7"></div>
               </div>
             </div>
+            <div class="coreParameterSubgroup">
+              <h5 title="仅作用于 PVA 水溶支撑阶段（Stage 0）导出的 Core NPZ 数值，普通树脂（PLA）本体层沿用上方常规参数，不改变任何接口。">水溶支撑（PVA）独立参数</h5>
+              <div class="prusaSettingsGrid">
+                <div class="fieldGroup"><label for="coreResinPvaExtrusionScale" title="PVA 支撑层独立挤出倍率（推荐 1.08 增强压实防拐角拉脱），不影响普通树脂。">PVA 挤出倍率</label><input id="coreResinPvaExtrusionScale" type="number" min="0" step="0.01" value="1.08"></div>
+                <div class="fieldGroup"><label for="coreResinPvaFeed" title="PVA 支撑层常规打印速率（参考树脂速度，推荐 10 mm/s；首层自动取首层速度与该值的较小值）。">PVA 速率 mm/s</label><input id="coreResinPvaFeed" type="number" min="0.5" step="0.5" value="10"></div>
+                <div class="fieldGroup"><label for="coreResinPvaCornerMinSpeedRatio" title="PVA 拐角处按曲率自动平滑降速的最低速度比例（默认 0.35，即 10 mm/s 拐角降至 3.5 mm/s）。">PVA 拐角速比</label><input id="coreResinPvaCornerMinSpeedRatio" type="number" min="0.1" max="1" step="0.05" value="0.35"></div>
+                <div class="fieldGroup compactOptions"><label class="checkboxLabel" for="coreResinPvaCornerSlowdown" title="仅在 PVA 支撑拐角处按曲率自动平滑降速并保持单位弧长挤出守恒，防止粘弹回缩翘角。"><input id="coreResinPvaCornerSlowdown" type="checkbox" checked> PVA 拐角降速</label></div>
+              </div>
+            </div>
           </section>
 
           <section class="prusaAdvancedGroup">
@@ -10828,7 +11324,7 @@ def _index_html() -> str:
               <div class="prusaSettingsGrid">
                 <div class="fieldGroup"><label for="coreFiberLayerHeight">层高 mm</label><input id="coreFiberLayerHeight" type="number" min="0.001" step="0.001" value="0.1"></div>
                 <div class="fieldGroup"><label for="coreFiberExtrusionScale">挤出倍率</label><input id="coreFiberExtrusionScale" type="number" min="0" step="0.001" value="1"></div>
-                <div class="fieldGroup"><label for="coreFiberTemp">温度 °C</label><input id="coreFiberTemp" type="number" min="0" max="500" step="1" value="250"></div>
+                <div class="fieldGroup"><label for="coreFiberTemp">温度 °C</label><input id="coreFiberTemp" type="number" min="0" max="500" step="1" value="260"></div>
                 <div class="fieldGroup"><label for="coreFiberStartAccel">起步加速 s</label><input id="coreFiberStartAccel" type="number" min="0.001" step="0.001" value="2"></div>
               </div>
             </div>
@@ -10854,6 +11350,14 @@ def _index_html() -> str:
                 <div class="fieldGroup"><label for="coreFiberCornerFullRadius">满补偿半径 mm</label><input id="coreFiberCornerFullRadius" type="number" min="0.1" max="1000" step="0.5" value="8"></div>
                 <div class="fieldGroup"><label for="coreFiberCornerMaxExtrusionScale">最大挤出倍率</label><input id="coreFiberCornerMaxExtrusionScale" type="number" min="1" max="5" step="0.05" value="1.25"></div>
                 <div class="fieldGroup"><label for="coreFiberCornerCurvatureWindow">曲率滑窗 mm</label><input id="coreFiberCornerCurvatureWindow" type="number" min="0.1" max="50" step="0.1" value="1.5"></div>
+              </div>
+            </div>
+            <div class="coreParameterSubgroup">
+              <h5 title="每条纤维路径开始前，先空移至从起点向零件外延外扩 X 且抬高 X 的切入点，再沿 1/4 圆弧以纤维起始切入速度零挤出切入起点，避免预留纤维丝堆叠。">起始切入（1/4 圆弧）</h5>
+              <div class="prusaSettingsGrid">
+                <div class="fieldGroup compactOptions"><label class="checkboxLabel" for="coreFiberLeadInEnabled"><input id="coreFiberLeadInEnabled" type="checkbox"> 启用纤维起始切入</label></div>
+                <div class="fieldGroup"><label for="coreFiberLeadInDistance">纤维起始切入距离 mm</label><input id="coreFiberLeadInDistance" type="number" min="0" max="50" step="0.5" value="3"></div>
+                <div class="fieldGroup"><label for="coreFiberLeadInFeed">纤维起始切入速度 mm/s</label><input id="coreFiberLeadInFeed" type="number" min="0.001" max="100" step="0.5" value="5"></div>
               </div>
             </div>
           </section>
@@ -11003,7 +11507,7 @@ def _index_html() -> str:
               </div>
               <div class="fieldGroup">
                 <label for="part_height_mm" class="tooltipLabel" data-tooltip="期望最终物理厚度（mm）。最终按当前 Core 实际树脂层高取最近整层数。">厚度 mm</label>
-                <input id="part_height_mm" type="number" min="0.001" step="0.1" value="8">
+                <input id="part_height_mm" type="number" min="0.001" step="0.1" value="7">
               </div>
               <div class="fieldGroup">
                 <label for="base_cell_size_mm" class="tooltipLabel" data-tooltip="正六边形孔洞参考边长 a（mm），连续纤维丝束按 2 mm 宽度贴壁生成。">六边形边长 mm</label>
@@ -11012,14 +11516,41 @@ def _index_html() -> str:
               <div class="fieldGroup" id="bendingPhaseField">
                 <label for="continuous_course_phase" class="tooltipLabel" data-tooltip="控制蜂窝胞元相对跨中加载线的相位；斜边中点使跨中落在斜壁中点，曲面相位不变。">蜂窝相位</label>
                 <select id="continuous_course_phase">
-                  <option value="bending_zigzag_midline" selected>斜边中点</option>
-                  <option value="centered">居中相位</option>
+                  <option value="bending_zigzag_midline">斜边中点</option>
+                  <option value="centered" selected>居中相位</option>
                 </select>
               </div>
               <div class="fieldGroup" id="bendingSpanField">
                 <label for="bending_span_preview_mm" class="tooltipLabel" data-tooltip="三点弯曲下支承跨度（mm）。曲面预览中以零件长度中心线为加载线、向两侧各偏置半跨度展示支撑线；切片后不展示，不改变打印路径。">弯曲跨度 mm</label>
-                <input id="bending_span_preview_mm" type="number" min="0.001" step="any" value="96.92820323027551">
+                <input id="bending_span_preview_mm" type="number" min="0.001" step="any" value="70">
               </div>
+            </div>
+            <div class="honeycombSubRow">
+              <div class="fieldGroup honeycombCheckPill isActive" id="doubleWallOverlapPill">
+                <label for="double_wall_overlap_enabled" class="tooltipLabel checkboxLabel" data-tooltip="黄金方案 A（默认启用）：将共享水平双壁中心距由 2.0 mm 缩减为 2.0 - 搭接量以增强道间热熔合；配合「自动微调边长」可在不改外形宽度且零新增剪纤（0 碎段）的前提下使最外水平壁牢固咬入长边外框。"><input id="double_wall_overlap_enabled" type="checkbox" checked> 启用双壁搭接与外框咬合（防拉脱）</label>
+              </div>
+              <div id="doubleWallOverlapSettings" class="honeycombBrimInline">
+                <div class="fieldGroup">
+                  <label for="double_wall_overlap_mm" class="tooltipLabel" data-tooltip="内部相邻共享水平双壁的横向搭接量（mm），默认 0.20 mm（10% 道宽，对应排布距 1.80 mm）。">双壁搭接 mm</label>
+                  <input id="double_wall_overlap_mm" type="number" min="0" max="0.6" step="0.05" value="0.20">
+                </div>
+                <div class="fieldGroup">
+                  <label for="outer_frame_overlap_mm" class="tooltipLabel" data-tooltip="最外侧水平壁与矩形长边外轮廓中心线的实际重叠宽度（mm），默认 1.00 mm（50% 道宽，刚好贴合外框内沿不溢料）。">外框搭接 mm</label>
+                  <input id="outer_frame_overlap_mm" type="number" min="0.25" max="1.5" step="0.05" value="1.00">
+                </div>
+                <label for="outer_frame_overlap_auto_fit" class="tooltipLabel checkboxLabel" data-tooltip="开启后按目标外框搭接量自动微调等效蜂窝边长（如 60 mm 宽下 9.0 -> 9.43 mm），保证整行排布、严格 0 边缘碎段与 0 新增剪纤。"><input id="outer_frame_overlap_auto_fit" type="checkbox" checked> 自动微调边长（0 碎段）</label>
+              </div>
+              <div id="hcOverlapHint" class="honeycombDesignSummary"></div>
+              <div class="fieldGroup honeycombCheckPill isActive" id="resinStaggeredSeamPill">
+                <label for="resin_staggered_seam_enabled" class="tooltipLabel checkboxLabel" data-tooltip="方案 3B（默认启用）：仅在内部共享水平双壁的树脂层按奇偶层交替变宽偏缝（如 1.5/2.5 mm 交替），使接缝每层错开 2×偏移量且总壁宽恒定、总树脂量守恒；连续纤维保持对称居中、0 悬空、0 新增剪纤。"><input id="resin_staggered_seam_enabled" type="checkbox" checked> 启用树脂奇偶层变宽偏缝（3B 错缝防撕裂）</label>
+              </div>
+              <div id="resinStaggeredSeamSettings" class="honeycombBrimInline">
+                <div class="fieldGroup">
+                  <label for="resin_staggered_seam_offset_mm" class="tooltipLabel" data-tooltip="每层树脂接缝相对双壁中线的偏移量（mm），默认 0.50 mm（奇偶层接缝总错距 1.00 mm，对应双壁丝宽 1.50 / 2.50 mm 交替）。">偏缝偏移 mm</label>
+                  <input id="resin_staggered_seam_offset_mm" type="number" min="0.1" max="0.7" step="0.05" value="0.50">
+                </div>
+              </div>
+              <div id="hcStaggeredSeamHint" class="honeycombDesignSummary"></div>
             </div>
             <div hidden aria-hidden="true">
               <input id="wall_width_mm" value="2">
@@ -11151,7 +11682,7 @@ def _index_html() -> str:
             <h3>纤维、Brim 与导出选项</h3>
             <div class="honeycombOptionStack" id="honeycombStrategyControls">
               <div class="honeycombOptionRow">
-                <fieldset class="fiberStrategyToggle" id="honeycombFiberStrategy" aria-label="蜂窝结构连续纤维策略" title="曲面模式下，首个与末个纤维界面由设计 JSON 自动确定；纤维层范围由设计 JSON 的起始层与终止层规则自动确定。平面模式在除顶盖外的树脂层间生成纤维层；两者复用同一连续路径拓扑。">
+                <fieldset class="fiberStrategyToggle" id="honeycombFiberStrategy" aria-label="蜂窝结构连续纤维策略" title="曲面模式与平面模式采用统一的连续纤维铺设规则：首层仅打印树脂，从第 2 层树脂之后开始至倒数第 2 层树脂之后打印连续纤维，顶层仅打印树脂封顶；两者复用同一连续路径拓扑。">
                   <legend>连续纤维策略</legend>
                   <label><input id="conformalFiberEnabled" type="checkbox" checked> 启用连续纤维路径</label>
                 </fieldset>
@@ -11238,6 +11769,9 @@ def _index_html() -> str:
     const fiberUsageCard = document.getElementById('fiberUsageCard');
     const resinUsageLabel = document.getElementById('resinUsageLabel');
     const fiberUsageLabel = document.getElementById('fiberUsageLabel');
+    const printTimeEl = document.getElementById('printTime');
+    const printTimeCard = document.getElementById('printTimeCard');
+    const printTimeLabel = document.getElementById('printTimeLabel');
     const surfaceNpzCollisionResult = document.getElementById('surfaceNpzCollisionResult');
     const surfaceNpzInput = document.getElementById('surfaceNpzInput');
     const statusEl = document.getElementById('status');
@@ -11312,7 +11846,50 @@ def _index_html() -> str:
       }}
       return '-';
     }}
+    function formatPrintDuration(seconds) {{
+      const value = Number(seconds);
+      if (!Number.isFinite(value) || value < 0) return '-';
+      const total = Math.round(value);
+      const hours = Math.floor(total / 3600);
+      const minutes = Math.floor((total % 3600) / 60);
+      const secs = total % 60;
+      const pad2 = (n) => String(n).padStart(2, '0');
+      return `${{pad2(hours)}}:${{pad2(minutes)}}:${{pad2(secs)}}`;
+    }}
+    function updatePrintTimeKPI(preview) {{
+      const pt = preview?.print_time;
+      const source = pt?.source || 'none';
+      const totalSeconds = Number(pt?.total_seconds);
+      if (printTimeLabel) {{
+        printTimeLabel.textContent = '预计打印时间';
+      }}
+      if (!pt || !Number.isFinite(totalSeconds) || totalSeconds < 0) {{
+        if (printTimeCard) {{
+          printTimeCard.dataset.source = 'none';
+          printTimeCard.title = '预览时显示当前轨迹的预计总计打印耗时。';
+        }}
+        if (printTimeEl) printTimeEl.textContent = '-';
+        return;
+      }}
+      if (printTimeCard) printTimeCard.dataset.source = source;
+      const formatted = formatPrintDuration(totalSeconds);
+      if (printTimeEl) {{
+        printTimeEl.textContent = source === 'estimate' ? `约 ${{formatted}}` : formatted;
+      }}
+      if (printTimeCard) {{
+        const minutesText = (totalSeconds / 60).toFixed(1);
+        const basisText = source === 'estimate'
+          ? '口径：按当前路径长度、进给速度与估算切丝/换头耗时预估（不含加热与暂停等待）'
+          : (pt.basis === 'final_core_timing_sidecar'
+            ? '口径：最终 Core 轨迹规划耗时 + 切丝同步阻塞等待 + 换头固定耗时（与上位机一致，不含加热与暂停等待）'
+            : (pt.basis === 'final_core_npz_planned_time'
+              ? '口径：基于 Core NPZ planned_time_s + 切丝同步阻塞等待 + 换头固定耗时（不含加热与暂停等待）'
+              : '口径：基于 Core NPZ 轨迹采样行数估算（不含加热与暂停等待）'));
+        printTimeCard.title = `总计预计耗时 ${{formatted}}（约 ${{minutesText}} 分钟）；${{basisText}}`;
+      }}
+    }}
     function updateMaterialUsageKPI(preview) {{
+      updatePrintTimeKPI(preview);
       const usage = preview?.material_usage;
       const source = usage?.source || 'none';
       const prefix = source === 'estimate' ? '预估 ' : '';
@@ -11539,9 +12116,7 @@ def _index_html() -> str:
         if (selectedSolidExperiment) {{
           conformalSpecResult.textContent = `已识别${{selectedLatticeDesignLabel}}：${{part.length_mm}} × ${{part.width_mm}} mm；固定 ${{part.resin_layer_count}} 层实体树脂曲面 ZigZag，末层纤维、之上再覆一层满曲率树脂和第二条纤维路径。层高及工艺参数由当前 Core 设置决定；蜂窝纤维策略不适用，Brim 可用于首层附着。`;
         }} else {{
-          let fiberText = summary.design_kind === 'planar_honeycomb'
-            ? '；启用纤维时覆盖除顶盖外的树脂层间界面'
-            : '；启用纤维时按设计曲率区间自动确定层间界面';
+          let fiberText = '；启用纤维时默认从第 2 层至倒数第 2 层树脂之后铺设连续纤维（首层与顶层仅树脂）';
           conformalSpecResult.textContent = `已识别${{selectedLatticeDesignLabel}}模式：${{part.length_mm}} × ${{part.width_mm}} × ${{part.final_height_mm}} mm；${{lattice.wall_width_mm}} mm 墙体（${{lattice.wall_bead_count}} 条 2 mm 沉积道），单元边长 ${{lattice.base_cell_size_mm}} mm${{fiberText}}。实际树脂/纤维层高由当前 Core 工艺参数决定。`;
         }}
         selectedConformalSpec = file;
@@ -11587,12 +12162,13 @@ def _index_html() -> str:
         'coreResinPrimeSpeed', 'coreResinRetractLength', 'coreResinRetractSpeed',
         'coreResinLayerStartPrime', 'coreResinLayerEndRetract', 'coreResinCoastDistance',
         'coreResinLayerLastCoastDistance',
+        'coreResinPvaExtrusionScale', 'coreResinPvaFeed', 'coreResinPvaCornerMinSpeedRatio',
         'coreResinEOverride', 'coreFiberLayerHeight', 'coreFiberExtrusionScale',
         'coreFiberFeed', 'coreFiberFirstLayerFeed', 'coreFiberTemp',
         'coreFiberStartAccel',
         'coreFiberCornerEffectiveHalfWidth', 'coreFiberCornerStraightRadius',
         'coreFiberCornerFullRadius', 'coreFiberCornerMaxExtrusionScale',
-        'coreFiberCornerCurvatureWindow', 'coreTravelFeed',
+        'coreFiberCornerCurvatureWindow', 'coreFiberLeadInDistance', 'coreFiberLeadInFeed', 'coreTravelFeed',
         'coreFirstLayerTravelFeed', 'corePrimeSettle', 'coreDefaultA',
         'coreDefaultB', 'coreDefaultC', 'coreBuildPlateX', 'coreBuildPlateY',
         'corePartPositionX', 'corePartPositionY',
@@ -11616,9 +12192,22 @@ def _index_html() -> str:
         ['coreTravelExtrudeOverlap', 'core_enable_travel_extrude_overlap'],
         ['coreCutAbsoluteE', 'core_external_npz_cut_absolute_e'],
         ['coreFiberCornerOuterArcCompensation', 'core_fiber_corner_outer_arc_compensation'],
-        ['coreFiberCornerCapExtrusionRate', 'core_fiber_corner_cap_extrusion_rate']
+        ['coreFiberCornerCapExtrusionRate', 'core_fiber_corner_cap_extrusion_rate'],
+        ['coreFiberLeadInEnabled', 'core_fiber_lead_in_enabled'],
+        ['coreResinPvaCornerSlowdown', 'core_resin_pva_corner_slowdown']
       ]) {{
         formData.append(name, document.getElementById(id).checked ? 'true' : 'false');
+      }}
+    }}
+    function collectCurrentCoreSettingsObject() {{
+      try {{
+        const formData = new FormData();
+        appendCurrentCoreSettings(formData);
+        const out = {{}};
+        for (const [key, value] of formData.entries()) out[key] = String(value);
+        return out;
+      }} catch (_) {{
+        return null;
       }}
     }}
     conformalSliceButton.addEventListener('click', async () => {{
@@ -11857,6 +12446,7 @@ def _index_html() -> str:
     const showSolubleSupportInput = document.getElementById('showSolubleSupport');
     const showRaftPathsInput = document.getElementById('showRaftPaths');
     const showFiberPathsInput = document.getElementById('showFiberPaths');
+    const showFiberLeadInPathsInput = document.getElementById('showFiberLeadInPaths');
     const showFiberCutEventsInput = document.getElementById('showFiberCutEvents');
     const showTravelPathsInput = document.getElementById('showTravelPaths');
     const showCoreTravelPathsInput = document.getElementById('showCoreTravelPaths');
@@ -11948,6 +12538,9 @@ def _index_html() -> str:
       ['coreResinLayerEndRetract', 'core_resin_layer_end_retract', 'resin', 'layer_end_retract_mm'],
       ['coreResinCoastDistance', 'core_resin_coast_distance', 'resin', 'coast_distance_mm'],
       ['coreResinLayerLastCoastDistance', 'core_resin_layer_last_coast_distance', 'resin', 'layer_last_coast_distance_mm'],
+      ['coreResinPvaExtrusionScale', 'core_resin_pva_extrusion_scale', 'resin', 'pva_extrusion_scale'],
+      ['coreResinPvaFeed', 'core_resin_pva_feed', 'resin', 'pva_feed_mm_s'],
+      ['coreResinPvaCornerMinSpeedRatio', 'core_resin_pva_corner_min_speed_ratio', 'resin', 'pva_corner_min_speed_ratio'],
       ['coreResinEOverride', 'core_resin_e_override', 'resin', 'e_per_mm_override'],
       ['coreFiberLayerHeight', 'core_fiber_layer_height', 'fiber', 'layer_height_mm'],
       ['coreFiberExtrusionScale', 'core_fiber_extrusion_scale', 'fiber', 'extrusion_scale'],
@@ -11960,6 +12553,8 @@ def _index_html() -> str:
       ['coreFiberCornerFullRadius', 'core_fiber_corner_full_radius', 'fiber', 'corner_full_radius_mm'],
       ['coreFiberCornerMaxExtrusionScale', 'core_fiber_corner_max_extrusion_scale', 'fiber', 'corner_max_extrusion_scale'],
       ['coreFiberCornerCurvatureWindow', 'core_fiber_corner_curvature_window', 'fiber', 'corner_curvature_window_mm'],
+      ['coreFiberLeadInDistance', 'core_fiber_lead_in_distance', 'fiber', 'lead_in_distance_mm'],
+      ['coreFiberLeadInFeed', 'core_fiber_lead_in_feed', 'fiber', 'lead_in_feed_mm_s'],
       ['coreTravelFeed', 'core_travel_feed', 'root', 'travel_feed_mm_s'],
       ['coreFirstLayerTravelFeed', 'core_first_layer_travel_feed', 'root', 'first_layer_travel_feed_mm_s'],
       ['corePrimeSettle', 'core_prime_settle', 'root', 'prime_settle_s'],
@@ -11998,7 +12593,9 @@ def _index_html() -> str:
       ['coreTravelExtrudeOverlap', 'core_enable_travel_extrude_overlap', 'export', 'enable_travel_extrude_overlap'],
       ['coreCutAbsoluteE', 'core_external_npz_cut_absolute_e', 'export', 'external_npz_cut_absolute_e'],
       ['coreFiberCornerOuterArcCompensation', 'core_fiber_corner_outer_arc_compensation', 'fiber', 'corner_outer_arc_compensation_enabled'],
-      ['coreFiberCornerCapExtrusionRate', 'core_fiber_corner_cap_extrusion_rate', 'fiber', 'corner_cap_extrusion_rate']
+      ['coreFiberCornerCapExtrusionRate', 'core_fiber_corner_cap_extrusion_rate', 'fiber', 'corner_cap_extrusion_rate'],
+      ['coreFiberLeadInEnabled', 'core_fiber_lead_in_enabled', 'fiber', 'lead_in_enabled'],
+      ['coreResinPvaCornerSlowdown', 'core_resin_pva_corner_slowdown', 'resin', 'pva_corner_slowdown_enabled']
     ];
     const prusaNumberSettings = [
       ['layerHeight', 'layer_height'], ['firstLayerHeight', 'first_layer_height'],
@@ -12825,12 +13422,13 @@ def _index_html() -> str:
          'coreResinPrimeSpeed', 'coreResinRetractLength', 'coreResinRetractSpeed',
          'coreResinLayerStartPrime', 'coreResinLayerEndRetract', 'coreResinCoastDistance',
          'coreResinLayerLastCoastDistance',
+         'coreResinPvaExtrusionScale', 'coreResinPvaFeed', 'coreResinPvaCornerMinSpeedRatio',
          'coreResinEOverride', 'coreFiberLayerHeight', 'coreFiberExtrusionScale',
          'coreFiberFeed', 'coreFiberFirstLayerFeed', 'coreFiberTemp',
          'coreFiberStartAccel',
          'coreFiberCornerEffectiveHalfWidth', 'coreFiberCornerStraightRadius',
          'coreFiberCornerFullRadius', 'coreFiberCornerMaxExtrusionScale',
-         'coreFiberCornerCurvatureWindow', 'coreTravelFeed',
+         'coreFiberCornerCurvatureWindow', 'coreFiberLeadInDistance', 'coreFiberLeadInFeed', 'coreTravelFeed',
          'coreFirstLayerTravelFeed', 'corePrimeSettle', 'coreDefaultA',
          'coreDefaultB', 'coreDefaultC', 'coreBuildPlateX', 'coreBuildPlateY',
          'corePartPositionX', 'corePartPositionY',
@@ -12854,7 +13452,9 @@ def _index_html() -> str:
          ['coreTravelExtrudeOverlap', 'core_enable_travel_extrude_overlap'],
          ['coreCutAbsoluteE', 'core_external_npz_cut_absolute_e'],
          ['coreFiberCornerOuterArcCompensation', 'core_fiber_corner_outer_arc_compensation'],
-         ['coreFiberCornerCapExtrusionRate', 'core_fiber_corner_cap_extrusion_rate']
+         ['coreFiberCornerCapExtrusionRate', 'core_fiber_corner_cap_extrusion_rate'],
+         ['coreFiberLeadInEnabled', 'core_fiber_lead_in_enabled'],
+         ['coreResinPvaCornerSlowdown', 'core_resin_pva_corner_slowdown']
        ]) {{
          formData.append(name, document.getElementById(id).checked ? 'true' : 'false');
        }}
@@ -13129,6 +13729,7 @@ def _index_html() -> str:
       if (role === 'soluble_support' || role === 'soluble_support_interface') return showSolubleSupportInput.checked;
       if (role === 'raft') return showRaftPathsInput.checked;
       if (role === 'fiber') return showFiberPathsInput.checked;
+      if (role === 'fiber_lead_in') return showFiberLeadInPathsInput.checked;
       if (role === 'travel') return showTravelPathsInput.checked;
       if (role === 'core_travel' || role === 'layer_lift') return showCoreTravelPathsInput.checked;
       return showResinInfillInput.checked;
@@ -13149,7 +13750,9 @@ def _index_html() -> str:
       );
       for (const rawEntry of orderedMotionEntries) {{
         const kind = rawEntry.kind === 'travel' ? 'travel' : 'deposit';
-        const role = kind === 'travel' ? 'travel' : (rawEntry.role || 'infill');
+        const role = kind === 'travel'
+          ? (rawEntry.role === 'fiber_lead_in' ? 'fiber_lead_in' : 'travel')
+          : (rawEntry.role || 'infill');
         const points = rawEntry.points || rawEntry;
         if (points && points.length >= 1) {{
           // Keep the Core path identity on the normalized display entry.
@@ -13221,6 +13824,7 @@ def _index_html() -> str:
         showSolubleSupportInput,
         showRaftPathsInput,
         showFiberPathsInput,
+        showFiberLeadInPathsInput,
         showTravelPathsInput,
         showCoreTravelPathsInput,
       ].map((input) => input.checked ? '1' : '0').join('');
@@ -14190,6 +14794,15 @@ def _index_html() -> str:
         ctx.save();
         ctx.globalAlpha = opacity;
         if (entry.kind === 'travel') {{
+          if (entry.role === 'fiber_lead_in') {{
+            ctx.strokeStyle = '#00a8b5';
+            ctx.globalAlpha = opacity;
+            ctx.lineWidth = 2.4;
+            ctx.setLineDash([]);
+            drawPath(entry.points);
+            ctx.restore();
+            return;
+          }}
           ctx.strokeStyle = entry.role === 'core_travel'
             ? '#c2410c'
             : entry.role === 'layer_lift'
@@ -14322,7 +14935,9 @@ def _index_html() -> str:
         }};
         for (const entry of entries) {{
           if (entry.kind === 'travel') {{
-            const style = entry.role === 'core_travel'
+            const style = entry.role === 'fiber_lead_in'
+              ? {{ color: '#00a8b5', width: 2.4, dash: [], alpha: 1.0 }}
+              : entry.role === 'core_travel'
               ? {{ color: '#c2410c', width: 2.0, dash: [5, 4], alpha: 0.95 }}
               : entry.role === 'layer_lift'
                 ? {{ color: '#f59e0b', width: 2.2, dash: [2, 3], alpha: 0.95 }}
@@ -15137,6 +15752,7 @@ def _index_html() -> str:
       showSolubleSupportInput,
       showRaftPathsInput,
       showFiberPathsInput,
+      showFiberLeadInPathsInput,
       showFiberCutEventsInput,
       showTravelPathsInput
     ]) {{
@@ -15161,6 +15777,8 @@ def _index_html() -> str:
     const hcPersistedIds = [
       'part_length_mm', 'part_width_mm', 'part_height_mm',
       'base_cell_size_mm', 'continuous_course_phase', 'bending_span_preview_mm',
+      'double_wall_overlap_enabled', 'double_wall_overlap_mm', 'outer_frame_overlap_mm', 'outer_frame_overlap_auto_fit',
+      'resin_staggered_seam_enabled', 'resin_staggered_seam_offset_mm',
       'planar_part_enabled', 'curvature_x_enabled', 'curvature_y_enabled', 'surface_parameter_mode',
       'amplitude_mm', 'z_reference_mm', 'wave_count_x', 'wave_count_y',
       'wavelength_x_mm', 'wavelength_y_mm', 'phase_x_pi', 'phase_y_pi',
@@ -15171,9 +15789,12 @@ def _index_html() -> str:
       'honeycomb_align_x', 'honeycomb_align_x_mm', 'honeycomb_align_y', 'honeycomb_align_y_mm',
     ];
     const hcDefaults = {{
-      part_length_mm: '150', part_width_mm: '60', part_height_mm: '8',
-      base_cell_size_mm: '10', continuous_course_phase: 'bending_zigzag_midline',
-      bending_span_preview_mm: '96.92820323027551',
+      part_length_mm: '150', part_width_mm: '60', part_height_mm: '7',
+      base_cell_size_mm: '10', continuous_course_phase: 'centered',
+      bending_span_preview_mm: '70',
+      double_wall_overlap_enabled: true, double_wall_overlap_mm: '0.20',
+      outer_frame_overlap_mm: '1.00', outer_frame_overlap_auto_fit: true,
+      resin_staggered_seam_enabled: true, resin_staggered_seam_offset_mm: '0.50',
       planar_part_enabled: false, curvature_x_enabled: true, curvature_y_enabled: true,
       surface_parameter_mode: 'tensile_centered_wave_count',
       amplitude_mm: '1.5', z_reference_mm: '0', wave_count_x: '2.5', wave_count_y: '0.5',
@@ -15209,8 +15830,9 @@ def _index_html() -> str:
         out.curvature_x_enabled = 'false';
         out.curvature_y_enabled = 'false';
       }}
+      out.surface_start_layer_semantics = 'first_nonzero_curvature_physical';
       out.specimen_variant = 'bending';
-      out.bending_span_mm = document.getElementById('bending_span_preview_mm')?.value || '96.92820323027551';
+      out.bending_span_mm = document.getElementById('bending_span_preview_mm')?.value || '70';
       return out;
     }}
     function collectHoneycombStateObj() {{
@@ -15338,6 +15960,60 @@ def _index_html() -> str:
       const L = Number(document.getElementById('part_length_mm')?.value);
       const W = Number(document.getElementById('part_width_mm')?.value);
       const span = Number(document.getElementById('bending_span_preview_mm')?.value);
+      const overlapEnabled = Boolean(document.getElementById('double_wall_overlap_enabled')?.checked);
+      const overlapPill = document.getElementById('doubleWallOverlapPill');
+      const overlapBox = document.getElementById('doubleWallOverlapSettings');
+      const overlapHint = document.getElementById('hcOverlapHint');
+      const seamEnabled = Boolean(document.getElementById('resin_staggered_seam_enabled')?.checked);
+      const seamPill = document.getElementById('resinStaggeredSeamPill');
+      const seamBox = document.getElementById('resinStaggeredSeamSettings');
+      const seamHint = document.getElementById('hcStaggeredSeamHint');
+      const seamOffsetInput = document.getElementById('resin_staggered_seam_offset_mm');
+      if (seamPill) seamPill.classList.toggle('isActive', seamEnabled);
+      if (seamBox) seamBox.hidden = !seamEnabled;
+      if (seamHint) {{
+        seamHint.hidden = !seamEnabled;
+        if (seamEnabled) {{
+          const sOff = Number(seamOffsetInput?.value);
+          if (Number.isFinite(sOff) && sOff > 0 && sOff <= 0.75) {{
+            const wNarrow = (2.0 - sOff).toFixed(2);
+            const wWide = (2.0 + sOff).toFixed(2);
+            const totalStagger = (2.0 * sOff).toFixed(2);
+            seamHint.textContent = `方案 3B 已启用：奇偶层树脂接缝交替错开 ${{totalStagger}} mm（水平双壁丝宽 ${{wNarrow}} / ${{wWide}} mm 等面积动态变宽）；纤维保持对称居中、0 悬空、0 新增剪纤。`;
+          }} else {{
+            seamHint.textContent = '偏缝偏移量需在 0.10–0.70 mm 范围内。';
+          }}
+        }}
+      }}
+      const outerAutoFitEl = document.getElementById('outer_frame_overlap_auto_fit');
+      const outerOverlapInput = document.getElementById('outer_frame_overlap_mm');
+      if (overlapPill) overlapPill.classList.toggle('isActive', overlapEnabled);
+      if (overlapBox) overlapBox.hidden = !overlapEnabled;
+      const autoFitOn = Boolean(outerAutoFitEl ? outerAutoFitEl.checked : true);
+      if (outerOverlapInput) outerOverlapInput.disabled = !overlapEnabled || !autoFitOn;
+      if (overlapHint) {{
+        overlapHint.hidden = !overlapEnabled;
+        if (overlapEnabled) {{
+          const baseEdge = Number(document.getElementById('base_cell_size_mm')?.value);
+          const wallW = Number(document.getElementById('wall_width_mm')?.value) || 2.0;
+          const dwOv = Number(document.getElementById('double_wall_overlap_mm')?.value);
+          const outOv = Number(outerOverlapInput?.value);
+          const towW = 2.0;
+          const pw = Number.isFinite(dwOv) ? (towW - dwOv) : 1.8;
+          if (autoFitOn && Number.isFinite(W) && W > 0 && Number.isFinite(baseEdge) && baseEdge > 0 && Number.isFinite(outOv) && pw > 0.5) {{
+            const yTgt = (wallW * 0.5 + towW * 0.5) - outOv;
+            const estRp = Math.sqrt(3) * baseEdge + 2 * pw;
+            const targetSpan = W - 2 * yTgt + pw;
+            const nRows = Math.max(1, Math.round(targetSpan / estRp));
+            const effEdge = ((targetSpan / nRows) - 2 * pw) / Math.sqrt(3);
+            overlapHint.textContent = effEdge > 0.5
+              ? `黄金方案 A 已启用：双壁搭接 ${{dwOv.toFixed(2)}} mm（排布距 ${{pw.toFixed(2)}} mm）· 外框搭接 ${{outOv.toFixed(2)}} mm · 等效胞元边长 ${{effEdge.toFixed(2)}} mm（${{nRows * 2}} 条整通路径，0 碎段）。`
+              : '当前宽度/搭接组合无法自动适配整行，请增大宽度或减小外框搭接量。';
+          }} else if (Number.isFinite(dwOv) && pw > 0.5) {{
+            overlapHint.textContent = `双壁搭接已启用（手动边长）：双壁搭接 ${{dwOv.toFixed(2)}} mm（排布距 ${{pw.toFixed(2)}} mm），保持输入边长不变。`;
+          }}
+        }}
+      }}
       let spanNote = '';
       if (Number.isFinite(L) && L > 0 && Number.isFinite(span) && span > 0 && span < L) {{
         const loadX = L * 0.5;
@@ -15416,29 +16092,13 @@ def _index_html() -> str:
         }}
         throw new Error(data.error || '计算失败');
       }} catch (err) {{
-        // 历史保存的草稿参数若已不可打印，启动时自动回退为安全默认值，避免一打开就红字报错。
-        applyHoneycombStateObj(hcDefaults);
-        syncHoneycombControls({{ restoreAuto: true }});
+        // 保留用户已保存的界面参数，绝不自动覆盖，仅在预估栏提示当前错误原因。
         if (hcEstimateEl) {{
-          if (bar) bar.classList.add('isWarn');
-          hcEstimateEl.className = 'honeycombEstimateValue warn';
-          hcEstimateEl.textContent = '已回退为默认可用参数（上次保存的参数组合不可打印）';
-          hcEstimateEl.title = '原历史草稿报错：' + err.message;
+          if (bar) bar.classList.remove('isWarn');
+          hcEstimateEl.title = '';
+          hcEstimateEl.className = 'honeycombEstimateValue error';
+          hcEstimateEl.textContent = '预估失败：' + err.message;
         }}
-        try {{
-          const fbParams = new URLSearchParams(collectHoneycombDesignerParams());
-          fbParams.set('material_fiber_enabled', conformalFiberEnabled.checked ? 'true' : 'false');
-          const fbRes = await fetch('/api/material-estimate?' + fbParams.toString());
-          const fbData = await fbRes.json();
-          if (fbRes.ok && fbData.ok && hcEstimateEl) {{
-            const volCm3 = Number(fbData.R?.volume_mm3 || 0) / 1000;
-            const rFeedM = Number(fbData.R?.feed_mm || 0) / 1000;
-            const fFeedM = Number(fbData.F?.feed_mm || 0) / 1000;
-            hcEstimateEl.textContent = conformalFiberEnabled.checked
-              ? `已回退默认参数：树脂 ${{volCm3.toFixed(2)}} cm³（${{rFeedM.toFixed(2)}} m）· 纤维 ${{fFeedM.toFixed(2)}} m`
-              : `已回退默认参数：树脂 ${{volCm3.toFixed(2)}} cm³（${{rFeedM.toFixed(2)}} m）· 不含纤维`;
-          }}
-        }} catch (_) {{}}
         return false;
       }}
     }}
@@ -15498,6 +16158,7 @@ def _index_html() -> str:
           body: JSON.stringify({{
             params: collectHoneycombDesignerParams(),
             fiber_enabled: conformalFiberEnabled.checked,
+            core_params: collectCurrentCoreSettingsObject(),
           }}),
         }});
         const data = await res.json();
@@ -15524,7 +16185,13 @@ def _index_html() -> str:
             : `设计预估：树脂 ${{volCm3.toFixed(2)}} cm³（${{rFeedM.toFixed(2)}} m）· 不含纤维`;
         }}
         statusEl.className = 'status ok';
-        statusEl.textContent = '已更新主预览窗格：' + honeycombDesignLabel() + '（可直接左键旋转、滚轮缩放、切换层）。';
+        const overlapSummary = data.summary?.double_wall_overlap_enabled
+          ? `｜双壁搭接 ${{Number(data.summary.double_wall_overlap_mm || 0).toFixed(2)}} mm，外框搭接 ${{Number(data.summary.actual_outer_frame_overlap_mm || 0).toFixed(2)}} mm，等效边长 ${{Number(data.summary.effective_edge_mm || 0).toFixed(2)}} mm，每层 ${{data.summary.course_count}} 条路径`
+          : `｜每层 ${{data.summary?.course_count ?? '-'}} 条路径`;
+        const seamSummary = data.summary?.resin_staggered_seam_enabled
+          ? `｜3B 奇偶错缝 ±${{Number(data.summary.resin_staggered_seam_offset_mm || 0).toFixed(2)}} mm`
+          : '';
+        statusEl.textContent = '已更新主预览窗格：' + honeycombDesignLabel() + overlapSummary + seamSummary + '（可直接左键旋转、滚轮缩放、切换层）。';
       }} catch (err) {{
         if (seq !== hcPreviewSeq) return;
         statusEl.className = 'status error';
@@ -15562,7 +16229,9 @@ def _index_html() -> str:
         syncHoneycombControls({{ sourceId: event.target?.id || null }});
         saveHoneycombState();
         scheduleHoneycombEstimate();
-        if (event.target?.id === 'bending_span_preview_mm') scheduleLiveDesignPreviewIfActive();
+        if (['bending_span_preview_mm', 'double_wall_overlap_mm', 'outer_frame_overlap_mm', 'resin_staggered_seam_offset_mm', 'base_cell_size_mm'].includes(event.target?.id)) {{
+          scheduleLiveDesignPreviewIfActive();
+        }}
       }});
       hcForm.addEventListener('change', (event) => {{
         if (event.target?.id === 'transition_step_count') {{
@@ -15572,7 +16241,9 @@ def _index_html() -> str:
         syncHoneycombControls({{ sourceId: event.target?.id || null }});
         saveHoneycombState();
         scheduleHoneycombEstimate();
-        if (['planar_part_enabled', 'curvature_x_enabled', 'curvature_y_enabled', 'bending_span_preview_mm'].includes(event.target?.id)) {{
+        if (event.target?.id === 'double_wall_overlap_enabled' || event.target?.id === 'resin_staggered_seam_enabled') {{
+          requestConformalDesignPreview();
+        }} else if (['planar_part_enabled', 'curvature_x_enabled', 'curvature_y_enabled', 'bending_span_preview_mm', 'continuous_course_phase', 'double_wall_overlap_mm', 'outer_frame_overlap_mm', 'outer_frame_overlap_auto_fit', 'resin_staggered_seam_offset_mm'].includes(event.target?.id)) {{
           scheduleLiveDesignPreviewIfActive();
         }}
       }});

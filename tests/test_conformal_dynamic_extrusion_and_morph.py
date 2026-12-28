@@ -15,11 +15,17 @@ from kuka_slicer.conformal_lattice.continuous_course import (
     subdivide_polyline_xy,
 )
 from kuka_slicer.conformal_lattice.dynamic_extrusion import (
+    DEFAULT_FIBER_FILAMENT_DIAMETER_MM,
+    DEFAULT_FIBER_LINE_WIDTH_MM,
+    DEFAULT_FIBER_OCCUPANCY_FACTOR,
+    DEFAULT_MIN_EXTRUSION_RATIO,
     DynamicResinExtrusionConfig,
     apply_dynamic_resin_extrusion_to_job,
     compute_dynamic_resin_profile,
+    compute_layer_dynamic_resin_profiles,
     evaluate_segment_fiber_coverage_mask,
 )
+from kuka_slicer.surface_mapper.orientation import upward_normal_from_kuka_abc
 from kuka_slicer.conformal_lattice.material_estimate import estimate_material
 from kuka_slicer.conformal_lattice.material_source import prepare_material_source
 from kuka_slicer.conformal_lattice.pipeline import run_conformal_lattice_pipeline
@@ -94,6 +100,8 @@ def test_planar_pure_resin_and_fiber_dynamic_deduction_exact():
     core = _make_core_params(resin_h=0.5, fiber_h=0.1)
     e_nom = float(core.resin.e_per_mm())
     fiber_e_nom = float(core.fiber.e_per_mm())
+    stadium_single = (2.0 - 0.5) * 0.5 + 0.25 * np.pi * (0.5 ** 2)
+    fiber_solid_area = np.pi * (DEFAULT_FIBER_FILAMENT_DIAMETER_MM / 2.0) ** 2
 
     spec = load_conformal_lattice_spec(_planar_config())
     job_pr, _run_pr, _brim_pr, rep_pr = prepare_material_source(
@@ -101,36 +109,38 @@ def test_planar_pure_resin_and_fiber_dynamic_deduction_exact():
     )
     dyn_pr = rep_pr.report["dynamic_resin_extrusion"]
     assert dyn_pr["enabled"] is True
+    assert dyn_pr["format"] == "conformal_dynamic_resin_true_volume_v3"
     assert dyn_pr["fiber_enabled"] is False
     assert dyn_pr["with_fiber_segment_count"] == 0
-    assert dyn_pr["min_applied_extrusion_ratio"] == pytest.approx(1.0)
-    assert dyn_pr["max_applied_extrusion_ratio"] == pytest.approx(1.0)
-    for group in job_pr.material_paths:
-        assert group.material == "R"
-        for path, prof in zip(group.paths, group.extrusion):
-            seg_len = np.linalg.norm(np.diff(path[:, :3], axis=0), axis=1)
-            np.testing.assert_allclose(np.diff(prof), seg_len * e_nom, rtol=1e-9, atol=1e-9)
+    assert dyn_pr["max_applied_extrusion_ratio"] == pytest.approx(stadium_single, rel=1e-6)
+    assert dyn_pr["min_applied_extrusion_ratio"] <= stadium_single + 1e-6
+    assert dyn_pr["min_applied_extrusion_ratio"] > 0.70
 
     job_pf, _run_pf, _brim_pf, rep_pf = prepare_material_source(
         spec, core, {"conformal_fiber_enabled": ["true"]}
     )
     selected = set(rep_pf.resin_layer_indices)
     assert selected == set(range(1, 13))
+    assert DEFAULT_FIBER_FILAMENT_DIAMETER_MM == pytest.approx(0.6)
+    assert DEFAULT_FIBER_LINE_WIDTH_MM == pytest.approx(1.5)
+    assert DEFAULT_FIBER_OCCUPANCY_FACTOR == pytest.approx(1.0)
     dyn_pf = rep_pf.report["dynamic_resin_extrusion"]
-    assert dyn_pf["min_applied_extrusion_ratio"] == pytest.approx(0.8)
-    assert dyn_pf["max_applied_extrusion_ratio"] == pytest.approx(1.0)
+    assert dyn_pf["fiber_solid_area_mm2"] == pytest.approx(fiber_solid_area, rel=1e-9)
+    # Fiber layers strictly use 3-D arc length * fiber_e_nom (never volume-based).
+    total_f_len = 0.0
     for group in job_pf.material_paths:
         if group.material == "F":
             for path, prof in zip(group.paths, group.extrusion):
                 seg_len = np.linalg.norm(np.diff(path[:, :3], axis=0), axis=1)
+                total_f_len += float(np.sum(seg_len))
                 np.testing.assert_allclose(np.diff(prof), seg_len * fiber_e_nom, rtol=1e-9, atol=1e-9)
-            continue
-        roles = job_pf.meta["path_roles"]["R"][str(group.layer_index)]
-        has_fiber_below = (group.layer_index - 1) in selected
-        for path, prof, role in zip(group.paths, group.extrusion, roles):
-            seg_len = np.linalg.norm(np.diff(path[:, :3], axis=0), axis=1)
-            expected_ratio = 0.8 if (has_fiber_below and role == "conformal_continuous_course_fragment") else 1.0
-            np.testing.assert_allclose(np.diff(prof), seg_len * e_nom * expected_ratio, rtol=1e-9, atol=1e-9)
+    # Total deducted fiber volume across resin layers matches total solid prepreg volume.
+    expected_total_f_vol = total_f_len * fiber_solid_area
+    assert dyn_pf["total_deducted_fiber_volume_mm3"] == pytest.approx(expected_total_f_vol, rel=0.02)
+    # Unoverlapped interior inclined wall above fiber matches (stadium_single - fiber_solid_area).
+    expected_single_ratio = stadium_single - fiber_solid_area
+    assert dyn_pf["min_applied_extrusion_ratio"] <= expected_single_ratio + 1e-5
+    assert dyn_pf["max_applied_extrusion_ratio"] == pytest.approx(stadium_single, rel=1e-6)
 
     # Outer contour fiber has been removed and must be rejected.
     with pytest.raises(ValueError, match="print_outer_contour_fiber"):
@@ -152,7 +162,7 @@ def test_unequal_widths_occupancy_factor_and_partial_spatial_fiber_coverage():
     base_zs = np.asarray([0.25, 0.75, 1.25], dtype=np.float64)
     pts = np.asarray([[float(x), 5.0, 1.25] for x in range(0, 22, 2)], dtype=np.float64)
 
-    # Unequal fiber width (W_F=1.0 vs W_R=2.0): deduction = 1.0 * 0.1 / (2.0 * 0.5) = 0.10 -> 0.90x.
+    # Legacy rectangular / width*height deduction mode remains supported when explicitly requested.
     cfg_narrow_fiber = DynamicResinExtrusionConfig(
         nominal_resin_layer_height_mm=0.5,
         nominal_resin_line_width_mm=2.0,
@@ -160,9 +170,11 @@ def test_unequal_widths_occupancy_factor_and_partial_spatial_fiber_coverage():
         nominal_resin_e_per_mm=1.0,
         fiber_enabled=True,
         fiber_layer_indices=(1,),
+        fiber_filament_diameter_mm=None,
         fiber_line_width_mm=1.0,
         fiber_layer_height_mm=0.1,
         fiber_occupancy_factor=1.0,
+        use_stadium_cross_section=False,
     )
     prof_nf, _ = compute_dynamic_resin_profile(
         pts,
@@ -183,9 +195,11 @@ def test_unequal_widths_occupancy_factor_and_partial_spatial_fiber_coverage():
         nominal_resin_e_per_mm=1.0,
         fiber_enabled=True,
         fiber_layer_indices=(1,),
+        fiber_filament_diameter_mm=None,
         fiber_line_width_mm=2.0,
         fiber_layer_height_mm=0.1,
         fiber_occupancy_factor=0.5,
+        use_stadium_cross_section=False,
     )
     prof_pw, _ = compute_dynamic_resin_profile(
         pts,
@@ -198,8 +212,9 @@ def test_unequal_widths_occupancy_factor_and_partial_spatial_fiber_coverage():
     )
     np.testing.assert_allclose(np.diff(prof_pw), 2.0 * 0.94, rtol=1e-12, atol=1e-12)
 
-    # Partial spatial fiber coverage: fiber only lies along x in [0, 10], absent on x in [10, 20].
-    prev_fiber = [np.asarray([[0.0, 5.0], [10.0, 5.0]], dtype=np.float64)]
+    # Partial spatial fiber coverage with true prepreg solid volume (d_F=0.6 mm, W_F=1.5 mm):
+    # fiber lies along x in [0, 10], absent on x in [10, 20].
+    prev_fiber = [np.asarray([[0.0, 5.0, 0.85], [10.0, 5.0, 0.85]], dtype=np.float64)]
     mask = evaluate_segment_fiber_coverage_mask(pts[:, :2], prev_fiber, tolerance_mm=0.25)
     assert mask.tolist() == [True] * 5 + [False] * 5
     cfg_partial = DynamicResinExtrusionConfig(
@@ -208,8 +223,10 @@ def test_unequal_widths_occupancy_factor_and_partial_spatial_fiber_coverage():
         nominal_resin_e_per_mm=1.0,
         fiber_enabled=True,
         fiber_layer_indices=(1,),
-        fiber_line_width_mm=2.0,
+        fiber_filament_diameter_mm=0.6,
+        fiber_line_width_mm=1.5,
         fiber_layer_height_mm=0.1,
+        fiber_occupancy_factor=1.0,
     )
     prof_partial, stats_partial = compute_dynamic_resin_profile(
         pts,
@@ -221,7 +238,12 @@ def test_unequal_widths_occupancy_factor_and_partial_spatial_fiber_coverage():
         config=cfg_partial,
         prev_fiber_paths_xy=prev_fiber,
     )
-    expected_de = np.asarray([2.0 * 0.8] * 5 + [2.0 * 1.0] * 5, dtype=np.float64)
+    stadium_05 = (2.0 - 0.5) * 0.5 + 0.25 * np.pi * (0.5 ** 2)
+    af_solid = np.pi * (0.3 ** 2)
+    expected_de = np.asarray(
+        [2.0 * (stadium_05 - af_solid)] * 5 + [2.0 * stadium_05] * 5,
+        dtype=np.float64,
+    )
     np.testing.assert_allclose(np.diff(prof_partial), expected_de, rtol=1e-12, atol=1e-12)
     assert stats_partial["with_fiber_segments"] == 5
     assert stats_partial["without_fiber_segments"] == 5
@@ -365,6 +387,7 @@ def test_negative_net_area_hard_rejection_and_ratio_clamping_bounds():
         fiber_layer_indices=(0,),
         fiber_line_width_mm=2.0,
         fiber_layer_height_mm=0.1,
+        fiber_occupancy_factor=1.0,
     )
     with pytest.raises(ValueError, match="局部净树脂截面积 <= 0"):
         compute_dynamic_resin_profile(
@@ -377,7 +400,7 @@ def test_negative_net_area_hard_rejection_and_ratio_clamping_bounds():
             config=cfg,
         )
 
-    # Positive but below min_extrusion_ratio (0.25): dz=0.15, fiber=0.10 -> raw_ratio=0.10 -> clamped to 0.25.
+    # Positive but below min_extrusion_ratio (default 0.05): dz=0.15, stadium=0.2952, prepreg=0.2827 -> raw_ratio≈0.0124 -> clamped to 0.05.
     base_zs_low = np.asarray([0.25, 0.40], dtype=np.float64)
     prof_low, stats_low = compute_dynamic_resin_profile(
         np.asarray([[0.0, 0.0, 0.40], [10.0, 0.0, 0.40]], dtype=np.float64),
@@ -389,7 +412,7 @@ def test_negative_net_area_hard_rejection_and_ratio_clamping_bounds():
         config=cfg,
     )
     assert stats_low["clamped_segments"] == 1
-    assert float(prof_low[-1] - prof_low[0]) == pytest.approx(10.0 * 0.25)
+    assert float(prof_low[-1] - prof_low[0]) == pytest.approx(10.0 * DEFAULT_MIN_EXTRUSION_RATIO)
 
     # Positive but above max_extrusion_ratio (1.80): dz=1.20, no fiber -> raw_ratio=2.40 -> clamped to 1.80.
     base_zs_high = np.asarray([0.25, 1.45], dtype=np.float64)
@@ -433,10 +456,114 @@ def test_fast_material_estimate_matches_exact_dynamic_preparation():
     ):
         fast = estimate_material(cfg, fiber_enabled=True, core_params=core, exact=False)
         exact = estimate_material(cfg, fiber_enabled=True, core_params=core, exact=True)
-        assert fast["basis"] == "dynamic_local_layer_thickness_and_fiber_deduction_v2"
+        assert fast["basis"] == "dynamic_local_layer_thickness_curvature_and_prepreg_volume_v3"
         assert exact["basis"] == "authoritative_source_paths_before_core_fitting"
         assert fast["R"]["feed_mm"] == pytest.approx(exact["R"]["feed_mm"], rel=5e-3)
         assert fast["F"]["feed_mm"] == pytest.approx(exact["F"]["feed_mm"], rel=5e-3)
+
+
+def test_double_wall_3b_staggered_prepreg_volume_and_curvature_conservation():
+    """Verify exact 3-D volume conservation across 3B staggered seams, double-wall overlap, and curvature."""
+
+    surface = PlanarSurface()
+    alphas = np.asarray([0.0, 0.0, 0.0], dtype=np.float64)
+    base_zs = np.asarray([0.25, 0.75, 1.25], dtype=np.float64)
+    # Paired double wall (pitch=1.80, overlap=0.20) with 3B offset=0.50 (narrow 1.50, wide 2.50, shifted -0.25):
+    # Fibers sit centered at y=-0.90 and y=+0.90 (width 1.50 mm, diameter 0.60 mm).
+    r_narrow = np.asarray([[0.0, -1.15, 1.25], [20.0, -1.15, 1.25]], dtype=np.float64)
+    r_wide = np.asarray([[0.0, 0.65, 1.25], [20.0, 0.65, 1.25]], dtype=np.float64)
+    f_low = np.asarray([[0.0, -0.90, 0.85], [20.0, -0.90, 0.85]], dtype=np.float64)
+    f_high = np.asarray([[0.0, 0.90, 0.85], [20.0, 0.90, 0.85]], dtype=np.float64)
+
+    cfg = DynamicResinExtrusionConfig(
+        nominal_resin_layer_height_mm=0.5,
+        nominal_resin_line_width_mm=2.0,
+        nominal_resin_e_per_mm=1.0,
+        fiber_enabled=True,
+        fiber_layer_indices=(1,),
+        fiber_filament_diameter_mm=0.6,
+        fiber_line_width_mm=1.5,
+        fiber_layer_height_mm=0.1,
+        fiber_occupancy_factor=1.0,
+    )
+    profiles, stats = compute_layer_dynamic_resin_profiles(
+        [r_narrow, r_wide],
+        layer_index=2,
+        roles=["conformal_continuous_course_fragment", "conformal_continuous_course_fragment"],
+        surface=surface,
+        alpha_by_layer=alphas,
+        base_z_by_layer_mm=base_zs,
+        config=cfg,
+        prev_fiber_paths=[f_low, f_high],
+        segment_width_scales_per_path=[np.asarray([0.75]), np.asarray([1.25])],
+    )
+    # Owned widths must sum strictly to 3.80 mm (1.40 + 2.40).
+    assert stats[0]["min_w_eff_mm"] == pytest.approx(1.40, abs=1e-9)
+    assert stats[1]["min_w_eff_mm"] == pytest.approx(2.40, abs=1e-9)
+    # Total deducted fiber volume across narrow + wide tracks must equal exact 2 * A_F * L.
+    af = np.pi * (0.3 ** 2)
+    expected_f_vol = 2.0 * af * 20.0
+    assert stats[0]["fiber_deducted_volume_mm3"] + stats[1]["fiber_deducted_volume_mm3"] == pytest.approx(
+        expected_f_vol, rel=1e-12
+    )
+    # Total gross volume equals exact single fused 3.80 mm stadium cross-section * 20 mm.
+    expected_gross_vol = ((3.80 - 0.5) * 0.5 + 0.25 * np.pi * (0.5 ** 2)) * 20.0
+    assert stats[0]["gross_volume_mm3"] + stats[1]["gross_volume_mm3"] == pytest.approx(
+        expected_gross_vol, rel=1e-12
+    )
+    assert float((profiles[0][-1] - profiles[0][0]) + (profiles[1][-1] - profiles[1][0])) == pytest.approx(
+        expected_gross_vol - expected_f_vol, rel=1e-12
+    )
+
+    # Verify curvature shell factor: convex crest (< 1) vs concave trough (> 1) on full-curvature layer 7.
+    conf_cfg = conformal_lattice_config_payload(
+        {
+            "part_length_mm": ["150"],
+            "part_width_mm": ["60"],
+            "part_height_mm": ["7"],
+            "specimen_variant": ["bending"],
+            "wall_width_mm": ["2"],
+            "base_cell_size_mm": ["9"],
+            "amplitude_mm": ["1.5"],
+            "surface_parameter_mode": ["tensile_centered_wave_count"],
+            "wave_count_x": ["2.5"],
+            "wave_count_y": ["0.5"],
+            "surface_start_layer": ["2"],
+            "surface_start_layer_semantics": ["first_nonzero_curvature_physical"],
+            "layer_transition": ["linear"],
+            "double_wall_overlap_enabled": ["true"],
+            "double_wall_overlap_mm": ["0.20"],
+            "outer_frame_overlap_auto_fit": ["true"],
+            "outer_frame_overlap_mm": ["1.00"],
+            "resin_staggered_seam_enabled": ["true"],
+            "resin_staggered_seam_offset_mm": ["0.50"],
+            "samples_x": ["24"],
+            "samples_y": ["12"],
+        }
+    )
+    core = _make_core_params(resin_h=0.5, fiber_h=0.1)
+    spec = load_conformal_lattice_spec(conf_cfg)
+    job, run, _brim, rep = prepare_material_source(spec, core, {"conformal_fiber_enabled": ["true"]})
+    dyn = rep.report["dynamic_resin_extrusion"]
+    assert dyn["clamped_segment_count"] == 0
+    assert dyn["min_curvature_factor"] < 1.0
+    assert dyn["max_curvature_factor"] > 1.0
+    # Verify fiber is strictly offset along unit surface normal by 0.1 mm and E equals 3-D arc length.
+    surf = height_field_from_spec(spec)
+    emb_alphas = run.layer_embedding.report["alpha_by_layer"]
+    emb_zs = run.layer_embedding.report["base_z_by_layer_mm"]
+    for group in job.material_paths:
+        if group.material != "F":
+            continue
+        a_l = float(emb_alphas[group.layer_index])
+        bz_l = float(emb_zs[group.layer_index])
+        for path, prof in zip(group.paths, group.extrusion):
+            ds = np.linalg.norm(np.diff(path[:, :3], axis=0), axis=1)
+            np.testing.assert_allclose(np.diff(prof), ds * float(core.fiber.e_per_mm()), rtol=1e-10, atol=1e-10)
+            n_abc = upward_normal_from_kuka_abc(path[:, 3], path[:, 4], path[:, 5])
+            foot = path[:, :3] - 0.1 * n_abc
+            z_expected = bz_l + a_l * (np.asarray(surf.height(foot[:, 0], foot[:, 1])) - surf.z_reference_mm)
+            np.testing.assert_allclose(foot[:, 2], z_expected, atol=1e-9)
 
 
 def test_npz_exporter_preserves_varying_collinear_e_rate_and_runtime_4ms_frames(tmp_path: Path):

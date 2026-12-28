@@ -86,6 +86,10 @@ class ExternalNpzPreprocessorWindow(QtWidgets.QWidget):
         self.fiber_corner_curvature_window = self._spin(1.5, minimum=0.1, maximum=50.0)
         self.fiber_corner_cap_extrusion_rate = QtWidgets.QCheckBox()
         self.fiber_corner_cap_extrusion_rate.setChecked(True)
+        self.fiber_lead_in_enabled = QtWidgets.QCheckBox()
+        self.fiber_lead_in_enabled.setChecked(False)
+        self.fiber_lead_in_distance = self._spin(3.0, minimum=0.0, maximum=100.0)
+        self.fiber_lead_in_feed = self._spin(5.0, minimum=0.001, maximum=1000.0)
         self.travel_feed = self._spin(10.0)
         self.first_layer_travel_feed = self._spin(10.0, minimum=0.001)
         self.prime_settle_s = self._spin(0.5)
@@ -130,6 +134,8 @@ class ExternalNpzPreprocessorWindow(QtWidgets.QWidget):
             ("拐角最大挤出倍率", self.fiber_corner_max_extrusion_scale, "默认 B", self.default_b),
             ("曲率滑窗长度 mm", self.fiber_corner_curvature_window, "默认 C", self.default_c),
             ("外圈送丝速率封顶", self.fiber_corner_cap_extrusion_rate, "", QtWidgets.QLabel("")),
+            ("启用纤维起始切入", self.fiber_lead_in_enabled, "纤维起始切入距离 mm", self.fiber_lead_in_distance),
+            ("纤维起始切入速度 mm/s", self.fiber_lead_in_feed, "", QtWidgets.QLabel("")),
         ]
         for row, (left_label, left_widget, right_label, right_widget) in enumerate(rows, start=1):
             if left_label:
@@ -261,6 +267,9 @@ class ExternalNpzPreprocessorWindow(QtWidgets.QWidget):
         self.fiber_corner_max_extrusion_scale.setValue(params.fiber.corner_max_extrusion_scale)
         self.fiber_corner_curvature_window.setValue(params.fiber.corner_curvature_window_mm)
         self.fiber_corner_cap_extrusion_rate.setChecked(params.fiber.corner_cap_extrusion_rate)
+        self.fiber_lead_in_enabled.setChecked(params.fiber.lead_in_enabled)
+        self.fiber_lead_in_distance.setValue(params.fiber.lead_in_distance_mm)
+        self.fiber_lead_in_feed.setValue(params.fiber.lead_in_feed_mm_s)
         self.travel_feed.setValue(params.travel_feed_mm_s)
         self.first_layer_travel_feed.setValue(params.first_layer_travel_feed_mm_s)
         self.prime_settle_s.setValue(params.prime_settle_s)
@@ -299,6 +308,9 @@ class ExternalNpzPreprocessorWindow(QtWidgets.QWidget):
                 corner_max_extrusion_scale=self.fiber_corner_max_extrusion_scale.value(),
                 corner_curvature_window_mm=self.fiber_corner_curvature_window.value(),
                 corner_cap_extrusion_rate=self.fiber_corner_cap_extrusion_rate.isChecked(),
+                lead_in_enabled=self.fiber_lead_in_enabled.isChecked(),
+                lead_in_distance_mm=self.fiber_lead_in_distance.value(),
+                lead_in_feed_mm_s=self.fiber_lead_in_feed.value(),
             ),
             travel_feed_mm_s=self.travel_feed.value(),
             first_layer_travel_feed_mm_s=self.first_layer_travel_feed.value(),

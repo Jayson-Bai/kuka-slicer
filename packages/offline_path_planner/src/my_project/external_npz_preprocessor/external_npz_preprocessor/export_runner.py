@@ -17,6 +17,7 @@ from path_processing_core.npz_exporter import export_npz
 from path_processing_core.parallel_npz_exporter import export_npz_parallel_by_layer
 
 from .converter import source_job_to_parsed_commands
+from .dense_fiber_detection import detect_dense_fiber_covered_resin_layers
 from .process_params import ProcessParams
 from .source_gcode import load_source_gcode, with_fiber_paths
 from .source_npz import SourceJob, load_source_npz
@@ -271,6 +272,7 @@ def convert_source_job(
         params = replace(params, density=_SURFACE_MAPPED_DEFAULT_DENSITY)
     resolved_output = resolve_output_path(source_path, output_path)
     resolved_output.parent.mkdir(parents=True, exist_ok=True)
+    dense_fiber_report = detect_dense_fiber_covered_resin_layers(job, params)
     commands = source_job_to_parsed_commands(job, params)
     if commands_callback is not None:
         commands_callback(commands)
@@ -353,12 +355,18 @@ def convert_source_job(
             lrange = stage.get("layer_range")
             if isinstance(lrange, (list, tuple)) and len(lrange) == 2:
                 soluble_layers.extend(range(int(lrange[0]), int(lrange[1]) + 1))
+        soluble_layers_sorted = sorted(set(soluble_layers))
         export_kwargs["material_stages_manifest"] = {
             "stages": list(material_stages),
             "transitions": list(stage_transitions) if isinstance(stage_transitions, list) else [],
-            "soluble_support_layers": sorted(set(soluble_layers)),
+            "soluble_support_layers": soluble_layers_sorted,
             "soluble_support": dict(soluble_support_meta) if isinstance(soluble_support_meta, dict) else {},
         }
+        if soluble_layers_sorted and bool(params.resin.pva_corner_slowdown_enabled):
+            export_kwargs["pva_corner_slowdown"] = {
+                "enabled": True,
+                "min_speed_ratio": float(params.resin.pva_corner_min_speed_ratio),
+            }
     if export_params.fiber_retract_length_mm is not None:
         export_kwargs["fiber_retract_length_mm"] = export_params.fiber_retract_length_mm
     use_parallel_layers = (
@@ -373,11 +381,15 @@ def convert_source_job(
         and _commands_support_parallel_layers(commands)
     )
     if use_parallel_layers:
-        return export_npz_parallel_by_layer(
+        stats = export_npz_parallel_by_layer(
             commands,
             str(resolved_output),
             max_workers=_parallel_worker_budget(),
             reuse_workers=reuse_parallel_workers,
             **export_kwargs,
         )
-    return export_npz(commands, str(resolved_output), **export_kwargs)
+    else:
+        stats = export_npz(commands, str(resolved_output), **export_kwargs)
+    if isinstance(stats, dict):
+        stats["dense_fiber_resin_override"] = dense_fiber_report.to_summary_dict()
+    return stats

@@ -92,9 +92,12 @@ class CurveCommand:
     delta_e: float
     feedrate: float
     line: int
+    layer: int = 0
+    subtype: str = "UNKNOWN"
     raw: Optional[str] = None
-    # Optional start acceleration time override for this curve only.
+    # Optional start/end acceleration time override for this curve only.
     time_acc_s: Optional[float] = None
+    time_dec_s: Optional[float] = None
     target_v_in: Optional[float] = None
     target_v_out: Optional[float] = None
 

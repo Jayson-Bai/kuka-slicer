@@ -4,6 +4,7 @@ import importlib
 import io
 import inspect
 import json
+import math
 import zipfile
 
 import numpy as np
@@ -233,9 +234,9 @@ def test_main_ui_continuous_course_fiber_strategy_reaches_final_core_output(tmp_
     assert report["enabled"] is True
     assert report["mode"] == "continuous_course_network_v1"
     assert report["course_semantics"] == "every rectangle-clipped continuous-course fragment is an independent resin/F path with normal Core travel/cut boundaries"
-    assert report["layer_interface_source"] == "design_json_symmetric_nonzero_curvature"
-    assert report["after_resin_physical_layers"] == [2, 4]
-    assert report["resin_layer_indices"][0] == 1
+    assert report["layer_interface_source"] == "flat_resin_interlayer_policy_v2"
+    assert report["after_resin_physical_layers"] == [2, 3]
+    assert report["resin_layer_indices"] == [1, 2]
     assert report["total_fiber_path_count"] > 0
     assert report["automatic_resin_z_raise"] is False
     assert result["nominal_final_height_mm"] == pytest.approx(2.0)
@@ -321,8 +322,9 @@ def test_production_continuous_courses_replace_only_legacy_honeycomb_on_full_rec
     selected_courses = [path for path, role in zip(selected_resin.paths, selected_roles) if role == "conformal_continuous_course_fragment"]
     fiber = next(group for group in source_job.material_paths if group.material == "F" and group.layer_index == selected_layer)
     assert len(fiber.paths) == len(selected_courses) == 22
-    for resin_path, fiber_path in zip(selected_courses, fiber.paths):
-        np.testing.assert_allclose(resin_path[:, :2], fiber_path[:, :2])
+    resin_xy_keys = sorted(min(p[:, :2].tobytes(), p[::-1, :2].tobytes()) for p in selected_courses)
+    fiber_xy_keys = sorted(min(p[:, :2].tobytes(), p[::-1, :2].tobytes()) for p in fiber.paths)
+    assert fiber_xy_keys == resin_xy_keys
 
 
 def test_height_guided_conformal_stack_hits_designer_height_with_and_without_fiber():
@@ -376,22 +378,24 @@ def test_height_guided_conformal_stack_hits_designer_height_with_and_without_fib
     assert result.report["automatic_resin_z_raise"] is False
     dynamic_report = result.report["dynamic_resin_extrusion"]
     assert dynamic_report["enabled"] is True
-    assert dynamic_report["format"] == "conformal_dynamic_resin_fiber_aware_v2"
+    assert dynamic_report["format"] == "conformal_dynamic_resin_true_volume_v3"
     assert dynamic_report["fiber_enabled"] is True
     assert dynamic_report["with_fiber_segment_count"] > 0
     assert dynamic_report["min_net_resin_height_mm"] > 0.0
     post_fiber = result.report["post_fiber_resin_extrusion_height"]
     assert post_fiber["enabled"] is True
-    assert post_fiber["policy"] == "dynamic_local_layer_thickness_and_fiber_deduction_v2"
+    assert post_fiber["policy"] == "dynamic_local_layer_thickness_curvature_and_prepreg_volume_v3"
     assert post_fiber["affected_resin_layer_indices"] == list(range(2, 14))
     layer1_group = next(
         group for group in source_job.material_paths
         if group.material == "R" and group.layer_index == 1
     )
     assert layer1_group.extrusion is not None
+    stadium_free_ratio = 1.0 - (1.0 - 0.25 * math.pi) * 0.5 / 2.0
     for path, profile in zip(layer1_group.paths, layer1_group.extrusion):
         length_mm = float(np.linalg.norm(np.diff(path[:, :3], axis=0), axis=1).sum())
-        assert float(profile[-1] - profile[0]) == pytest.approx(length_mm, rel=1e-6)
+        total_e = float(profile[-1] - profile[0])
+        assert stadium_free_ratio * length_mm - 1e-5 <= total_e <= length_mm + 1e-5
     for layer_index in (2, 11):
         resin_group = next(
             group for group in source_job.material_paths
@@ -604,10 +608,13 @@ def test_main_ui_planar_fiber_enabled_keeps_resin_only_height_grid(tmp_path: Pat
     assert result["fiber_reinforcement"]["automatic_resin_z_raise"] is False
     dyn = result["fiber_reinforcement"]["dynamic_resin_extrusion"]
     assert dyn["enabled"] is True
-    assert dyn["format"] == "conformal_dynamic_resin_fiber_aware_v2"
+    assert dyn["format"] == "conformal_dynamic_resin_true_volume_v3"
     assert dyn["with_fiber_segment_count"] > 0
-    assert dyn["min_applied_extrusion_ratio"] == pytest.approx(0.8)
-    assert dyn["max_applied_extrusion_ratio"] == pytest.approx(1.0)
+    expected_free_fiber_ratio = (
+        2.0 * 0.5 - (1.0 - 0.25 * math.pi) * 0.5 * 0.5 - math.pi * 0.3 * 0.3
+    ) / (2.0 * 0.5)
+    assert dyn["min_applied_extrusion_ratio"] == pytest.approx(expected_free_fiber_ratio, abs=0.05)
+    assert 0.90 < dyn["max_applied_extrusion_ratio"] <= 1.0
 
 
 def test_bending_continuous_courses_and_fiber_use_the_full_rectangle_without_grips():
@@ -663,8 +670,9 @@ def test_bending_continuous_courses_and_fiber_use_the_full_rectangle_without_gri
     selected_roles = source_job.meta["path_roles"]["R"][str(selected_layer)]
     selected_courses = [path for path, role in zip(selected_resin.paths, selected_roles) if role == "conformal_continuous_course_fragment"]
     assert len(fiber.paths) == len(selected_courses)
-    for resin_path, fiber_path in zip(selected_courses, fiber.paths):
-        np.testing.assert_allclose(resin_path[:, :2], fiber_path[:, :2])
+    resin_xy_keys = sorted(min(p[:, :2].tobytes(), p[::-1, :2].tobytes()) for p in selected_courses)
+    fiber_xy_keys = sorted(min(p[:, :2].tobytes(), p[::-1, :2].tobytes()) for p in fiber.paths)
+    assert fiber_xy_keys == resin_xy_keys
 
 
 def test_boundary_clipped_continuous_courses_are_retained_as_independent_paths():
@@ -709,8 +717,9 @@ def test_boundary_clipped_continuous_courses_are_retained_as_independent_paths()
     fiber = next(group for group in source_job.material_paths if group.material == "F" and group.layer_index == result.resin_layer_indices[0])
     resin_fragments = [path for path, role in zip(resin.paths, roles) if role == "conformal_continuous_course_fragment"]
     assert len(resin_fragments) == len(fiber.paths) == 14
-    for resin_path, fiber_path in zip(resin_fragments, fiber.paths):
-        np.testing.assert_allclose(resin_path[:, :2], fiber_path[:, :2])
+    resin_xy_keys = sorted(min(p[:, :2].tobytes(), p[::-1, :2].tobytes()) for p in resin_fragments)
+    fiber_xy_keys = sorted(min(p[:, :2].tobytes(), p[::-1, :2].tobytes()) for p in fiber.paths)
+    assert fiber_xy_keys == resin_xy_keys
 
 
 def test_x_fiber_strategy_accepts_default_vertical_wall_honeycomb():
@@ -1772,3 +1781,64 @@ def test_core_ui_exposes_and_parses_fiber_corner_outer_arc_compensation():
             },
             process_params_mod,
         )
+
+
+def test_main_ui_honeycomb_defaults_and_physical_start_layer_semantics():
+    from kuka_slicer.conformal_lattice.material_estimate import estimate_material
+    from kuka_slicer.ui_server import _build_conformal_design_preview_payload
+
+    html = _index_html()
+    assert "out.surface_start_layer_semantics = 'first_nonzero_curvature_physical';" in html
+    assert "part_height_mm: '7'" in html
+    assert "base_cell_size_mm: '10'" in html
+    assert "continuous_course_phase: 'centered'" in html
+    assert "bending_span_preview_mm: '70'" in html
+    assert "double_wall_overlap_enabled: true" in html
+    assert "resin_staggered_seam_enabled: true, resin_staggered_seam_offset_mm: '0.50'" in html
+    assert "已回退为默认可用参数" not in html
+
+    default_params = {
+        "part_length_mm": ["150"],
+        "part_width_mm": ["60"],
+        "part_height_mm": ["7"],
+        "base_cell_size_mm": ["10"],
+        "continuous_course_phase": ["centered"],
+        "bending_span_preview_mm": ["70"],
+        "bending_span_mm": ["70"],
+        "double_wall_overlap_enabled": ["true"],
+        "double_wall_overlap_mm": ["0.20"],
+        "outer_frame_overlap_mm": ["1.00"],
+        "outer_frame_overlap_auto_fit": ["true"],
+        "resin_staggered_seam_enabled": ["true"],
+        "resin_staggered_seam_offset_mm": ["0.50"],
+        "planar_part_enabled": ["false"],
+        "curvature_x_enabled": ["true"],
+        "curvature_y_enabled": ["true"],
+        "surface_parameter_mode": ["tensile_centered_wave_count"],
+        "amplitude_mm": ["1.5"],
+        "z_reference_mm": ["0"],
+        "wave_count_x": ["2.5"],
+        "wave_count_y": ["0.5"],
+        "surface_start_layer": ["2"],
+        "surface_start_layer_semantics": ["first_nonzero_curvature_physical"],
+        "transition_step_count": ["6"],
+        "transition_step_policy": ["auto_to_midplane"],
+        "layer_transition": ["linear"],
+        "samples_x": ["49"],
+        "samples_y": ["49"],
+        "boundary_mode": ["clip"],
+        "wall_width_mm": ["2"],
+        "specimen_variant": ["bending"],
+    }
+    config = conformal_lattice_config_payload(default_params)
+    est = estimate_material(config, fiber_enabled=True)
+    assert est["R"]["layer_count"] == 14
+    assert est["F"]["layer_count"] == 12
+    assert est["R"]["volume_mm3"] > 0.0
+    assert est["F"]["feed_mm"] > 0.0
+
+    preview = _build_conformal_design_preview_payload(default_params, fiber_enabled=True)
+    assert preview["summary"]["final_height_mm"] == pytest.approx(7.0)
+    assert preview["summary"]["double_wall_overlap_enabled"] is True
+    assert preview["summary"]["resin_staggered_seam_enabled"] is True
+    assert preview["summary"]["resin_staggered_seam_offset_mm"] == pytest.approx(0.5)

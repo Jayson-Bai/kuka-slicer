@@ -111,13 +111,9 @@ def _course_length(path_xy, surface, alpha, base_z) -> float:
 
 def _fiber_interface_indices(spec, alpha) -> tuple[int, ...]:
     from ..fiber_interlayers import plan_flat_resin_interlayers
-    from .fiber_reinforcement import symmetric_curvature_fiber_schedule
 
-    if spec.source_provider == "planar":
-        schedule = plan_flat_resin_interlayers(range(len(alpha)))
-        return schedule.after_resin_layer_indices
-    _first, _last, selected = symmetric_curvature_fiber_schedule(alpha)
-    return selected
+    schedule = plan_flat_resin_interlayers(range(len(alpha)))
+    return schedule.after_resin_layer_indices
 
 
 def _compute_fast_estimate(config, *, fiber_enabled, core, core_explicit):
@@ -125,10 +121,18 @@ def _compute_fast_estimate(config, *, fiber_enabled, core, core_explicit):
     from .contracts import load_conformal_lattice_spec
     from .continuous_course import (
         DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM,
+        DEFAULT_RESIN_STAGGERED_SEAM_OFFSET_MM,
         build_continuous_course_plan,
+        build_resin_staggered_course_xy,
         subdivide_polyline_xy,
+        subdivide_polyline_xy_with_segment_scales,
     )
-    from .dynamic_extrusion import DynamicResinExtrusionConfig, compute_dynamic_resin_profile
+    from .dynamic_extrusion import (
+        DEFAULT_FIBER_FILAMENT_DIAMETER_MM,
+        DEFAULT_FIBER_LINE_WIDTH_MM,
+        DynamicResinExtrusionConfig,
+        compute_layer_dynamic_resin_profiles,
+    )
     from .surface_field import has_nonzero_surface_curvature, height_field_from_spec
 
     spec = load_conformal_lattice_spec(json.dumps(config).encode("utf-8"))
@@ -140,10 +144,14 @@ def _compute_fast_estimate(config, *, fiber_enabled, core, core_explicit):
 
     fiber_indices = _fiber_interface_indices(spec, alpha)
     valid_fiber_layers = tuple(i for i in fiber_indices if 0 <= i < layer_count)
+    valid_fiber_set = set(valid_fiber_layers)
 
     resin = core.resin
     fiber = core.fiber
     resin_line_width = float(spec.manufacturing.get("nominal_bead_width_mm", RESIN_FIXED_BEAD_WIDTH_MM))
+    fiber_h = float(fiber.layer_height_mm) if fiber_enabled else 0.0
+    fiber_w = float(getattr(fiber, "line_width_mm", DEFAULT_FIBER_LINE_WIDTH_MM))
+    fiber_d = float(getattr(fiber, "filament_diameter_mm", DEFAULT_FIBER_FILAMENT_DIAMETER_MM))
     dyn_config = DynamicResinExtrusionConfig(
         nominal_resin_layer_height_mm=float(resin.layer_height_mm),
         nominal_resin_line_width_mm=resin_line_width,
@@ -151,10 +159,16 @@ def _compute_fast_estimate(config, *, fiber_enabled, core, core_explicit):
         nominal_resin_e_per_mm=float(resin.e_per_mm()),
         fiber_enabled=bool(fiber_enabled),
         fiber_layer_indices=valid_fiber_layers if fiber_enabled else (),
-        fiber_line_width_mm=float(getattr(fiber, "line_width_mm", 2.0)),
-        fiber_layer_height_mm=float(fiber.layer_height_mm) if fiber_enabled else 0.0,
+        fiber_line_width_mm=fiber_w,
+        fiber_layer_height_mm=fiber_h,
+        fiber_filament_diameter_mm=fiber_d,
+        fiber_extrusion_scale=float(fiber.e_per_mm()) if fiber_enabled else 1.0,
     )
 
+    staggered_resin = bool(spec.lattice.get("resin_staggered_seam_enabled", False))
+    seam_offset_mm = float(
+        spec.lattice.get("resin_staggered_seam_offset_mm", DEFAULT_RESIN_STAGGERED_SEAM_OFFSET_MM)
+    )
     sampled_courses_xy = tuple(
         subdivide_polyline_xy(xy, DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM)
         if should_subdivide
@@ -163,52 +177,77 @@ def _compute_fast_estimate(config, *, fiber_enabled, core, core_explicit):
     )
     perim_xy = _perimeter_xy(spec, should_subdivide)
 
+    def _embed_surface_xyz_and_normals(xy: np.ndarray, a_val: float, bz_val: float) -> tuple[np.ndarray, np.ndarray]:
+        h_val = np.asarray(surface.height(xy[:, 0], xy[:, 1]), dtype=np.float64)
+        xyz = np.column_stack((xy, bz_val + a_val * (h_val - surface.z_reference_mm)))
+        if abs(a_val) <= 1e-12:
+            norms = np.zeros_like(xyz)
+            norms[:, 2] = 1.0
+        else:
+            gx, gy = surface.gradient(xy[:, 0], xy[:, 1])
+            norms = np.column_stack((-a_val * np.asarray(gx, dtype=np.float64), -a_val * np.asarray(gy, dtype=np.float64), np.ones(len(xy))))
+            norms /= np.linalg.norm(norms, axis=1, keepdims=True)
+        return xyz, norms
+
     resin_length_mm = 0.0
     resin_feed_mm = 0.0
-    course_lengths: list[float] = []
+    fiber_length_mm = 0.0
+    prev_fiber_paths: list[np.ndarray] | None = None
     for index in range(layer_count):
         a = float(alpha[index])
         bz = float(base_z[index])
 
-        # Outer perimeter
-        h_p = np.asarray(surface.height(perim_xy[:, 0], perim_xy[:, 1]), dtype=np.float64)
-        pts_p = np.column_stack((perim_xy, bz + a * (h_p - surface.z_reference_mm)))
-        prof_p, _ = compute_dynamic_resin_profile(
-            pts_p,
+        pts_p, _ = _embed_surface_xyz_and_normals(perim_xy, a, bz)
+        layer_resin_paths: list[np.ndarray] = [pts_p]
+        layer_resin_roles: list[str] = ["conformal_outer_boundary"]
+        layer_resin_scales: list[np.ndarray | None] = [None]
+
+        if staggered_resin:
+            staggered_items = build_resin_staggered_course_xy(
+                plan, layer_index=index, seam_offset_mm=seam_offset_mm
+            )
+            resin_iter = [
+                subdivide_polyline_xy_with_segment_scales(xy, sc, DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM)
+                if should_subdivide
+                else (np.asarray(xy, dtype=np.float64), np.asarray(sc, dtype=np.float64))
+                for xy, sc in staggered_items
+            ]
+        else:
+            resin_iter = [(xy, None) for xy in sampled_courses_xy]
+
+        for xy, seg_scales in resin_iter:
+            pts_c, _ = _embed_surface_xyz_and_normals(xy, a, bz)
+            layer_resin_paths.append(pts_c)
+            layer_resin_roles.append("conformal_continuous_course_fragment")
+            layer_resin_scales.append(seg_scales)
+
+        profiles, _ = compute_layer_dynamic_resin_profiles(
+            layer_resin_paths,
             layer_index=index,
-            role="conformal_outer_boundary",
+            roles=layer_resin_roles,
             surface=surface,
             alpha_by_layer=alpha,
             base_z_by_layer_mm=base_z,
             config=dyn_config,
+            prev_fiber_paths=prev_fiber_paths,
+            segment_width_scales_per_path=layer_resin_scales,
         )
-        p_len = _polyline_length_mm(pts_p)
-        resin_length_mm += p_len
-        resin_feed_mm += float(prof_p[-1] - prof_p[0])
+        for pts_r, prof_r in zip(layer_resin_paths, profiles):
+            resin_length_mm += _polyline_length_mm(pts_r)
+            resin_feed_mm += float(prof_r[-1] - prof_r[0])
 
-        # Continuous honeycomb courses
-        layer_course_len = 0.0
-        for xy in sampled_courses_xy:
-            h_c = np.asarray(surface.height(xy[:, 0], xy[:, 1]), dtype=np.float64)
-            pts_c = np.column_stack((xy, bz + a * (h_c - surface.z_reference_mm)))
-            prof_c, _ = compute_dynamic_resin_profile(
-                pts_c,
-                layer_index=index,
-                role="conformal_continuous_course_fragment",
-                surface=surface,
-                alpha_by_layer=alpha,
-                base_z_by_layer_mm=base_z,
-                config=dyn_config,
-            )
-            c_len = _polyline_length_mm(pts_c)
-            layer_course_len += c_len
-            resin_feed_mm += float(prof_c[-1] - prof_c[0])
-        course_lengths.append(layer_course_len)
-        resin_length_mm += layer_course_len
-
-    fiber_length_mm = 0.0
-    if fiber_enabled and valid_fiber_layers:
-        fiber_length_mm = float(sum(course_lengths[i] for i in valid_fiber_layers))
+        # Embed normal-offset fiber paths for this layer so both fiber arc
+        # length and next layer's spatial fiber-volume deduction match Core exactly.
+        if fiber_enabled and index in valid_fiber_set:
+            curr_fiber_paths: list[np.ndarray] = []
+            for xy in sampled_courses_xy:
+                base_xyz, norms = _embed_surface_xyz_and_normals(xy, a, bz)
+                fiber_xyz = base_xyz + fiber_h * norms
+                curr_fiber_paths.append(fiber_xyz)
+                fiber_length_mm += _polyline_length_mm(fiber_xyz)
+            prev_fiber_paths = curr_fiber_paths
+        else:
+            prev_fiber_paths = None
 
     resin_volume_mm3 = resin_feed_mm * RESIN_FILAMENT_AREA_MM2
     fiber_feed_mm = fiber_length_mm * float(fiber.e_per_mm())
@@ -227,12 +266,13 @@ def _compute_fast_estimate(config, *, fiber_enabled, core, core_explicit):
             "layer_count": len(valid_fiber_layers) if fiber_enabled else 0,
             "path_count": 0,
         },
-        "basis": "dynamic_local_layer_thickness_and_fiber_deduction_v2",
+        "basis": "dynamic_local_layer_thickness_curvature_and_prepreg_volume_v3",
         "resin_e_per_mm": float(resin.e_per_mm()),
         "fiber_e_per_mm": float(fiber.e_per_mm()),
         "resin_layer_height_mm": float(resin.layer_height_mm),
         "fiber_layer_height_mm": float(fiber.layer_height_mm),
-        "fiber_line_width_mm": float(getattr(fiber, "line_width_mm", 2.0)),
+        "fiber_filament_diameter_mm": fiber_d,
+        "fiber_line_width_mm": fiber_w,
         "resin_extrusion_scale": float(resin.extrusion_scale),
         "bead_width_mm": resin_line_width,
         "filament_diameter_mm": RESIN_FILAMENT_DIAMETER_MM,

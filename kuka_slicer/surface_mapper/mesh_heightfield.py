@@ -272,9 +272,14 @@ def extract_mesh_bottom_heightfield(
 
     dz_dy, dz_dx = np.gradient(z_grid, step, step)
     grad_mag = np.hypot(dz_dx, dz_dy)
-    over = grad_mag > max_tan
+    # C^2 soft-knee slope saturation: exact below 80% of max_tan, smoothly approaching
+    # max_tan above so the robot wrist never hits a hard C^0 kink at the tilt ceiling.
+    knee_tan = 0.80 * max_tan
+    span_tan = max(1e-9, max_tan - knee_tan)
+    over = grad_mag > knee_tan
     if np.any(over):
-        scale = np.where(over, max_tan / np.maximum(grad_mag, 1e-12), 1.0)
+        soft_mag = np.where(over, knee_tan + span_tan * np.tanh((grad_mag - knee_tan) / span_tan), grad_mag)
+        scale = np.where(over, soft_mag / np.maximum(grad_mag, 1e-12), 1.0)
         dz_dx = dz_dx * scale
         dz_dy = dz_dy * scale
 

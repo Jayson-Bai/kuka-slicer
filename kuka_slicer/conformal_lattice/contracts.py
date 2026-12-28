@@ -159,6 +159,27 @@ def load_conformal_lattice_spec(data: bytes | str | Mapping[str, object]) -> Con
     course_phase = lattice.get("continuous_course_phase", "centered")
     if course_phase not in ("centered", "bending_zigzag_midline"):
         raise ValueError("lattice.continuous_course_phase must be centered or bending_zigzag_midline")
+    if "double_wall_overlap_enabled" in lattice:
+        if not isinstance(lattice["double_wall_overlap_enabled"], bool):
+            raise ValueError("lattice.double_wall_overlap_enabled must be a boolean")
+    if "double_wall_overlap_mm" in lattice:
+        overlap_mm = _finite(lattice["double_wall_overlap_mm"], "lattice.double_wall_overlap_mm")
+        if overlap_mm < 0.0 or overlap_mm >= 1.5:
+            raise ValueError("lattice.double_wall_overlap_mm must be in [0, 1.5)")
+    if "outer_frame_overlap_auto_fit" in lattice:
+        if not isinstance(lattice["outer_frame_overlap_auto_fit"], bool):
+            raise ValueError("lattice.outer_frame_overlap_auto_fit must be a boolean")
+    if "outer_frame_overlap_mm" in lattice:
+        outer_overlap_mm = _finite(lattice["outer_frame_overlap_mm"], "lattice.outer_frame_overlap_mm")
+        if outer_overlap_mm < 0.0 or outer_overlap_mm > 1.8:
+            raise ValueError("lattice.outer_frame_overlap_mm must be in [0, 1.8]")
+    if "resin_staggered_seam_enabled" in lattice:
+        if not isinstance(lattice["resin_staggered_seam_enabled"], bool):
+            raise ValueError("lattice.resin_staggered_seam_enabled must be a boolean")
+    if "resin_staggered_seam_offset_mm" in lattice:
+        seam_offset = _finite(lattice["resin_staggered_seam_offset_mm"], "lattice.resin_staggered_seam_offset_mm")
+        if seam_offset < 0.0 or seam_offset > 0.75:
+            raise ValueError("lattice.resin_staggered_seam_offset_mm must be in [0, 0.75]")
     if part:
         bead_count = lattice.get("wall_bead_count")
         if not isinstance(bead_count, int) or isinstance(bead_count, bool) or bead_count < 1:

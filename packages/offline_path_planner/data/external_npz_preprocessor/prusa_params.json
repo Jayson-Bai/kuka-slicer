@@ -74,7 +74,7 @@
     "prusa_support_curved_grid_step": 1.0,
     "prusa_support_curved_smooth_sigma": 2.0,
     "prusa_support_curved_max_slope_deg": 25.0,
-    "prusa_support_curved_max_thickness_ratio": 2.0,
+    "prusa_support_curved_max_thickness_ratio": 1.5,
     "prusa_support_curved_xy_expansion": 1.0,
     "prusa_support_curved_flat_base_layers": 0,
     "prusa_support_curved_mode": "freeform_conformal"

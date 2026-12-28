@@ -49,3 +49,36 @@ def kuka_abc_for_surface(
     a = np.arctan2(relative[..., 1, 0], relative[..., 0, 0])
     c = np.arctan2(relative[..., 2, 1], relative[..., 2, 2])
     return np.degrees(a), np.degrees(b), np.degrees(c)
+
+
+def upward_normal_from_kuka_abc(
+    a_deg: np.ndarray | float,
+    b_deg: np.ndarray | float,
+    c_deg: np.ndarray | float,
+) -> np.ndarray:
+    """Recover the upward unit surface normal from relative KUKA ``A-B-C`` angles.
+
+    Inverse of ``kuka_abc_for_surface``: since ``desired = relative @ _FLAT_TOOL_BASIS``
+    and ``+X_TOOL = -normal = relative @ [0, 0, -1]^T``, the upward normal is the
+    third column of ``Rz(A) @ Ry(B) @ Rx(C)``.
+    """
+
+    a = np.radians(np.asarray(a_deg, dtype=np.float64))
+    b = np.radians(np.asarray(b_deg, dtype=np.float64))
+    c = np.radians(np.asarray(c_deg, dtype=np.float64))
+    ca, sa = np.cos(a), np.sin(a)
+    cb, sb = np.cos(b), np.sin(b)
+    cc, sc = np.cos(c), np.sin(c)
+    normal = np.stack(
+        (
+            ca * sb * cc + sa * sc,
+            sa * sb * cc - ca * sc,
+            cb * cc,
+        ),
+        axis=-1,
+    )
+    norm = np.linalg.norm(normal, axis=-1, keepdims=True)
+    safe = np.where(norm > 1e-12, norm, 1.0)
+    unit = normal / safe
+    unit = np.where(norm > 1e-12, unit, np.asarray([0.0, 0.0, 1.0], dtype=np.float64))
+    return unit

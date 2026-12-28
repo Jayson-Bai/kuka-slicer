@@ -60,6 +60,14 @@ def process_params_from_dict(data: dict[str, Any]) -> ProcessParams:
         merged["resin"]["first_layer_feed_mm_s"] = merged["resin"]["feed_mm_s"]
     if "first_layer_feed_mm_s" not in fiber_data:
         merged["fiber"]["first_layer_feed_mm_s"] = merged["fiber"]["feed_mm_s"]
+    if "lead_in_feed_mm_s" not in fiber_data and "feed_mm_s" in fiber_data:
+        try:
+            fallback_lead_feed = 0.5 * float(merged["fiber"]["feed_mm_s"])
+        except (TypeError, ValueError):
+            fallback_lead_feed = float(defaults["fiber"]["lead_in_feed_mm_s"])
+        if not (fallback_lead_feed > 0.0):
+            fallback_lead_feed = float(defaults["fiber"]["lead_in_feed_mm_s"])
+        merged["fiber"]["lead_in_feed_mm_s"] = fallback_lead_feed
     if "first_layer_travel_feed_mm_s" not in data:
         merged["first_layer_travel_feed_mm_s"] = merged["travel_feed_mm_s"]
     if (

@@ -15,13 +15,13 @@ from .continuous_course import (
     DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM,
     build_continuous_course_plan,
     embed_continuous_course_plan,
+    embed_resin_staggered_course_plan,
     subdivide_polyline_xy,
 )
 from .fill_ratio_validation import FillRatioValidation, validate_realized_fill_ratio
-from .fiber_reinforcement import symmetric_curvature_fiber_schedule
 from ..fiber_interlayers import plan_flat_resin_interlayers
 from .height_planning import nearest_resin_layer_count
-from .layer_embedding import LayerEmbedding, _symmetric_alphas, embed_lattice_layers
+from .layer_embedding import LayerEmbedding, embed_lattice_layers
 from .lattice_generator import (
     ConformalLatticeGeometry,
     choose_boundary_safe_phase_origin,
@@ -57,6 +57,8 @@ class ConformalLatticeRun:
     # topology, mapped only after its planar geometry has been fixed.
     continuous_course_plan: ContinuousCoursePlan | None
     continuous_course_paths_by_layer: tuple[tuple[tuple[np.ndarray, np.ndarray], ...], ...]
+    resin_course_paths_by_layer: tuple[tuple[tuple[np.ndarray, np.ndarray], ...], ...] = ()
+    resin_course_segment_width_scales_by_layer: tuple[tuple[np.ndarray, ...], ...] = ()
 
     def preview_payload(self) -> dict[str, object]:
         """Return Gate 7 diagnostics without changing any generated geometry."""
@@ -282,6 +284,14 @@ def run_conformal_lattice_pipeline(
         if continuous_course_plan is not None
         else ()
     )
+    resin_staggered = bool(spec.lattice.get("resin_staggered_seam_enabled", False))
+    if continuous_course_plan is not None and resin_staggered:
+        resin_course_paths_by_layer, resin_course_segment_width_scales_by_layer = (
+            embed_resin_staggered_course_plan(continuous_course_plan, spec, layer_embedding)
+        )
+    else:
+        resin_course_paths_by_layer = ()
+        resin_course_segment_width_scales_by_layer = ()
     target_node_normals = _lattice_node_normals(domain, orientation, geometry)
     layer_tool_normals = _symmetric_tool_normals(target_node_normals, layer_embedding)
     outer_boundary, outer_boundary_tool_normals = (
@@ -314,6 +324,8 @@ def run_conformal_lattice_pipeline(
         path_graph=path_graph,
         continuous_course_plan=continuous_course_plan,
         continuous_course_paths_by_layer=continuous_course_paths_by_layer,
+        resin_course_paths_by_layer=resin_course_paths_by_layer,
+        resin_course_segment_width_scales_by_layer=resin_course_segment_width_scales_by_layer,
     )
 
 
@@ -709,27 +721,14 @@ def _physical_layer_schedule(
         fiber_height = float(fiber_layer_height_mm if fiber_layer_height_mm is not None else 0.0)
         if not math.isfinite(fiber_height) or fiber_height <= 0.0:
             raise ValueError("fiber_layer_height_mm must be positive and finite when planning continuous fiber")
-        surface_start = int(spec.layer_embedding.get("surface_start_layer", 0))
-        transition_steps = (
-            int(spec.layer_embedding["transition_step_count"])
-            if spec.layer_embedding.get("transition_step_policy", "auto_to_midplane") == "manual"
-            else None
-        )
         # Choose the resin grid exactly as for a resin-only part. Fiber is
         # covered by subsequent resin; it neither consumes height budget nor
-        # translates later resin centres. Select interfaces only afterward.
+        # translates later resin centres. Curved and planar honeycombs share
+        # the same interlayer schedule: layer 1 and the top cap stay
+        # resin-only, while continuous fiber runs from physical layer 2
+        # through the penultimate resin layer.
         count = nearest_resin_layer_count(final_height, nominal_height)
-        if spec.source_provider == "planar":
-            selected_layers = plan_flat_resin_interlayers(range(count)).after_resin_layer_indices
-        else:
-            transition = str(spec.layer_embedding.get("transition", "linear"))
-            alpha = _symmetric_alphas(
-                count,
-                surface_start_layer=surface_start,
-                transition_step_count=transition_steps,
-                transition=transition,  # type: ignore[arg-type]
-            )
-            _first, _last, selected_layers = symmetric_curvature_fiber_schedule(alpha)
+        selected_layers = plan_flat_resin_interlayers(range(count)).after_resin_layer_indices
         if not selected_layers:
             raise ValueError("target final height cannot accommodate the authored continuous-fiber schedule")
         actual_height = count * nominal_height

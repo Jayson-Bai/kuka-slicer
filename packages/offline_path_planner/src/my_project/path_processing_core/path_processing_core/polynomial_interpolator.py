@@ -17,9 +17,12 @@ import numpy as np
 
 from .types import Position, GlobalCurveCommand, validate_source_e_profile
 from .fiber_corner_extrusion import (
+    CornerSpeedSlowdownConfig,
     FiberCornerCompensationConfig,
+    active_corner_speed_slowdown,
     active_fiber_corner_config,
     apply_corner_extrusion_profile,
+    compute_corner_slowdown_timing_scales,
     compute_smoothed_timing_increments,
     kuka_abc_tool_normals,
     quaternion_tool_normals,
@@ -319,6 +322,24 @@ def _three_stage_sept_poly_batch(
     return out
 
 
+class _OrientationCubicSegments:
+    """Precomputed non-uniform monotone cubic Bezier quaternion segments (Kim-Kim-Shin).
+
+    Stores per-interval aligned start quaternions and Lie-algebra rotation vectors
+    ``(w1, w2, w3)`` built from non-uniform Fritsch-Carlson / Brodlie harmonic
+    tangents so global angular velocity is strictly C^1 continuous across arbitrary
+    knot spacing without overshoot or reverse ringing at corners / tilt plateaus.
+    """
+
+    __slots__ = ("q_starts", "w1s", "w2s", "w3s")
+
+    def __init__(self, q_starts, w1s, w2s, w3s) -> None:
+        self.q_starts = q_starts
+        self.w1s = w1s
+        self.w2s = w2s
+        self.w3s = w3s
+
+
 def _sample_kuka_orientation(
     normalized_u: float,
     parameters,
@@ -338,6 +359,8 @@ def _sample_kuka_orientation(
     right = min(len(parameters) - 1, right)
     span = parameters[right] - parameters[left]
     local = 0.0 if span <= 1e-12 else (normalized_u - parameters[left]) / span
+    if isinstance(tangents, _OrientationCubicSegments):
+        return _eval_cubic_quaternion_segment(tangents, left, local)
     if not tangents:
         slerp = quaternion_slerp_normalized if normalized_inputs else quaternion_slerp
         return slerp(quaternions[left], quaternions[right], local)
@@ -346,6 +369,36 @@ def _sample_kuka_orientation(
         tangents[left], tangents[right], local,
         normalized_inputs=normalized_inputs,
     )
+
+
+def _eval_cubic_quaternion_segment(
+    segments: _OrientationCubicSegments, index: int, t: float
+):
+    if index >= len(segments.q_starts):
+        index = len(segments.q_starts) - 1
+    om = 1.0 - t
+    t2 = t * t
+    t3 = t2 * t
+    b1 = 1.0 - om * om * om
+    b2 = (3.0 - 2.0 * t) * t2
+    b3 = t3
+    w1 = segments.w1s[index]
+    w2 = segments.w2s[index]
+    w3 = segments.w3s[index]
+    q = segments.q_starts[index]
+    if b1 > 0.0 and (w1[0] or w1[1] or w1[2]):
+        q = quaternion_multiply(
+            q, quaternion_from_rotation_vector((b1 * w1[0], b1 * w1[1], b1 * w1[2]))
+        )
+    if b2 > 0.0 and (w2[0] or w2[1] or w2[2]):
+        q = quaternion_multiply(
+            q, quaternion_from_rotation_vector((b2 * w2[0], b2 * w2[1], b2 * w2[2]))
+        )
+    if b3 > 0.0 and (w3[0] or w3[1] or w3[2]):
+        q = quaternion_multiply(
+            q, quaternion_from_rotation_vector((b3 * w3[0], b3 * w3[1], b3 * w3[2]))
+        )
+    return q
 
 
 def _quaternion_squad(
@@ -365,9 +418,103 @@ def _quaternion_squad(
     )
 
 
-def _build_orientation_tangents(quaternions):
-    """Build local SQUAD controls so angular velocity does not jump at knots."""
-    if len(quaternions) < 3:
+def _pchip_endpoint_slope(h0: float, h1: float, m0: float, m1: float) -> float:
+    """Monotone shape-preserving endpoint slope (Fritsch-Butland / PCHIP)."""
+    d = ((2.0 * h0 + h1) * m0 - h0 * m1) / (h0 + h1)
+    if d * m0 <= 0.0:
+        return 0.0
+    if m0 * m1 <= 0.0 and abs(d) > 3.0 * abs(m0):
+        return 3.0 * m0
+    if abs(d) > 3.0 * abs(m0):
+        return 3.0 * m0 if d > 0.0 else -3.0 * m0
+    return d
+
+
+def _build_orientation_tangents(quaternions, parameters=None):
+    """Build local orientation spline controls so angular velocity stays smooth.
+
+    When ``parameters`` are supplied, builds non-uniform shape-preserving
+    Kim-Kim-Shin cumulative cubic Bezier quaternion segments using Brodlie /
+    Fritsch-Carlson harmonic slopes, preventing overshoot and angular-acceleration
+    spikes across uneven knot spacings and tilt plateaus.  When ``parameters`` is
+    omitted, preserves legacy uniform SQUAD tangents for direct unit-test callers.
+    """
+    n = len(quaternions)
+    if parameters is not None and len(parameters) == n and n >= 2:
+        aligned = [normalize_quaternion(quaternions[0])]
+        for raw_q in quaternions[1:]:
+            q = normalize_quaternion(raw_q)
+            prev = aligned[-1]
+            if (prev[0] * q[0] + prev[1] * q[1] + prev[2] * q[2] + prev[3] * q[3]) < 0.0:
+                q = (-q[0], -q[1], -q[2], -q[3])
+            aligned.append(q)
+
+        hs: list[float] = []
+        slopes: list[tuple[float, float, float]] = []
+        rel_qs = []
+        for idx in range(n - 1):
+            h = max(1e-12, float(parameters[idx + 1]) - float(parameters[idx]))
+            hs.append(h)
+            rel_q = quaternion_multiply(quaternion_inverse(aligned[idx]), aligned[idx + 1])
+            rel_qs.append(rel_q)
+            d_vec = rotation_vector_from_quaternion(rel_q)
+            inv_h = 1.0 / h
+            slopes.append((d_vec[0] * inv_h, d_vec[1] * inv_h, d_vec[2] * inv_h))
+
+        vel: list[tuple[float, float, float]] = [(0.0, 0.0, 0.0)] * n
+        if n == 2:
+            vel[0] = slopes[0]
+            vel[1] = slopes[0]
+        else:
+            vel[0] = tuple(
+                _pchip_endpoint_slope(hs[0], hs[1], slopes[0][c], slopes[1][c])
+                for c in range(3)
+            )
+            vel[-1] = tuple(
+                _pchip_endpoint_slope(hs[-1], hs[-2], slopes[-1][c], slopes[-2][c])
+                for c in range(3)
+            )
+            for idx in range(1, n - 1):
+                h_prev = hs[idx - 1]
+                h_next = hs[idx]
+                m_prev = slopes[idx - 1]
+                m_next = slopes[idx]
+                w_prev = 2.0 * h_next + h_prev
+                w_next = h_next + 2.0 * h_prev
+                v_node = [0.0, 0.0, 0.0]
+                for c in range(3):
+                    a_s = m_prev[c]
+                    b_s = m_next[c]
+                    if a_s * b_s > 0.0:
+                        v_node[c] = (w_prev + w_next) / (w_prev / a_s + w_next / b_s)
+                vel[idx] = (v_node[0], v_node[1], v_node[2])
+
+        q_starts = []
+        w1s = []
+        w2s = []
+        w3s = []
+        for idx in range(n - 1):
+            h = hs[idx]
+            h3 = h / 3.0
+            v0 = vel[idx]
+            v1 = vel[idx + 1]
+            w1 = (h3 * v0[0], h3 * v0[1], h3 * v0[2])
+            w3 = (h3 * v1[0], h3 * v1[1], h3 * v1[2])
+            q_mid = quaternion_multiply(
+                quaternion_from_rotation_vector((-w1[0], -w1[1], -w1[2])),
+                quaternion_multiply(
+                    rel_qs[idx],
+                    quaternion_from_rotation_vector((-w3[0], -w3[1], -w3[2])),
+                ),
+            )
+            w2 = rotation_vector_from_quaternion(q_mid)
+            q_starts.append(aligned[idx])
+            w1s.append(w1)
+            w2s.append(w2)
+            w3s.append(w3)
+        return _OrientationCubicSegments(q_starts, w1s, w2s, w3s)
+
+    if n < 3:
         return list(quaternions)
     tangents = [quaternions[0]]
     for previous, current, following in zip(
@@ -390,6 +537,48 @@ def _build_orientation_tangents(quaternions):
         )
     tangents.append(quaternions[-1])
     return tangents
+
+
+def _smooth_orientation_abc_series(
+    aa: np.ndarray,
+    bb: np.ndarray,
+    cc: np.ndarray,
+    dt: float,
+    *,
+    sigma_s: float = 0.016,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Zero-phase point-symmetric Gaussian smoothing for dense 4 ms KUKA ABC series.
+
+    Eliminates sharp wrist angular-acceleration spikes at tight direction reversals
+    while keeping start/end orientations exact (0.0 deg endpoint error via odd-reflection
+    padding), preserving linear ramps exactly, and never exceeding the input peak angular
+    speed.  No-op for coarse ``dt`` (> 20 ms) or very short strokes (< 16 samples).
+    """
+    n = len(aa)
+    if dt <= 0.0 or dt > 0.02 or n < 16 or sigma_s <= 0.0:
+        return aa, bb, cc
+    sigma_frames = sigma_s / dt
+    if sigma_frames < 0.75:
+        return aa, bb, cc
+    radius = min(n - 2, max(2, int(round(3.0 * sigma_frames))))
+    if radius < 1:
+        return aa, bb, cc
+    offsets = np.arange(-radius, radius + 1, dtype=np.float64)
+    kernel = np.exp(-0.5 * (offsets / sigma_frames) ** 2)
+    kernel /= float(np.sum(kernel))
+
+    def _filter_one(arr: np.ndarray) -> np.ndarray:
+        if float(np.max(arr) - np.min(arr)) <= 1e-9:
+            return arr
+        left_pad = 2.0 * arr[0] - arr[radius:0:-1]
+        right_pad = 2.0 * arr[-1] - arr[-2 : n - radius - 2 : -1]
+        padded = np.concatenate((left_pad, arr, right_pad))
+        out = np.convolve(padded, kernel, mode="valid")
+        out[0] = arr[0]
+        out[-1] = arr[-1]
+        return out
+
+    return _filter_one(aa), _filter_one(bb), _filter_one(cc)
 
 
 def _orientation_refinement_parameters(parameters):
@@ -935,13 +1124,15 @@ def sample_global_curve_iter(
     max_angular_speed_deg_s: Optional[float] = None,
     profile: Optional[dict] = None,
     fiber_corner_compensation=None,
+    corner_speed_slowdown=None,
 ):
     """
     对一条全局 B 样条进行时间参数化并采样（生成器）.
 
     - 入口/出口 v/a/jerk 均为 0，对称加/减速时间固定。
     - 匀速段无法满足时自动退化为对称 S 曲线（速度整体下降，不超速）。
-    - 挤出按弧长比例分配，保持绝对挤出量不变；启用拐角外圈补偿时在弯曲处按测地曲率平滑提升。
+    - 挤出按弧长比例分配，保持绝对挤出量不变；启用拐角外圈补偿时在弯曲处按测地曲率平滑提升，
+      启用拐角降速（如 PVA 支撑）时按曲率平滑降低进给速度并保持 dE/ds 精确守恒。
     """
     if curve is None:
         return
@@ -950,8 +1141,9 @@ def sample_global_curve_iter(
         max_angular_speed_deg_s
     )
     corner_config = active_fiber_corner_config(fiber_corner_compensation)
+    slowdown_config = active_corner_speed_slowdown(corner_speed_slowdown)
     apply_corner_comp = (
-        corner_config is not None
+        (corner_config is not None or slowdown_config is not None)
         and curve.type != "TRAVEL"
         and float(curve.delta_e) > 0.0
     )
@@ -1027,7 +1219,6 @@ def sample_global_curve_iter(
 
         start_e = curve.e_val - curve.delta_e
         if apply_corner_comp:
-            assert corner_config is not None
             (
                 points,
                 point_qs,
@@ -1047,6 +1238,7 @@ def sample_global_curve_iter(
                 t_dec=t_dec,
                 max_angular_speed_deg_s=max_angular_speed_deg_s,
                 corner_config=corner_config,
+                slowdown_config=slowdown_config,
             )
         else:
             timing_seg_lengths = _smoothed_pose_timing_increments(
@@ -1295,7 +1487,7 @@ def sample_global_curve_iter(
     orientation_parameters = curve.orientation_parameters
     orientation_quaternions = curve.orientation_quaternions
     orientation_tangents = (
-        _build_orientation_tangents(orientation_quaternions)
+        _build_orientation_tangents(orientation_quaternions, orientation_parameters)
         if orientation_parameters and orientation_quaternions
         else None
     )
@@ -1305,9 +1497,13 @@ def sample_global_curve_iter(
         else None
     )
     sampling_orientation_tangents = (
-        [normalize_quaternion(value) for value in orientation_tangents]
-        if orientation_tangents
-        else None
+        orientation_tangents
+        if isinstance(orientation_tangents, _OrientationCubicSegments)
+        else (
+            [normalize_quaternion(value) for value in orientation_tangents]
+            if orientation_tangents
+            else None
+        )
     )
     end_pos = ctrl[-1]
     start_q = kuka_abc_to_quaternion(
@@ -1336,7 +1532,6 @@ def sample_global_curve_iter(
 
     comp_e_list = None
     if apply_corner_comp:
-        assert corner_config is not None
         (
             u_list,
             len_list,
@@ -1370,6 +1565,7 @@ def sample_global_curve_iter(
             t_dec=t_dec,
             max_angular_speed_deg_s=max_angular_speed_deg_s,
             corner_config=corner_config,
+            slowdown_config=slowdown_config,
         )
         u_min = knots[degree]
         u_max = knots[n_ctrl]
@@ -1433,6 +1629,45 @@ def sample_global_curve_iter(
     prev_s = 0.0
     lookup_idx = 0
     span = degree
+    precomputed_abc = None
+    if orientation_parameters and orientation_quaternions and dt > 0.0 and dt <= 0.02 and (num_steps + 1) >= 16:
+        _t_pose_pre0 = time.perf_counter()
+        _count = num_steps + 1
+        _aa = np.empty(_count, dtype=np.float64)
+        _bb = np.empty(_count, dtype=np.float64)
+        _cc = np.empty(_count, dtype=np.float64)
+        _prev_abc = (fixed_a, fixed_b, fixed_c)
+        _l_idx = 0
+        for _i in range(_count):
+            _t = _i * dt
+            _s_val = _three_stage_sept_poly(_t, corrected_total_time, t_acc, t_dec)
+            _s_clamped = 1.0 if _i == num_steps else max(0.0, min(1.0, _s_val))
+            _u, _l_idx = _lookup_u_from_target_len_monotonic(
+                _s_clamped * total_timing_length,
+                u_list,
+                timing_len_list,
+                total_timing_length,
+                _l_idx,
+            )
+            _nu = (_u - u_min) / u_span if u_span > 1e-12 else 0.0
+            _nu = max(0.0, min(1.0, _nu))
+            _q = _sample_kuka_orientation(
+                _nu,
+                orientation_parameters,
+                sampling_orientation_quaternions,
+                sampling_orientation_tangents,
+                normalized_inputs=True,
+            )
+            _pa, _pb, _pc = quaternion_to_kuka_abc(_q, near_deg=_prev_abc)
+            _prev_abc = (_pa, _pb, _pc)
+            _aa[_i] = _pa
+            _bb[_i] = _pb
+            _cc[_i] = _pc
+        _aa, _bb, _cc = _smooth_orientation_abc_series(_aa, _bb, _cc, dt)
+        precomputed_abc = (_aa, _bb, _cc)
+        if profile is not None:
+            profile["sample_pose_s"] += time.perf_counter() - _t_pose_pre0
+
     for i in range(num_steps + 1):
         t = i * dt
         s_norm = _three_stage_sept_poly(t, corrected_total_time, t_acc, t_dec)
@@ -1464,7 +1699,11 @@ def sample_global_curve_iter(
         t_pose0 = time.perf_counter()
         normalized_u = (u - u_min) / u_span if u_span > 1e-12 else 0.0
         normalized_u = max(0.0, min(1.0, normalized_u))
-        if orientation_parameters and orientation_quaternions:
+        if precomputed_abc is not None:
+            p.a = float(precomputed_abc[0][i])
+            p.b = float(precomputed_abc[1][i])
+            p.c = float(precomputed_abc[2][i])
+        elif orientation_parameters and orientation_quaternions:
             q = _sample_kuka_orientation(
                 normalized_u,
                 orientation_parameters,
@@ -1607,9 +1846,10 @@ def _prepare_polyline_corner_compensation(
     t_acc: float,
     t_dec: float,
     max_angular_speed_deg_s: Optional[float],
-    corner_config: FiberCornerCompensationConfig,
+    corner_config: Optional[FiberCornerCompensationConfig] = None,
+    slowdown_config: Optional[CornerSpeedSlowdownConfig] = None,
 ):
-    """Build a subdivided polyline grid with corner outer-arc E and look-ahead timing."""
+    """Build a subdivided polyline grid with corner outer-arc E and/or smooth corner slowdown."""
     n_pts = len(points)
     pts_xyz = np.array([(p.x, p.y, p.z) for p in points], dtype=np.float64)
     if e_profile is not None:
@@ -1621,12 +1861,17 @@ def _prepare_polyline_corner_compensation(
             cum_s[1:] = np.cumsum(np.asarray(seg_lengths, dtype=np.float64))
         base_e_vertices = start_e + float(delta_e) * (cum_s / float(total_length))
 
+    analysis_step = min(
+        cfg.analysis_step_mm()
+        for cfg in (corner_config, slowdown_config)
+        if cfg is not None
+    )
     grid_xyz, grid_s, grid_base_e, grid_seg_idx, grid_local_t = (
         subdivide_polyline_for_corner_analysis(
             pts_xyz,
             seg_lengths,
             base_e_vertices,
-            corner_config.analysis_step_mm(),
+            analysis_step,
         )
     )
     all_const_orient = all(
@@ -1671,19 +1916,38 @@ def _prepare_polyline_corner_compensation(
             for i in range(n_grid - 1)
         ]
 
-    comp_e, _, timing_scales = apply_corner_extrusion_profile(
-        grid_xyz,
-        grid_s,
-        grid_normals,
-        grid_base_e,
-        corner_config,
-    )
+    if corner_config is not None:
+        comp_e, _, timing_scales = apply_corner_extrusion_profile(
+            grid_xyz,
+            grid_s,
+            grid_normals,
+            grid_base_e,
+            corner_config,
+        )
+    else:
+        comp_e = grid_base_e
+        timing_scales = np.ones(max(0, n_grid - 1), dtype=np.float64)
+
+    eff_t_acc = t_acc
+    eff_t_dec = t_dec
+    if slowdown_config is not None:
+        slow_scales = compute_corner_slowdown_timing_scales(
+            grid_xyz,
+            grid_s,
+            grid_normals,
+            slowdown_config,
+        )
+        timing_scales = np.maximum(timing_scales, slow_scales)
+        if corner_config is None and slowdown_config.corner_ramp_s > 0.0:
+            eff_t_acc = min(float(t_acc), float(slowdown_config.corner_ramp_s))
+            eff_t_dec = min(float(t_dec), float(slowdown_config.corner_ramp_s))
+
     grid_seg_lengths = np.diff(grid_s).tolist()
     timing_seg_lengths = compute_smoothed_timing_increments(
         grid_seg_lengths,
         target_velocity=target_velocity,
-        t_acc=t_acc,
-        t_dec=t_dec,
+        t_acc=eff_t_acc,
+        t_dec=eff_t_dec,
         angles_deg=grid_angles,
         max_angular_speed_deg_s=max_angular_speed_deg_s,
         timing_scales=timing_scales,
@@ -1720,10 +1984,15 @@ def _prepare_spline_corner_compensation(
     t_acc: float,
     t_dec: float,
     max_angular_speed_deg_s: Optional[float],
-    corner_config: FiberCornerCompensationConfig,
+    corner_config: Optional[FiberCornerCompensationConfig] = None,
+    slowdown_config: Optional[CornerSpeedSlowdownConfig] = None,
 ):
-    """Build fine arc map, outer-arc compensated E, and look-ahead timing for a B-spline."""
-    step_cap = corner_config.analysis_step_mm()
+    """Build fine arc map, optional outer-arc E, and look-ahead corner timing for a B-spline."""
+    step_cap = min(
+        cfg.analysis_step_mm()
+        for cfg in (corner_config, slowdown_config)
+        if cfg is not None
+    )
     len_arr = np.asarray(len_list, dtype=np.float64)
     if len_arr.size >= 2 and float(np.max(np.diff(len_arr))) > step_cap * 1.25:
         needed_samples = min(
@@ -1794,18 +2063,37 @@ def _prepare_spline_corner_compensation(
         map_base_e[0] = ep_vals[0]
         map_base_e[-1] = ep_vals[-1]
 
-    comp_e_arr, _, timing_scales = apply_corner_extrusion_profile(
-        map_xyz,
-        len_arr,
-        map_normals,
-        map_base_e,
-        corner_config,
-    )
+    if corner_config is not None:
+        comp_e_arr, _, timing_scales = apply_corner_extrusion_profile(
+            map_xyz,
+            len_arr,
+            map_normals,
+            map_base_e,
+            corner_config,
+        )
+    else:
+        comp_e_arr = map_base_e
+        timing_scales = np.ones(max(0, len(len_arr) - 1), dtype=np.float64)
+
+    eff_t_acc = t_acc
+    eff_t_dec = t_dec
+    if slowdown_config is not None:
+        slow_scales = compute_corner_slowdown_timing_scales(
+            map_xyz,
+            len_arr,
+            map_normals,
+            slowdown_config,
+        )
+        timing_scales = np.maximum(timing_scales, slow_scales)
+        if corner_config is None and slowdown_config.corner_ramp_s > 0.0:
+            eff_t_acc = min(float(t_acc), float(slowdown_config.corner_ramp_s))
+            eff_t_dec = min(float(t_dec), float(slowdown_config.corner_ramp_s))
+
     timing_increments = compute_smoothed_timing_increments(
         np.diff(len_arr),
         target_velocity=target_velocity,
-        t_acc=t_acc,
-        t_dec=t_dec,
+        t_acc=eff_t_acc,
+        t_dec=eff_t_dec,
         angles_deg=timing_angles,
         max_angular_speed_deg_s=max_angular_speed_deg_s,
         timing_scales=timing_scales,
@@ -1834,6 +2122,7 @@ def sample_global_curve_columns(
     max_angular_speed_deg_s: Optional[float] = None,
     profile: Optional[dict] = None,
     fiber_corner_compensation=None,
+    corner_speed_slowdown=None,
 ) -> Optional[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
     """Columnar bit-exact sampler returning ``(x, y, z, a, b, c, e)`` float64 arrays.
 
@@ -1845,8 +2134,9 @@ def sample_global_curve_columns(
 
     max_angular_speed_deg_s = _validate_max_angular_speed(max_angular_speed_deg_s)
     corner_config = active_fiber_corner_config(fiber_corner_compensation)
+    slowdown_config = active_corner_speed_slowdown(corner_speed_slowdown)
     apply_corner_comp = (
-        corner_config is not None
+        (corner_config is not None or slowdown_config is not None)
         and curve.type != "TRAVEL"
         and float(curve.delta_e) > 0.0
     )
@@ -1938,7 +2228,6 @@ def sample_global_curve_columns(
 
         start_e = curve.e_val - curve.delta_e
         if apply_corner_comp:
-            assert corner_config is not None
             (
                 points,
                 point_qs,
@@ -1958,6 +2247,7 @@ def sample_global_curve_columns(
                 t_dec=t_dec,
                 max_angular_speed_deg_s=max_angular_speed_deg_s,
                 corner_config=corner_config,
+                slowdown_config=slowdown_config,
             )
         else:
             timing_seg_lengths = _smoothed_pose_timing_increments(
@@ -2170,7 +2460,7 @@ def sample_global_curve_columns(
     orientation_parameters = curve.orientation_parameters
     orientation_quaternions = curve.orientation_quaternions
     orientation_tangents = (
-        _build_orientation_tangents(orientation_quaternions)
+        _build_orientation_tangents(orientation_quaternions, orientation_parameters)
         if orientation_parameters and orientation_quaternions
         else None
     )
@@ -2180,9 +2470,13 @@ def sample_global_curve_columns(
         else None
     )
     sampling_orientation_tangents = (
-        [normalize_quaternion(value) for value in orientation_tangents]
-        if orientation_tangents
-        else None
+        orientation_tangents
+        if isinstance(orientation_tangents, _OrientationCubicSegments)
+        else (
+            [normalize_quaternion(value) for value in orientation_tangents]
+            if orientation_tangents
+            else None
+        )
     )
     end_pos = ctrl[-1]
     start_q = kuka_abc_to_quaternion(
@@ -2211,7 +2505,6 @@ def sample_global_curve_columns(
 
     comp_e_arr = None
     if apply_corner_comp:
-        assert corner_config is not None
         (
             u_list,
             len_list,
@@ -2245,6 +2538,7 @@ def sample_global_curve_columns(
             t_dec=t_dec,
             max_angular_speed_deg_s=max_angular_speed_deg_s,
             corner_config=corner_config,
+            slowdown_config=slowdown_config,
         )
         u_min = knots[degree]
         u_max = knots[n_ctrl]
@@ -2383,6 +2677,7 @@ def sample_global_curve_columns(
             aa[idx_i] = pa
             bb[idx_i] = pb
             cc[idx_i] = pc
+        aa, bb, cc = _smooth_orientation_abc_series(aa, bb, cc, dt)
     else:
         previous_abc = (fixed_a, fixed_b, fixed_c)
         aa = np.empty(count, dtype=np.float64)
@@ -2452,6 +2747,7 @@ def sample_global_curve(
     max_angular_speed_deg_s: Optional[float] = None,
     profile: Optional[dict] = None,
     fiber_corner_compensation=None,
+    corner_speed_slowdown=None,
 ) -> List[InterpolatedPoint]:
     """对一条全局 B 样条进行时间参数化并采样（列表版，兼容旧调用）."""
     return list(
@@ -2463,7 +2759,8 @@ def sample_global_curve(
             t_dec=t_dec,
             max_angular_speed_deg_s=max_angular_speed_deg_s,
             profile=profile,
-            fiber_corner_compensation=fiber_corner_compensation))
+            fiber_corner_compensation=fiber_corner_compensation,
+            corner_speed_slowdown=corner_speed_slowdown))
 
 
 __all__ = [

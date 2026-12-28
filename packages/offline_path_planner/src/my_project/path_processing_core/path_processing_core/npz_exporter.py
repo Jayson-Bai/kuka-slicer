@@ -41,6 +41,7 @@ _DEFAULT_SAMPLE_GLOBAL_CURVE_ITER = sample_global_curve_iter
 from .rsi_timing import RsiTimingAccumulator
 from .resin_coasting import ResinCoasting, validate_coasting_distance
 from .fiber_corner_extrusion import (
+    active_corner_speed_slowdown,
     active_fiber_corner_config,
     parse_fiber_corner_config,
 )
@@ -452,6 +453,7 @@ def export_npz(
     resin_coast_distance_mm: float = 0.0,
     resin_layer_last_coast_distance_mm: float | None = None,
     fiber_corner_compensation=None,
+    pva_corner_slowdown=None,
     _compress_npz: bool = True,
     _timing_target_layer: int | None = None,
     _initial_printed_max_z: float | None = None,
@@ -477,6 +479,16 @@ def export_npz(
     )
     parsed_fiber_corner_comp = parse_fiber_corner_config(fiber_corner_compensation)
     active_fiber_corner_comp = active_fiber_corner_config(parsed_fiber_corner_comp)
+    active_pva_corner_slowdown = active_corner_speed_slowdown(pva_corner_slowdown)
+    soluble_support_layer_set: set[int] = set()
+    if isinstance(material_stages_manifest, Mapping):
+        raw_sol_layers = material_stages_manifest.get("soluble_support_layers")
+        if isinstance(raw_sol_layers, (list, tuple, set)):
+            for l_val in raw_sol_layers:
+                try:
+                    soluble_support_layer_set.add(int(l_val))
+                except (TypeError, ValueError):
+                    pass
     coasting_e_offsets: dict[int, float] = {}
     tool_offset = _validated_direct_tool_offset(
         parsed_commands,
@@ -600,6 +612,7 @@ def export_npz(
         "resin_z_compensation": 8,
         "tool_change_bridge": 9,
         "resin_layer_end_wipe": 12,
+        "fiber_lead_in_arc": 13,
     }
     move_type_keys = np.array(list(move_type_map.keys()), dtype="S32")
     move_type_vals = np.array(list(move_type_map.values()), dtype=np.uint8)
@@ -1390,7 +1403,18 @@ def export_npz(
             and float(gc.delta_e) > 0.0
         ):
             sample_kwargs["fiber_corner_compensation"] = active_fiber_corner_comp
+        if (
+            active_pva_corner_slowdown is not None
+            and current_tool == 2
+            and not in_cut_sequence
+            and gc.type in ("PRINT", "PRINT_FIT")
+            and float(gc.delta_e) > 0.0
+            and int(layer) in soluble_support_layer_set
+            and str(getattr(gc, "raw", "") or "") != "external_npz_primeline"
+        ):
+            sample_kwargs["corner_speed_slowdown"] = active_pva_corner_slowdown
         time_acc_s = getattr(gc, "time_acc_s", None)
+        time_dec_s = getattr(gc, "time_dec_s", None)
         if is_waypoint_preserving_travel:
             points = [gc.start_pos, *gc.control_points]
             travel_length = sum(
@@ -1416,13 +1440,19 @@ def export_npz(
                 if time_acc_s is not None and float(time_acc_s) > 0.0
                 else 2.0
             )
-            t_dec_value = 2.0
+            t_dec_value = (
+                float(time_dec_s)
+                if time_dec_s is not None and float(time_dec_s) > 0.0
+                else 2.0
+            )
         if is_waypoint_preserving_travel:
             sample_kwargs["t_acc"] = t_acc_value
             sample_kwargs["t_dec"] = t_dec_value
         else:
             if time_acc_s is not None and float(time_acc_s) > 0.0:
                 sample_kwargs["t_acc"] = t_acc_value
+            if time_dec_s is not None and float(time_dec_s) > 0.0:
+                sample_kwargs["t_dec"] = t_dec_value
         if use_columnar_batch:
             columns = sample_global_curve_columns(gc, **sample_kwargs)
             if columns is not None and len(columns[0]) > 0:
@@ -1464,6 +1494,10 @@ def export_npz(
 
                 block_id_arr = np.full(count, -1, dtype=np.int32)
                 role_arr = np.zeros(count, dtype=np.uint8)
+                is_fiber_lead_in_arc = (
+                    gc.type.startswith("TRAVEL")
+                    and (gc.raw or "").split(" |", 1)[0] == "external_npz_fiber_lead_in_arc"
+                )
                 marker_block_id = injection_block_id
                 marker_role = injection_role
                 if marker_block_id < 0 and active_injection_block_id > 0:
@@ -1471,15 +1505,19 @@ def export_npz(
                     marker_role = active_injection_role
                 if marker_block_id < 0 and pending_injection_block_id > 0:
                     marker_block_id = pending_injection_block_id
-                    if gc.type.startswith("TRAVEL"):
+                    if gc.type.startswith("TRAVEL") and not is_fiber_lead_in_arc:
                         marker_role = pending_injection_role
                     else:
                         block_id_arr[0] = marker_block_id
                         role_arr[0] = injection_role_map["post_anchor"]
+                        if is_fiber_lead_in_arc and count > 1:
+                            role_arr[1:] = injection_role_map["fiber_lead_in_arc"]
                         pending_injection_block_id = -1
                         pending_injection_role = 0
                         marker_block_id = -1
                         marker_role = 0
+                elif is_fiber_lead_in_arc and marker_block_id < 0:
+                    role_arr[:] = injection_role_map["fiber_lead_in_arc"]
                 if marker_block_id > 0:
                     block_id_arr[:] = marker_block_id
                     role_arr[:] = marker_role
@@ -1607,6 +1645,10 @@ def export_npz(
                     if target_layer_first_traj_category is None:
                         target_layer_first_traj_category = seg_category
                     target_layer_category_rows[seg_category] += len(sampled_rows)
+                is_fiber_lead_in_arc = (
+                    gc.type.startswith("TRAVEL")
+                    and (gc.raw or "").split(" |", 1)[0] == "external_npz_fiber_lead_in_arc"
+                )
                 marker_block_id = injection_block_id
                 marker_role = injection_role
                 if marker_block_id < 0 and active_injection_block_id > 0:
@@ -1614,17 +1656,24 @@ def export_npz(
                     marker_role = active_injection_role
                 if marker_block_id < 0 and pending_injection_block_id > 0:
                     marker_block_id = pending_injection_block_id
-                    if gc.type.startswith("TRAVEL"):
+                    if gc.type.startswith("TRAVEL") and not is_fiber_lead_in_arc:
                         marker_role = pending_injection_role
                     else:
-                        # Keep the first print row as an explicit anchor, then
-                        # close the pending post-transition marker.
+                        # Keep the first post-transition row as an explicit anchor,
+                        # then close the pending transition marker so local injection
+                        # preserves the quarter-circle lead-in arc verbatim.
                         sampled_rows[0].injection_block_id = marker_block_id
                         sampled_rows[0].injection_role = injection_role_map["post_anchor"]
+                        if is_fiber_lead_in_arc:
+                            for row in sampled_rows[1:]:
+                                row.injection_role = injection_role_map["fiber_lead_in_arc"]
                         pending_injection_block_id = -1
                         pending_injection_role = 0
                         marker_block_id = -1
                         marker_role = 0
+                elif is_fiber_lead_in_arc and marker_block_id < 0:
+                    for row in sampled_rows:
+                        row.injection_role = injection_role_map["fiber_lead_in_arc"]
                 if marker_block_id > 0:
                     for row in sampled_rows:
                         row.injection_block_id = marker_block_id
@@ -3266,17 +3315,61 @@ def export_npz(
             flush_moves()
             layer = getattr(cmd, "layer", 0)
             subtype = getattr(cmd, "subtype", "UNKNOWN")
-            occ = occ_counters.get((layer, subtype), 0)
-            if occ == 0:
+            is_lead_in_arc_cmd = (
+                cmd.type.startswith("TRAVEL")
+                and (cmd.raw or "").split(" |", 1)[0] == "external_npz_fiber_lead_in_arc"
+            )
+            if is_lead_in_arc_cmd:
+                if pending_tool_change_bridge is not None and last_pose is not None:
+                    bridge_occ = _ensure_segment(layer, subtype)
+                    _append_pending_tool_change_bridge(
+                        cmd.start_pos,
+                        layer,
+                        subtype,
+                        bridge_occ,
+                        cmd.line,
+                        mark_path_end=True,
+                    )
+                elif last_pose is not None and any(
+                    abs(a - b) > 1e-6
+                    for a, b in zip(
+                        (last_pose.x, last_pose.y, last_pose.z, last_pose.a, last_pose.b, last_pose.c),
+                        (cmd.start_pos.x, cmd.start_pos.y, cmd.start_pos.z, cmd.start_pos.a, cmd.start_pos.b, cmd.start_pos.c),
+                    )
+                ):
+                    connector_occ = _ensure_segment(layer, subtype)
+                    connector_gc = GlobalCurveCommand(
+                        type="TRAVEL",
+                        cmd="SPLINE",
+                        start_pos=Position(
+                            last_pose.x, last_pose.y, last_pose.z,
+                            last_pose.a, last_pose.b, last_pose.c,
+                        ),
+                        control_points=[cmd.start_pos, cmd.start_pos, cmd.start_pos],
+                        e_val=last_pose.e,
+                        delta_e=0.0,
+                        feedrate=default_feed_mm_s * 60.0,
+                        line=cmd.line,
+                        layer=layer,
+                        subtype=subtype,
+                        raw="external_npz_fiber_lead_in_connector",
+                        constraints=[],
+                        original_moves=[],
+                    )
+                    _append_sample(connector_gc, layer, subtype, connector_occ, mark_path_end=True)
                 occ = _ensure_segment(layer, subtype)
-            if pending_tool_change_bridge is not None and last_pose is not None:
-                _append_pending_tool_change_bridge(
-                    cmd.start_pos,
-                    layer,
-                    subtype,
-                    occ,
-                    cmd.line,
-                )
+            else:
+                occ = occ_counters.get((layer, subtype), 0)
+                if occ == 0:
+                    occ = _ensure_segment(layer, subtype)
+                if pending_tool_change_bridge is not None and last_pose is not None:
+                    _append_pending_tool_change_bridge(
+                        cmd.start_pos,
+                        layer,
+                        subtype,
+                        occ,
+                        cmd.line,
+                    )
             coast_distance = (
                 resin_layer_last_coast_distance_mm
                 if cmd.raw == "external_npz_resin_layer_last_print"

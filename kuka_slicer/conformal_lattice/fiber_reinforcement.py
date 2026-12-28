@@ -8,6 +8,7 @@ creating fiber geometry or changing any resin trajectory.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Mapping
 
 import numpy as np
@@ -15,6 +16,7 @@ import numpy as np
 from .contracts import ConformalLatticeSpec
 from .course_optimizer import BoundaryRouter, optimize_block
 from .dynamic_extrusion import (
+    DEFAULT_FIBER_FILAMENT_DIAMETER_MM,
     DEFAULT_FIBER_LINE_WIDTH_MM,
     DEFAULT_FIBER_OCCUPANCY_FACTOR,
     DEFAULT_MAX_EXTRUSION_RATIO,
@@ -26,7 +28,11 @@ from .layer_embedding import LayerEmbedding
 from .path_bridge import ConformalLatticePathGraph, _with_kuka_surface_orientation
 from .surface_field import PlanarSurface, height_field_from_source_surface
 from ..external_npz import ExternalSourceJob, MaterialPaths, TravelPaths
-from ..fiber_interlayers import DEFAULT_INITIAL_RESIN_ONLY_LAYERS
+from ..fiber_interlayers import (
+    FLAT_RESIN_INTERLAYER_POLICY_SOURCE,
+    plan_flat_resin_interlayers,
+)
+from ..fiber_travel import predict_resin_layer_end_wipe_xy
 from ..honeycomb_pathing.planner import _Edge, _minimum_trail_cover
 
 
@@ -61,31 +67,36 @@ class ContinuousCourseFiberSettings:
     enabled: bool
     first_after_resin_layer_physical: int
     last_after_resin_layer_physical: int
-    layer_interface_source: str = "design_json_symmetric_nonzero_curvature"
+    layer_interface_source: str = FLAT_RESIN_INTERLAYER_POLICY_SOURCE
     resin_z_preplanned_for_fiber: bool = False
     planned_resin_layer_indices: tuple[int, ...] = ()
     # Retained only for backwards-compatible caller signatures; dynamic local
     # thickness + fiber-occupancy deduction below replaces the retired 1.2x scale.
     compensate_fiber_gap_extrusion: bool = False
     dynamic_resin_extrusion: bool = True
+    fiber_filament_diameter_mm: float | None = DEFAULT_FIBER_FILAMENT_DIAMETER_MM
     fiber_line_width_mm: float = DEFAULT_FIBER_LINE_WIDTH_MM
     fiber_occupancy_factor: float = DEFAULT_FIBER_OCCUPANCY_FACTOR
     min_extrusion_ratio: float = DEFAULT_MIN_EXTRUSION_RATIO
     max_extrusion_ratio: float = DEFAULT_MAX_EXTRUSION_RATIO
     use_surface_normal_thickness: bool = True
+    use_stadium_cross_section: bool = True
+    use_curvature_volume_correction: bool = True
+    deduct_adjacent_resin_overlap: bool = True
     strict_extrusion_bounds: bool = False
+    min_travel: bool = True
+    initial_start_xy: tuple[float, float] | None = None
 
 
 def derive_symmetric_curvature_fiber_interfaces(
     layer_embedding: LayerEmbedding,
 ) -> tuple[int, int]:
-    """Derive resin/fiber interfaces from the design-owned curvature schedule.
+    """Derive resin/fiber interfaces using the shared honeycomb interlayer policy.
 
-    ``surface_start_layer`` is authored in the conformal designer. The main UI
-    must not offer a second, manually editable layer window. A fiber is placed
-    after the flat resin layer immediately before the first non-zero curvature
-    layer, then mirrored about the stack: after the resin layer immediately
-    following the last non-zero curvature layer.
+    Curved and planar honeycombs share the same default placement rule:
+    physical layer 1 is resin-only, continuous fiber starts after physical
+    resin layer 2 and continues through the penultimate resin layer, and the
+    final resin layer stays a resin-only top cap.
 
     Returned values use the one-based physical resin-layer convention used by
     ``ContinuousCourseFiberSettings``.
@@ -101,40 +112,29 @@ def derive_symmetric_curvature_fiber_interfaces(
 def symmetric_curvature_fiber_schedule(
     alpha_by_layer: np.ndarray | tuple[float, ...] | list[float],
 ) -> tuple[int, int, tuple[int, ...]]:
-    """Return the design-owned fiber window and zero-based resin interfaces.
+    """Return the shared honeycomb fiber window and zero-based resin interfaces.
 
-    This small, geometry-free form lets the physical stack planner determine
-    resin/fiber layer counts before it embeds any lattice paths.
+    Curved conformal honeycombs follow the same ``plan_flat_resin_interlayers``
+    schedule as planar honeycombs: physical layer 1 is resin-only, continuous
+    fiber is placed after physical layer 2 through the penultimate resin layer
+    (physical layer ``N - 1``), and the final resin layer acts as the top cap.
     """
 
     alpha = np.asarray(alpha_by_layer, dtype=np.float64)
     if alpha.ndim != 1 or len(alpha) < 1 or not np.all(np.isfinite(alpha)):
         raise ValueError("conformal layer embedding is missing a valid alpha_by_layer schedule")
-    active = np.flatnonzero(np.abs(alpha) > 1e-12)
-    if active.size == 0:
-        raise ValueError("continuous fiber requires a design JSON with at least one non-zero-curvature layer")
-
-    # Layer index i represents physical resin layer i + 1. The first fiber
-    # follows the preceding layer i; after a curvature region ending at j, its
-    # matching interface follows physical layer j + 2.
-    first_after_resin_layer_physical = max(
-        DEFAULT_INITIAL_RESIN_ONLY_LAYERS + 1,
-        int(active[0]),
-    )
-    last_after_resin_layer_physical = int(active[-1]) + 2
-    if first_after_resin_layer_physical < 1:
+    schedule = plan_flat_resin_interlayers(range(len(alpha)))
+    window = schedule.physical_interface_window
+    if window is None:
         raise ValueError(
-            "the first non-zero-curvature layer has no preceding resin layer for supported continuous-fiber placement"
+            "continuous fiber requires at least 3 resin layers (resin-only first layer, at least one fiber interface, and top resin cap)"
         )
-    if last_after_resin_layer_physical > len(alpha):
-        raise ValueError("the symmetric curvature schedule leaves no top resin layer after the final fiber interface")
-    final_resin_layer = len(alpha) - 1
-    selected = tuple(
-        physical_layer - 1
-        for physical_layer in range(first_after_resin_layer_physical, last_after_resin_layer_physical + 1)
-        if physical_layer - 1 < final_resin_layer
+    first_after_resin_layer_physical, last_after_resin_layer_physical = window
+    return (
+        first_after_resin_layer_physical,
+        last_after_resin_layer_physical,
+        schedule.after_resin_layer_indices,
     )
-    return first_after_resin_layer_physical, last_after_resin_layer_physical, selected
 
 
 def reserve_fiber_layer_interfaces(
@@ -396,6 +396,8 @@ def apply_continuous_course_fiber_strategy(
     settings: ContinuousCourseFiberSettings,
     fiber_layer_height_mm: float,
     fiber_e_per_mm: float,
+    resin_course_paths_by_layer: tuple[tuple[tuple[np.ndarray, np.ndarray], ...], ...] | None = None,
+    resin_course_segment_width_scales_by_layer: tuple[tuple[np.ndarray, ...], ...] | None = None,
 ) -> FiberReinforcementResult:
     """Replace legacy honeycomb walls with the preview's continuous courses.
 
@@ -406,124 +408,231 @@ def apply_continuous_course_fiber_strategy(
 
     if any(group.material == "F" for group in source_job.material_paths):
         raise ValueError("conformal source job already contains F material paths")
-    course_orders: dict[int, list[tuple[int, bool]]] = {}
-    resin_paths_per_layer = _replace_honeycomb_resin_with_continuous_courses(
-        source_job,
-        graph=graph,
-        course_paths_by_layer=course_paths_by_layer,
-        course_orders=course_orders,
-    )
-    if not settings.enabled:
-        dynamic_report = _apply_dynamic_resin_extrusion_for_graph(
-            source_job,
-            graph=graph,
-            selected_layers=(),
-            fiber_enabled=False,
-            fiber_layer_height_mm=0.0,
-            settings=settings,
-        )
-        height = _height_guided_final_height(source_job)
-        return FiberReinforcementResult(
-            enabled=False,
-            reserved=False,
-            resin_layer_indices=(),
-            paths_per_layer=0,
-            fiber_layer_height_mm=0.0,
-            nominal_final_height_mm=height,
-            total_path_count=0,
-            report={
-                "enabled": False,
-                "reserved": False,
-                "mode": "continuous_course_network_v1",
-                "configured_in": "main_ui_runtime",
-                "reason": "disabled_in_main_ui",
-                "resin_path_strategy": "preview_continuous_courses_then_conformal_embedding",
-                "resin_honeycomb_paths_per_layer": resin_paths_per_layer,
-                "paths_per_fiber_layer": 0,
-                "total_fiber_path_count": 0,
-                "automatic_resin_z_raise": False,
-                "dynamic_resin_extrusion": dynamic_report,
-                "post_fiber_resin_extrusion_height": {
-                    "enabled": False,
-                    "reason": "fiber_disabled",
-                    "policy": "dynamic_local_layer_thickness_and_fiber_deduction_v2",
-                },
-                "core_material_paths": "none",
-                "nominal_final_height_mm": height,
-            },
-        )
-    if not np.isfinite(fiber_layer_height_mm) or fiber_layer_height_mm <= 0.0:
-        raise ValueError("fiber_layer_height_mm must be positive and finite")
-    if not np.isfinite(fiber_e_per_mm) or fiber_e_per_mm <= 0.0:
-        raise ValueError("fiber_e_per_mm must be positive and finite")
-    if settings.first_after_resin_layer_physical < 1:
-        raise ValueError("first fiber interface must follow physical resin layer >= 1")
-    if settings.last_after_resin_layer_physical < settings.first_after_resin_layer_physical:
-        raise ValueError("last fiber interface must not precede the first")
+    if settings.enabled:
+        if not np.isfinite(fiber_layer_height_mm) or fiber_layer_height_mm <= 0.0:
+            raise ValueError("fiber_layer_height_mm must be positive and finite")
+        if not np.isfinite(fiber_e_per_mm) or fiber_e_per_mm <= 0.0:
+            raise ValueError("fiber_e_per_mm must be positive and finite")
+        if settings.first_after_resin_layer_physical < 1:
+            raise ValueError("first fiber interface must follow physical resin layer >= 1")
+        if settings.last_after_resin_layer_physical < settings.first_after_resin_layer_physical:
+            raise ValueError("last fiber interface must not precede the first")
 
     resin_layer_indices = sorted({int(group.layer_index) for group in source_job.material_paths if group.material == "R"})
-    if not resin_layer_indices:
-        raise ValueError("continuous course fiber strategy requires resin source paths")
-    final_resin_layer = resin_layer_indices[-1]
-    selected_layers = tuple(
-        physical_layer - 1
-        for physical_layer in range(settings.first_after_resin_layer_physical, settings.last_after_resin_layer_physical + 1)
-        if physical_layer - 1 in resin_layer_indices and physical_layer - 1 < final_resin_layer
+    selected_layers: tuple[int, ...] = ()
+    if settings.enabled:
+        if not resin_layer_indices:
+            raise ValueError("continuous course fiber strategy requires resin source paths")
+        final_resin_layer = resin_layer_indices[-1]
+        selected_layers = tuple(
+            physical_layer - 1
+            for physical_layer in range(settings.first_after_resin_layer_physical, settings.last_after_resin_layer_physical + 1)
+            if physical_layer - 1 in resin_layer_indices and physical_layer - 1 < final_resin_layer
+        )
+        if selected_layers and settings.resin_z_preplanned_for_fiber and settings.planned_resin_layer_indices != selected_layers:
+            raise ValueError("height-guided fiber stack plan does not match the configured fiber interfaces")
+
+    resin_courses_effective = (
+        resin_course_paths_by_layer
+        if resin_course_paths_by_layer is not None
+        else course_paths_by_layer
     )
-    if not selected_layers:
+    if not settings.enabled or not selected_layers:
+        course_orders: dict[int, list[tuple[int, bool]]] = {}
+        min_travel_summary: dict[str, object] = {}
+        resin_paths_per_layer = _replace_honeycomb_resin_with_continuous_courses(
+            source_job,
+            graph=graph,
+            course_paths_by_layer=resin_courses_effective,
+            course_segment_width_scales_by_layer=resin_course_segment_width_scales_by_layer,
+            course_orders=course_orders,
+            min_travel=bool(settings.min_travel),
+            initial_start_xy=settings.initial_start_xy,
+            min_travel_summary=min_travel_summary,
+        )
+        if not settings.enabled:
+            dynamic_report = _apply_dynamic_resin_extrusion_for_graph(
+                source_job,
+                graph=graph,
+                selected_layers=(),
+                fiber_enabled=False,
+                fiber_layer_height_mm=0.0,
+                settings=settings,
+            )
+            height = _height_guided_final_height(source_job)
+            return FiberReinforcementResult(
+                enabled=False,
+                reserved=False,
+                resin_layer_indices=(),
+                paths_per_layer=0,
+                fiber_layer_height_mm=0.0,
+                nominal_final_height_mm=height,
+                total_path_count=0,
+                report={
+                    "enabled": False,
+                    "reserved": False,
+                    "mode": "continuous_course_network_v1",
+                    "configured_in": "main_ui_runtime",
+                    "reason": "disabled_in_main_ui",
+                    "resin_path_strategy": "preview_continuous_courses_then_conformal_embedding",
+                    "resin_honeycomb_paths_per_layer": resin_paths_per_layer,
+                    "paths_per_fiber_layer": 0,
+                    "total_fiber_path_count": 0,
+                    "automatic_resin_z_raise": False,
+                    "dynamic_resin_extrusion": dynamic_report,
+                    "min_travel": min_travel_summary,
+                    "post_fiber_resin_extrusion_height": {
+                        "enabled": False,
+                        "reason": "fiber_disabled",
+                        "policy": "dynamic_local_layer_thickness_curvature_and_prepreg_volume_v3",
+                    },
+                    "core_material_paths": "none",
+                    "nominal_final_height_mm": height,
+                },
+            )
         return _empty_continuous_course_result(source_job, "requested_interfaces_not_available_before_top_resin_cap", settings)
-    if settings.resin_z_preplanned_for_fiber and settings.planned_resin_layer_indices != selected_layers:
-        raise ValueError("height-guided fiber stack plan does not match the design-owned curvature interfaces")
+
+    # Plan resin and fiber layers in true chronological execution order so that:
+    # 1. Each fiber layer starts closest to the preceding resin end-wipe pose;
+    # 2. Each subsequent resin layer rotates its outer contour seam to the exact
+    #    end pose of the previous layer (post-fiber if fiber printed, else post-resin).
+    course_orders: dict[int, list[tuple[int, bool]]] = {}
     fiber_groups: list[MaterialPaths] = []
     total_length_mm = 0.0
     work_bounds = _continuous_work_bounds(graph)
     fiber_route_specs: list[tuple[int, list[np.ndarray]]] = []
     fiber_path_roles: dict[str, list[str]] = {}
     fiber_travel_indexes: dict[str, list[int]] = {}
-    for layer_index in selected_layers:
+    fiber_opt_reports: dict[str, dict[str, object]] = {}
+    r_to_f_jumps: list[float] = []
+    selected_set = set(selected_layers)
+
+    def _plan_fiber_for_layer(
+        layer_index: int,
+        resin_ordered: list[tuple[np.ndarray, np.ndarray, str]],
+        boundary_sources: list[np.ndarray],
+        resin_course_order: list[tuple[int, bool]],
+    ) -> tuple[float, float] | None:
+        nonlocal total_length_mm
+        if layer_index not in selected_set:
+            return None
         layer_courses = _courses_for_layer(course_paths_by_layer, layer_index)
-        # Courses already carry the matching resin surface Z. Apply only the
-        # local fiber lift, independent of all earlier fiber interfaces.
+        # Offset fiber strictly along the matching resin layer's unit surface
+        # normal so clearance stays exactly ``fiber_layer_height_mm`` on curved
+        # slopes, and compute fiber E from the resulting true 3-D surface arc length.
         z_offset = float(fiber_layer_height_mm)
-        paths, profiles, length_mm = _render_continuous_courses(layer_courses, float(fiber_e_per_mm), z_offset)
+        paths, profiles, length_mm = _render_continuous_courses(
+            layer_courses,
+            float(fiber_e_per_mm),
+            z_offset,
+            along_surface_normal=True,
+        )
         course_records = [
             (path, profile, "conformal_continuous_course_fragment")
             for path, profile in zip(paths, profiles)
         ]
-        # The same visit/direction plan owns both materials. Re-render fiber
-        # E and its local Z lift, rather than borrowing resin extrusion values.
+        router = _continuous_boundary_router(
+            work_bounds,
+            boundary_sources,
+            z_offset_mm=z_offset,
+            along_surface_normal=True,
+        )
+        resin_end_xy = (
+            float(resin_ordered[-1][0][-1, 0]),
+            float(resin_ordered[-1][0][-1, 1]),
+        )
+        y_vals = np.concatenate([record[0][:, 1] for record in resin_ordered if len(record[0])])
+        layer_y_bounds = (float(y_vals.min()), float(y_vals.max())) if len(y_vals) else None
+        wipe_xy = predict_resin_layer_end_wipe_xy(resin_end_xy, layer_y_bounds)
+
+        if settings.min_travel:
+            # Core bridges directly at safe height from post-wipe resin pose
+            # to the first fiber path start; subsequent fiber transitions stay
+            # strictly on the hole-safe boundary network.
+            entry_costs = np.array(
+                [
+                    float(math.hypot(float(p[-1 if d else 0, 0]) - wipe_xy[0], float(p[-1 if d else 0, 1]) - wipe_xy[1]))
+                    for p in paths
+                    for d in (0, 1)
+                ],
+                dtype=np.float64,
+            )
+            visits, f_report = optimize_block(
+                paths,
+                router,
+                allow_any_start=True,
+                entry_costs=entry_costs,
+            )
+            fiber_opt_reports[str(layer_index)] = f_report
+        else:
+            visits = list(resin_course_order)
+
         ordered_records = []
-        for index, reverse in course_orders[layer_index]:
+        for index, reverse in visits:
             path, profile, role = course_records[index]
             if reverse:
                 path, profile = _reverse_deposition_path(path, profile)
             ordered_records.append((path, profile, role))
-        paths = [path for path, _profile, _role in ordered_records]
-        profiles = [profile for _path, profile, _role in ordered_records]
-        fiber_path_roles[str(layer_index)] = [role for _path, _profile, role in ordered_records]
-        fiber_route_specs.append((layer_index, paths))
-        fiber_groups.append(MaterialPaths(layer_index, "F", paths, profiles))
-        total_length_mm += length_mm
 
+        f_paths = [path for path, _profile, _role in ordered_records]
+        f_profiles = [profile for _path, profile, _role in ordered_records]
+        fiber_path_roles[str(layer_index)] = [role for _path, _profile, role in ordered_records]
+        fiber_route_specs.append((layer_index, f_paths))
+        fiber_groups.append(MaterialPaths(layer_index, "F", f_paths, f_profiles))
+        total_length_mm += length_mm
+        if f_paths:
+            r_to_f_jumps.append(
+                float(math.hypot(float(f_paths[0][0, 0]) - wipe_xy[0], float(f_paths[0][0, 1]) - wipe_xy[1]))
+            )
+            return (float(f_paths[-1][-1, 0]), float(f_paths[-1][-1, 1]))
+        return None
+
+    min_travel_summary: dict[str, object] = {}
+    resin_paths_per_layer = _replace_honeycomb_resin_with_continuous_courses(
+        source_job,
+        graph=graph,
+        course_paths_by_layer=resin_courses_effective,
+        course_segment_width_scales_by_layer=resin_course_segment_width_scales_by_layer,
+        course_orders=course_orders,
+        min_travel=bool(settings.min_travel),
+        initial_start_xy=settings.initial_start_xy,
+        after_resin_layer_hook=_plan_fiber_for_layer,
+        min_travel_summary=min_travel_summary,
+    )
+    min_travel_summary["resin_to_fiber_travel_total_mm"] = float(sum(r_to_f_jumps))
+    min_travel_summary["resin_to_fiber_travel_max_mm"] = float(max(r_to_f_jumps)) if r_to_f_jumps else 0.0
+    min_travel_summary["fiber_layers_optimized"] = len(fiber_opt_reports)
+
+    fiber_paths_by_layer = {
+        int(group.layer_index): group.paths
+        for group in fiber_groups
+        if group.paths
+    }
     dynamic_resin_extrusion = _apply_dynamic_resin_extrusion_for_graph(
         source_job,
         graph=graph,
         selected_layers=selected_layers,
         fiber_enabled=True,
         fiber_layer_height_mm=float(fiber_layer_height_mm),
+        fiber_e_per_mm=float(fiber_e_per_mm),
+        fiber_paths_by_layer=fiber_paths_by_layer,
         settings=settings,
     )
     post_fiber_resin_extrusion = {
         "enabled": bool(dynamic_resin_extrusion.get("enabled", False)),
-        "policy": "dynamic_local_layer_thickness_and_fiber_deduction_v2",
+        "policy": "dynamic_local_layer_thickness_curvature_and_prepreg_volume_v3",
         "resin_layer_height_mm": dynamic_resin_extrusion.get("nominal_resin_layer_height_mm"),
         "fiber_layer_height_mm": float(fiber_layer_height_mm),
+        "fiber_filament_diameter_mm": dynamic_resin_extrusion.get("fiber_filament_diameter_mm"),
         "fiber_line_width_mm": float(settings.fiber_line_width_mm),
         "fiber_occupancy_factor": float(settings.fiber_occupancy_factor),
+        "fiber_solid_area_mm2": dynamic_resin_extrusion.get("fiber_solid_area_mm2"),
         "fiber_area_deduction_mm2": dynamic_resin_extrusion.get("fiber_area_deduction_mm2"),
         "affected_resin_layer_indices": dynamic_resin_extrusion.get("affected_resin_layer_indices_above_fiber", []),
         "min_local_h_eff_mm": dynamic_resin_extrusion.get("min_local_h_eff_mm"),
         "max_local_h_eff_mm": dynamic_resin_extrusion.get("max_local_h_eff_mm"),
+        "min_effective_width_mm": dynamic_resin_extrusion.get("min_effective_width_mm"),
+        "max_effective_width_mm": dynamic_resin_extrusion.get("max_effective_width_mm"),
         "min_net_resin_height_mm": dynamic_resin_extrusion.get("min_net_resin_height_mm"),
         "max_net_resin_height_mm": dynamic_resin_extrusion.get("max_net_resin_height_mm"),
         "clamped_segment_count": dynamic_resin_extrusion.get("clamped_segment_count", 0),
@@ -545,7 +654,10 @@ def apply_continuous_course_fiber_strategy(
         if not boundary_sources:
             raise ValueError("continuous fiber travel planner is missing embedded perimeter paths")
         router = _continuous_boundary_router(
-            work_bounds, boundary_sources, z_offset_mm=float(fiber_layer_height_mm),
+            work_bounds,
+            boundary_sources,
+            z_offset_mm=float(fiber_layer_height_mm),
+            along_surface_normal=True,
         )
         connectors = [
             router.route(paths[index - 1][-1], paths[index][0])
@@ -586,12 +698,17 @@ def apply_continuous_course_fiber_strategy(
         "configured_in": "main_ui_runtime",
         "layer_interface_source": settings.layer_interface_source,
         "active_resin_layer_indices": list(selected_layers),
+        "fiber_surface_normal_offset": True,
+        "fiber_extrusion_basis": "true_surface_normal_offset_3d_arc_length",
         "course_semantics": "every rectangle-clipped continuous-course fragment is an independent resin/F path with normal Core travel/cut boundaries",
         "planar_skeleton_then_surface_embedding": True,
     }
     final_height = _height_guided_final_height(source_job)
     nominal_resin_height = final_height
     fiber_paths_per_layer = resin_paths_per_layer
+    if isinstance(source_job.meta.get("course_travel_optimization"), dict):
+        source_job.meta["course_travel_optimization"]["fiber_layers"] = fiber_opt_reports
+        source_job.meta["course_travel_optimization"]["min_travel"] = dict(min_travel_summary)
     report = {
         "enabled": True,
         "reserved": False,
@@ -609,6 +726,7 @@ def apply_continuous_course_fiber_strategy(
         "automatic_resin_z_raise": False,
         "resin_z_preplanned_for_fiber": bool(settings.resin_z_preplanned_for_fiber),
         "dynamic_resin_extrusion": dynamic_resin_extrusion,
+        "min_travel": min_travel_summary,
         "post_fiber_resin_extrusion_height": post_fiber_resin_extrusion,
         "nominal_resin_stack_height_mm": nominal_resin_height,
         "nominal_final_height_mm": final_height,
@@ -984,6 +1102,8 @@ def _render_continuous_courses(
     courses: tuple[tuple[np.ndarray, np.ndarray], ...],
     e_per_mm: float,
     z_offset_mm: float,
+    *,
+    along_surface_normal: bool = False,
 ) -> tuple[list[np.ndarray], list[np.ndarray], float]:
     paths: list[np.ndarray] = []
     profiles: list[np.ndarray] = []
@@ -993,9 +1113,17 @@ def _render_continuous_courses(
         normals = np.asarray(normals_xyz, dtype=np.float64)
         if points.ndim != 2 or points.shape[1] != 3 or normals.shape != points.shape or len(points) < 2:
             raise ValueError("continuous course embedding must provide matching Nx3 points/normals")
-        points[:, 2] += z_offset_mm
+        norm_len = np.linalg.norm(normals, axis=1, keepdims=True)
+        if np.any(norm_len <= 1e-12):
+            raise ValueError("continuous course embedding contains a zero-length surface normal")
+        unit_normals = normals / norm_len
+        if abs(float(z_offset_mm)) > 0.0:
+            if along_surface_normal:
+                points = points + float(z_offset_mm) * unit_normals
+            else:
+                points[:, 2] += float(z_offset_mm)
         lengths = np.linalg.norm(np.diff(points, axis=0), axis=1)
-        paths.append(_with_kuka_surface_orientation(points, normals))
+        paths.append(_with_kuka_surface_orientation(points, unit_normals))
         profiles.append(np.concatenate(([0.0], np.cumsum(lengths * e_per_mm))))
         total_length += float(lengths.sum())
     return paths, profiles, total_length
@@ -1113,17 +1241,129 @@ def _corner_start_outer_record(record):
     return rotated, rotated_e, role
 
 
+def _rotate_closed_record_to_target(
+    record: tuple[np.ndarray, np.ndarray, str],
+    target_xy: tuple[float, float] | np.ndarray,
+    *,
+    allow_planar_edge_split: bool = True,
+) -> tuple[np.ndarray, np.ndarray, str]:
+    """Rotate a closed XYZABC deposition ring to start nearest ``target_xy``.
+
+    Preserves exact 3-D path geometry, per-segment orientation, and cumulative
+    extrusion ``E``.  On sparse planar straight edges (constant Z and ABC),
+    projects ``target_xy`` onto the closest edge so inter-layer jumps drop to
+    near-zero without waiting for a distant corner vertex.
+    """
+    path, profile, role = record
+    if len(path) < 4 or not np.allclose(path[0], path[-1], rtol=0.0, atol=1e-8):
+        raise ValueError("closed deposition record must have matching start and end poses")
+    vertices = path[:-1]
+    increments = np.diff(profile)
+    tx, ty = float(target_xy[0]), float(target_xy[1])
+    v_dists = np.hypot(vertices[:, 0] - tx, vertices[:, 1] - ty)
+    best_v_idx = int(np.argmin(v_dists))
+    best_v_dist = float(v_dists[best_v_idx])
+
+    if allow_planar_edge_split and best_v_dist > 1.0:
+        m = len(vertices)
+        best_edge: tuple[float, int, float] | None = None
+        for idx in range(m):
+            nxt = (idx + 1) % m
+            a = vertices[idx]
+            b = vertices[nxt]
+            # Split only flat, constant-orientation straight edges (planar borders).
+            if abs(float(a[2] - b[2])) > 1e-9 or not np.allclose(a[3:], b[3:], rtol=0.0, atol=1e-8):
+                continue
+            dx = float(b[0] - a[0])
+            dy = float(b[1] - a[1])
+            seg_len_sq = dx * dx + dy * dy
+            if seg_len_sq <= 4.0:
+                continue
+            t = max(0.0, min(1.0, ((tx - float(a[0])) * dx + (ty - float(a[1])) * dy) / seg_len_sq))
+            seg_len = math.sqrt(seg_len_sq)
+            if t * seg_len <= 0.1 or (1.0 - t) * seg_len <= 0.1:
+                continue
+            px = float(a[0]) + t * dx
+            py = float(a[1]) + t * dy
+            dist = math.hypot(px - tx, py - ty)
+            if dist + 1e-6 < best_v_dist and (best_edge is None or dist < best_edge[0]):
+                best_edge = (dist, idx, t)
+        if best_edge is not None:
+            _dist, e_idx, t = best_edge
+            nxt = (e_idx + 1) % m
+            split_pose = (1.0 - t) * vertices[e_idx] + t * vertices[nxt]
+            de = float(increments[e_idx])
+            de_first = de * t
+            de_second = de - de_first
+            tail_verts = vertices[nxt:] if nxt > 0 else np.empty((0, path.shape[1]), dtype=path.dtype)
+            head_verts = vertices[: e_idx + 1] if nxt > 0 else vertices[:m]
+            rotated = np.vstack((split_pose[None, :], tail_verts, head_verts, split_pose[None, :]))
+            tail_inc = increments[nxt:] if nxt > 0 else np.empty((0,), dtype=increments.dtype)
+            head_inc = increments[:e_idx]
+            rotated_inc = np.concatenate(([de_second], tail_inc, head_inc, [de_first]))
+            rotated_e = np.r_[profile[0], profile[0] + np.cumsum(rotated_inc)]
+            return rotated, rotated_e, role
+
+    if best_v_idx == 0:
+        return record
+    rotated = np.concatenate((vertices[best_v_idx:], vertices[:best_v_idx], vertices[best_v_idx : best_v_idx + 1]))
+    rotated_e = np.r_[profile[0], profile[0] + np.cumsum(np.r_[increments[best_v_idx:], increments[:best_v_idx]])]
+    return rotated, rotated_e, role
+
+
 def _order_resin_records_for_continuous_courses(
     retained: list[tuple[np.ndarray, np.ndarray, str]],
     courses: list[tuple[np.ndarray, np.ndarray, str]],
+    *,
+    entry_xy: tuple[float, float] | None = None,
+    min_travel: bool = False,
 ) -> list[tuple[np.ndarray, np.ndarray, str]]:
-    """Preserve outer contour while visiting course fragments without long diagonals."""
-    outer = [_corner_start_outer_record(record) for record in retained if record[2] == "conformal_outer_boundary"]
-    known = {id(record) for record in outer}
+    """Order brim, outer contour, and course fragments for minimum travel."""
+    brims = [record for record in retained if record[2] == "brim"]
+    raw_outer = [record for record in retained if record[2] == "conformal_outer_boundary"]
+    known = {id(record) for record in [*brims, *raw_outer]}
     other = [record for record in retained if id(record) not in known]
 
     result: list[tuple[np.ndarray, np.ndarray, str]] = []
-    current_xy = np.asarray([0.0, 0.0], dtype=np.float64)
+    current_xy = (
+        np.asarray(entry_xy, dtype=np.float64)
+        if entry_xy is not None
+        else np.asarray([0.0, 0.0], dtype=np.float64)
+    )
+    if brims:
+        # Brim always prints before the part outer contour.
+        remaining_brims = list(brims)
+        while remaining_brims:
+            if min_travel and entry_xy is not None:
+                best_idx = 0
+                best_rec = remaining_brims[0]
+                best_dist = float("inf")
+                for b_idx, rec in enumerate(remaining_brims):
+                    p, _e, _r = rec
+                    if len(p) >= 4 and np.allclose(p[0], p[-1], rtol=0.0, atol=1e-8):
+                        cand = _rotate_closed_record_to_target(rec, current_xy, allow_planar_edge_split=False)
+                        dist = float(np.linalg.norm(cand[0][0, :2] - current_xy))
+                    else:
+                        cand = rec
+                        dist = float(np.linalg.norm(cand[0][0, :2] - current_xy))
+                    if dist < best_dist - 1e-9:
+                        best_dist = dist
+                        best_idx = b_idx
+                        best_rec = cand
+                remaining_brims.pop(best_idx)
+                result.append(best_rec)
+                current_xy = np.asarray(best_rec[0][-1, :2], dtype=np.float64)
+            else:
+                rec = remaining_brims.pop(0)
+                result.append(rec)
+                current_xy = np.asarray(rec[0][-1, :2], dtype=np.float64)
+
+    outer = [
+        _rotate_closed_record_to_target(record, current_xy)
+        if (min_travel and (entry_xy is not None or brims))
+        else _corner_start_outer_record(record)
+        for record in raw_outer
+    ]
     current_xy = _append_oriented_records(result, outer, current_xy)
     current_xy = _append_oriented_records(result, other, current_xy)
 
@@ -1187,11 +1427,35 @@ def _perimeter_route(start_parameter: float, end_parameter: float, bounds: tuple
     return list(reversed(reverse))
 
 
+def _upward_normal_from_pose_abc(pose: np.ndarray) -> np.ndarray:
+    """Recover upward unit surface normal from relative KUKA ``(A, B, C)`` angles."""
+
+    a = math.radians(float(pose[3]))
+    b = math.radians(float(pose[4]))
+    c = math.radians(float(pose[5]))
+    ca, sa = math.cos(a), math.sin(a)
+    cb, sb = math.cos(b), math.sin(b)
+    cc, sc = math.cos(c), math.sin(c)
+    normal = np.asarray(
+        [
+            ca * sb * cc + sa * sc,
+            sa * sb * cc - ca * sc,
+            cb * cc,
+        ],
+        dtype=np.float64,
+    )
+    length = float(np.linalg.norm(normal))
+    if length <= 1e-12:
+        return np.asarray([0.0, 0.0, 1.0], dtype=np.float64)
+    return normal / length
+
+
 def _boundary_pose_at_xy(
     xy: np.ndarray,
     boundary_sources: list[np.ndarray],
     *,
     z_offset_mm: float,
+    along_surface_normal: bool = False,
 ) -> np.ndarray:
     best: tuple[float, np.ndarray] | None = None
     for path in boundary_sources:
@@ -1206,7 +1470,11 @@ def _boundary_pose_at_xy(
     if best is None or best[0] > 1e-4:
         raise ValueError("continuous-course travel waypoint is not covered by an embedded boundary path")
     pose = best[1].copy()
-    pose[2] += z_offset_mm
+    if abs(float(z_offset_mm)) > 0.0:
+        if along_surface_normal:
+            pose[:3] += float(z_offset_mm) * _upward_normal_from_pose_abc(pose)
+        else:
+            pose[2] += float(z_offset_mm)
     return pose
 
 
@@ -1217,20 +1485,46 @@ def _boundary_aware_travel(
     bounds: tuple[float, float, float, float],
     boundary_sources: list[np.ndarray],
     z_offset_mm: float = 0.0,
+    along_surface_normal: bool = False,
 ) -> np.ndarray:
     """Return the shortest verified boundary route with its surface samples."""
-    return _continuous_boundary_router(bounds, boundary_sources, z_offset_mm=z_offset_mm).route(start, end)
+    return _continuous_boundary_router(
+        bounds,
+        boundary_sources,
+        z_offset_mm=z_offset_mm,
+        along_surface_normal=along_surface_normal,
+    ).route(start, end)
 
 
-def _continuous_boundary_router(bounds, boundary_sources, *, z_offset_mm=0.0):
+def _continuous_boundary_router(
+    bounds,
+    boundary_sources,
+    *,
+    z_offset_mm=0.0,
+    along_surface_normal=False,
+):
+    offset = float(z_offset_mm)
+    footprint_fn = None
+    if along_surface_normal and abs(offset) > 0.0:
+        def _footprint_xy(pose: np.ndarray) -> np.ndarray:
+            n = _upward_normal_from_pose_abc(pose)
+            return np.asarray(pose[:2], dtype=np.float64) - offset * n[:2]
+
+        footprint_fn = _footprint_xy
     return BoundaryRouter(
         bounds,
         boundary_sources,
-        lambda xy: _boundary_pose_at_xy(xy, boundary_sources, z_offset_mm=z_offset_mm),
+        lambda xy: _boundary_pose_at_xy(
+            xy,
+            boundary_sources,
+            z_offset_mm=offset,
+            along_surface_normal=along_surface_normal,
+        ),
+        footprint_xy=footprint_fn,
     )
 
 
-def _optimize_continuous_records(records, router):
+def _optimize_continuous_records(records, router, *, allow_any_start: bool = False):
     """Keep non-course records; optimize honeycomb entry, visits and exit."""
     result, reports = [], []
     start = 0
@@ -1245,7 +1539,13 @@ def _optimize_continuous_records(records, router):
         block = records[start:end]
         entry = result[-1][0][-1] if result else router.pose_at(np.asarray(router.bounds[:2]))
         exit = records[end][0][0] if end < len(records) else None
-        visits, report = optimize_block([record[0] for record in block], router, entry=entry, exit=exit)
+        visits, report = optimize_block(
+            [record[0] for record in block],
+            router,
+            entry=entry,
+            exit=exit,
+            allow_any_start=allow_any_start,
+        )
         for index, reverse in visits:
             path, profile, role = block[index]
             if reverse:
@@ -1261,9 +1561,14 @@ def _replace_honeycomb_resin_with_continuous_courses(
     *,
     graph: ConformalLatticePathGraph,
     course_paths_by_layer: tuple[tuple[tuple[np.ndarray, np.ndarray], ...], ...],
+    course_segment_width_scales_by_layer: tuple[tuple[np.ndarray, ...], ...] | None = None,
     course_orders: dict[int, list[tuple[int, bool]]] | None = None,
+    min_travel: bool = True,
+    initial_start_xy: tuple[float, float] | None = None,
+    after_resin_layer_hook=None,
+    min_travel_summary: dict[str, object] | None = None,
 ) -> int:
-    """Replace only central legacy walls; preserve contour and grip materials."""
+    """Replace only central legacy walls; preserve contour and brim materials."""
 
     extrusion_config = graph.metadata.get("config", {}).get("extrusion")
     if not isinstance(extrusion_config, Mapping):
@@ -1281,9 +1586,18 @@ def _replace_honeycomb_resin_with_continuous_courses(
         raise ValueError("conformal source job motion_order metadata must be an object")
     expected_count: int | None = None
     optimization_reports = {}
-    for group in source_job.material_paths:
-        if group.material != "R":
-            continue
+    carrier_xy: tuple[float, float] | None = (
+        (float(initial_start_xy[0]), float(initial_start_xy[1]))
+        if (min_travel and initial_start_xy is not None)
+        else None
+    )
+    prev_layer_end_xy: tuple[float, float] | None = None
+    interlayer_jumps: list[float] = []
+    resin_groups = sorted(
+        (group for group in source_job.material_paths if group.material == "R"),
+        key=lambda g: int(g.layer_index),
+    )
+    for group in resin_groups:
         roles = resin_roles.get(str(group.layer_index))
         if not isinstance(roles, list) or len(roles) != len(group.paths):
             raise ValueError("conformal resin path roles do not match its source paths")
@@ -1303,30 +1617,50 @@ def _replace_honeycomb_resin_with_continuous_courses(
             (path, profile, "conformal_continuous_course_fragment")
             for path, profile in zip(paths, profiles)
         ]
-        ordered = _order_resin_records_for_continuous_courses(retained, course_records)
+        ordered = _order_resin_records_for_continuous_courses(
+            retained,
+            course_records,
+            entry_xy=carrier_xy,
+            min_travel=bool(min_travel),
+        )
         boundary_sources = [
             np.asarray(path, dtype=np.float64)
-            for path, _profile, role in retained
+            for path, _profile, role in ordered
             if role == "conformal_outer_boundary"
         ]
         if not boundary_sources:
             raise ValueError("continuous-course travel planner is missing embedded perimeter paths")
         work_bounds = _continuous_work_bounds(graph)
         router = _continuous_boundary_router(work_bounds, boundary_sources)
-        ordered, reports = _optimize_continuous_records(ordered, router)
+        ordered, reports = _optimize_continuous_records(
+            ordered,
+            router,
+            allow_any_start=bool(min_travel),
+        )
         optimization_reports[str(group.layer_index)] = reports
+        identities = {}
+        for index, path in enumerate(paths):
+            identities[path.tobytes()] = (index, False)
+            identities[path[::-1].tobytes()] = (index, True)
+        layer_course_order = [
+            identities[path.tobytes()]
+            for path, _profile, role in ordered
+            if role == "conformal_continuous_course_fragment"
+        ]
         if course_orders is not None:
-            # Geometry remains byte-identical, possibly reversed. The lookup
-            # carries source identities without changing the SourceJob schema.
-            identities = {}
-            for index, path in enumerate(paths):
-                identities[path.tobytes()] = (index, False)
-                identities[path[::-1].tobytes()] = (index, True)
-            course_orders[int(group.layer_index)] = [
-                identities[path.tobytes()]
-                for path, _profile, role in ordered
-                if role == "conformal_continuous_course_fragment"
-            ]
+            course_orders[int(group.layer_index)] = layer_course_order
+        if course_segment_width_scales_by_layer is not None:
+            layer_idx_int = int(group.layer_index)
+            layer_raw_scales = course_segment_width_scales_by_layer[layer_idx_int]
+            ordered_scales: list[np.ndarray | None] = []
+            for path, _profile, role in ordered:
+                if role == "conformal_continuous_course_fragment":
+                    orig_idx, was_reversed = identities[path.tobytes()]
+                    seg_sc = np.asarray(layer_raw_scales[orig_idx], dtype=np.float64)
+                    ordered_scales.append(seg_sc[::-1].copy() if was_reversed else seg_sc.copy())
+                else:
+                    ordered_scales.append(None)
+            source_job.meta.setdefault("resin_segment_width_scales", {})[str(layer_idx_int)] = ordered_scales
         travels = [
             router.route(ordered[index - 1][0][-1], ordered[index][0][0])
             for index in range(1, len(ordered))
@@ -1334,6 +1668,11 @@ def _replace_honeycomb_resin_with_continuous_courses(
         expected_count = len(paths) if expected_count is None else expected_count
         if len(paths) != expected_count:
             raise ValueError("continuous course count must be invariant across physical layers")
+        if prev_layer_end_xy is not None and ordered:
+            start_pt = ordered[0][0][0, :2]
+            interlayer_jumps.append(
+                float(math.hypot(float(start_pt[0]) - prev_layer_end_xy[0], float(start_pt[1]) - prev_layer_end_xy[1]))
+            )
         group.paths = [path for path, _profile, _role in ordered]
         group.extrusion = [profile for _path, profile, _role in ordered]
         resin_roles[str(group.layer_index)] = [role for _path, _profile, role in ordered]
@@ -1346,9 +1685,39 @@ def _replace_honeycomb_resin_with_continuous_courses(
                 + [{"kind": "deposit", "index": index}]
             )
         ]
+        layer_end_xy = (
+            (float(ordered[-1][0][-1, 0]), float(ordered[-1][0][-1, 1]))
+            if ordered
+            else prev_layer_end_xy
+        )
+        if after_resin_layer_hook is not None:
+            post_fiber_xy = after_resin_layer_hook(
+                int(group.layer_index),
+                ordered,
+                boundary_sources,
+                layer_course_order,
+            )
+            if post_fiber_xy is not None:
+                layer_end_xy = post_fiber_xy
+        prev_layer_end_xy = layer_end_xy
+        if min_travel and layer_end_xy is not None:
+            carrier_xy = layer_end_xy
     source_job.travel_paths = travel_groups
+    summary_payload = {
+        "enabled": bool(min_travel),
+        "interlayer_travel_total_mm": float(sum(interlayer_jumps)),
+        "interlayer_travel_max_mm": float(max(interlayer_jumps)) if interlayer_jumps else 0.0,
+        "interlayer_transition_count": len(interlayer_jumps),
+    }
+    if min_travel_summary is not None:
+        min_travel_summary.update(summary_payload)
     source_job.meta["course_travel_optimization"] = {
-        "scope": "same-layer course blocks; side-boundary entry; preserved non-course records; shared resin/fiber visits",
+        "scope": (
+            "inter-layer seam rotation + free-start minimum-travel resin & fiber blocks + safe boundary network"
+            if min_travel
+            else "same-layer course blocks; side-boundary entry; preserved non-course records; shared resin/fiber visits"
+        ),
+        "min_travel": summary_payload,
         "layers": optimization_reports,
     }
     bridge = source_job.meta.get("conformal_lattice_path_bridge")
@@ -1527,14 +1896,16 @@ def _apply_dynamic_resin_extrusion_for_graph(
     fiber_enabled: bool,
     fiber_layer_height_mm: float,
     settings: ContinuousCourseFiberSettings,
+    fiber_e_per_mm: float = 1.0,
+    fiber_paths_by_layer: Mapping[int, list[np.ndarray]] | None = None,
 ) -> dict[str, object]:
-    """Recompute every resin path E profile using local layer thickness and fiber occupancy."""
+    """Recompute every resin path E profile using 3-D volume conservation."""
 
     if not settings.dynamic_resin_extrusion:
         return {
             "enabled": False,
             "reason": "disabled_by_settings",
-            "policy": "dynamic_local_layer_thickness_and_fiber_deduction_v2",
+            "policy": "dynamic_local_layer_thickness_curvature_and_prepreg_volume_v3",
         }
     config_root = graph.metadata.get("config", {})
     if not isinstance(config_root, Mapping):
@@ -1610,8 +1981,13 @@ def _apply_dynamic_resin_extrusion_for_graph(
         fiber_layer_indices=tuple(int(v) for v in selected_layers) if fiber_enabled else (),
         fiber_line_width_mm=float(settings.fiber_line_width_mm),
         fiber_layer_height_mm=float(fiber_layer_height_mm) if fiber_enabled else 0.0,
+        fiber_filament_diameter_mm=settings.fiber_filament_diameter_mm,
+        fiber_extrusion_scale=float(fiber_e_per_mm) if fiber_enabled else 1.0,
         fiber_occupancy_factor=float(settings.fiber_occupancy_factor),
         use_surface_normal_thickness=bool(settings.use_surface_normal_thickness),
+        use_stadium_cross_section=bool(settings.use_stadium_cross_section),
+        use_curvature_volume_correction=bool(settings.use_curvature_volume_correction),
+        deduct_adjacent_resin_overlap=bool(settings.deduct_adjacent_resin_overlap),
         min_extrusion_ratio=float(settings.min_extrusion_ratio),
         max_extrusion_ratio=float(settings.max_extrusion_ratio),
         strict_bounds=bool(settings.strict_extrusion_bounds),
@@ -1622,6 +1998,7 @@ def _apply_dynamic_resin_extrusion_for_graph(
         alpha_by_layer=alpha_by_layer,
         base_z_by_layer_mm=base_z_by_layer,
         config=dyn_config,
+        fiber_paths_by_layer=fiber_paths_by_layer,
     )
 
 

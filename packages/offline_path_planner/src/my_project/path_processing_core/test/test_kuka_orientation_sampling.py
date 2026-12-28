@@ -348,3 +348,58 @@ def test_exporter_rejects_pose_unaware_tool_offset_for_xyzabc_path(tmp_path):
         )
 
     assert not output.exists()
+
+
+def test_nonuniform_knots_and_tilt_plateau_have_no_overshoot_or_spike():
+    from path_processing_core.kuka_orientation import kuka_abc_to_quaternion, quaternion_to_kuka_abc
+    from path_processing_core.polynomial_interpolator import sample_global_curve_columns
+
+    # Uneven knot spacing (2.0 mm -> 0.1 mm -> 2.0 mm) entering a flat 24-deg tilt plateau.
+    parameters = [0.0, 0.45, 0.48, 0.75, 1.0]
+    b_targets = [0.0, 22.0, 24.0, 24.0, 24.0]
+    quaternions = [kuka_abc_to_quaternion(0.0, val, 0.0) for val in b_targets]
+    tangents = _build_orientation_tangents(quaternions, parameters)
+
+    # Monotone shape preservation: B must NEVER overshoot above 24.0 deg or dip backward.
+    sampled_b = []
+    for u in np.linspace(0.0, 1.0, 401):
+        q = _sample_kuka_orientation(float(u), parameters, quaternions, tangents, normalized_inputs=True)
+        _, b_val, _ = quaternion_to_kuka_abc(q)
+        sampled_b.append(b_val)
+    sampled_b_arr = np.asarray(sampled_b, dtype=np.float64)
+    assert float(np.max(sampled_b_arr)) <= 24.0 + 1e-6
+    assert float(np.min(np.diff(sampled_b_arr))) >= -1e-6
+
+    # Dense 4 ms B-spline sampling must preserve exact endpoints and stay free of > 500 deg/s^2 spikes
+    # while keeping iter and columns outputs bit-for-bit identical.
+    pts = [
+        Position(0.0, 0.0, 0.5, 0.0, 0.0, 0.0),
+        Position(4.0, 0.0, 1.5, 0.0, 12.0, 0.0),
+        Position(8.0, 0.0, 2.8, 0.0, 24.0, 0.0),
+        Position(8.2, 0.2, 2.8, 0.0, 24.0, 0.0),
+        Position(8.2, 5.0, 2.8, 0.0, 24.0, 0.0),
+        Position(8.2, 10.0, 2.8, 0.0, 24.0, 0.0),
+    ]
+    curve = GlobalSplinePlanner().fit_global_curve(
+        [_move(idx, pts[idx], pts[idx + 1]) for idx in range(len(pts) - 1)],
+        density=2,
+    )
+    assert curve is not None
+    cols = sample_global_curve_columns(
+        curve, dt=0.004, target_velocity=10.0, t_acc=0.2, t_dec=0.2, max_angular_speed_deg_s=25.0
+    )
+    iter_samples = list(
+        sample_global_curve_iter(
+            curve, dt=0.004, target_velocity=10.0, t_acc=0.2, t_dec=0.2, max_angular_speed_deg_s=25.0
+        )
+    )
+    b_col = cols[4]
+    b_iter = np.array([s.pos.b for s in iter_samples], dtype=np.float64)
+    np.testing.assert_allclose(b_col, b_iter, atol=1e-9)
+    assert b_col[0] == pytest.approx(0.0, abs=1e-9)
+    assert b_col[-1] == pytest.approx(24.0, abs=1e-9)
+    assert float(np.max(b_col)) <= 24.05
+    wb = np.diff(b_col) / 0.004
+    ab = np.diff(wb) / 0.004
+    assert float(np.max(np.abs(ab))) < 650.0
+

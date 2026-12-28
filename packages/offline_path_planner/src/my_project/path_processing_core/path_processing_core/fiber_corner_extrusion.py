@@ -519,11 +519,99 @@ def compute_smoothed_timing_increments(
     return increments
 
 
+@dataclass(frozen=True)
+class CornerSpeedSlowdownConfig:
+    """Curvature-gated smooth corner deceleration profile (preserves exact dE/ds)."""
+
+    enabled: bool = False
+    min_speed_ratio: float = 0.35
+    straight_radius_mm: float = 12.0
+    corner_radius_mm: float = 4.0
+    window_length_mm: float = 2.5
+    corner_ramp_s: float = 0.5
+
+    def __post_init__(self) -> None:
+        ratio = float(self.min_speed_ratio)
+        if not math.isfinite(ratio) or not (0.1 <= ratio <= 1.0):
+            raise ValueError("min_speed_ratio must be finite and in [0.1, 1.0]")
+        sr = float(self.straight_radius_mm)
+        cr = float(self.corner_radius_mm)
+        if not math.isfinite(sr) or sr <= 0.0:
+            raise ValueError("straight_radius_mm must be finite and > 0")
+        if not math.isfinite(cr) or cr <= 0.0 or cr > sr + 1e-12:
+            raise ValueError("corner_radius_mm must be finite, > 0, and <= straight_radius_mm")
+        wl = float(self.window_length_mm)
+        if not math.isfinite(wl) or wl <= 0.0:
+            raise ValueError("window_length_mm must be finite and > 0")
+        rs = float(self.corner_ramp_s)
+        if not math.isfinite(rs) or rs < 0.0:
+            raise ValueError("corner_ramp_s must be finite and >= 0")
+
+    def analysis_step_mm(self) -> float:
+        return max(0.2, min(0.5, float(self.window_length_mm) / 4.0))
+
+
+def active_corner_speed_slowdown(
+    value: Optional[CornerSpeedSlowdownConfig | Mapping[str, object]],
+) -> Optional[CornerSpeedSlowdownConfig]:
+    if value is None:
+        return None
+    if isinstance(value, CornerSpeedSlowdownConfig):
+        cfg = value
+    elif isinstance(value, Mapping):
+        defaults = CornerSpeedSlowdownConfig()
+        cfg = CornerSpeedSlowdownConfig(
+            enabled=bool(value.get("enabled", defaults.enabled)),
+            min_speed_ratio=float(value.get("min_speed_ratio", defaults.min_speed_ratio)),
+            straight_radius_mm=float(value.get("straight_radius_mm", defaults.straight_radius_mm)),
+            corner_radius_mm=float(value.get("corner_radius_mm", defaults.corner_radius_mm)),
+            window_length_mm=float(value.get("window_length_mm", defaults.window_length_mm)),
+            corner_ramp_s=float(value.get("corner_ramp_s", defaults.corner_ramp_s)),
+        )
+    else:
+        raise TypeError("corner_speed_slowdown must be CornerSpeedSlowdownConfig, mapping, or None")
+    if not cfg.enabled or cfg.min_speed_ratio >= 1.0 - 1e-6:
+        return None
+    return cfg
+
+
+def compute_corner_slowdown_timing_scales(
+    points_xyz: np.ndarray,
+    arc_s: np.ndarray,
+    tool_normals: Optional[np.ndarray],
+    config: CornerSpeedSlowdownConfig,
+) -> np.ndarray:
+    """Return per-segment timing scales ``>= 1.0`` that smoothly decelerate TCP into corners."""
+
+    n_segs = max(0, len(arc_s) - 1)
+    if n_segs == 0 or not config.enabled or config.min_speed_ratio >= 1.0 - 1e-6:
+        return np.ones(n_segs, dtype=np.float64)
+
+    kappa = compute_geodesic_window_curvature(
+        points_xyz,
+        arc_s,
+        tool_normals,
+        window_length_mm=config.window_length_mm,
+    )
+    k_low = 1.0 / float(config.straight_radius_mm)
+    k_high = 1.0 / float(config.corner_radius_mm)
+    if k_high <= k_low + _EPS:
+        gate = (kappa >= k_high).astype(np.float64)
+    else:
+        u = np.clip((kappa - k_low) / (k_high - k_low), 0.0, 1.0)
+        gate = u * u * (3.0 - 2.0 * u)
+    max_scale = 1.0 / float(config.min_speed_ratio)
+    return 1.0 + gate * (max_scale - 1.0)
+
+
 __all__ = [
+    "CornerSpeedSlowdownConfig",
     "FiberCornerCompensationConfig",
+    "active_corner_speed_slowdown",
     "active_fiber_corner_config",
     "apply_corner_extrusion_profile",
     "compute_corner_extrusion_multipliers",
+    "compute_corner_slowdown_timing_scales",
     "compute_geodesic_window_curvature",
     "compute_smoothed_timing_increments",
     "kuka_abc_tool_normals",

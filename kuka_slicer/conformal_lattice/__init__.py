@@ -9,6 +9,7 @@ from .contracts import ConformalLatticeSpec, load_conformal_lattice_spec
 from .continuous_course import DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM, subdivide_polyline_xy
 from .distortion import ConformalQuality, evaluate_conformal_quality, nonadjacent_triangle_overlap_pairs
 from .dynamic_extrusion import (
+    DEFAULT_FIBER_FILAMENT_DIAMETER_MM,
     DEFAULT_FIBER_LINE_WIDTH_MM,
     DEFAULT_FIBER_OCCUPANCY_FACTOR,
     DEFAULT_MAX_EXTRUSION_RATIO,
@@ -16,6 +17,7 @@ from .dynamic_extrusion import (
     DynamicResinExtrusionConfig,
     apply_dynamic_resin_extrusion_to_job,
     compute_dynamic_resin_profile,
+    compute_layer_dynamic_resin_profiles,
     evaluate_segment_fiber_coverage_mask,
 )
 from .mesh_domain import (
@@ -74,6 +76,7 @@ __all__ = [
     "ConformalLatticePathGraph",
     "ConformalQuality",
     "DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM",
+    "DEFAULT_FIBER_FILAMENT_DIAMETER_MM",
     "DEFAULT_FIBER_LINE_WIDTH_MM",
     "DEFAULT_FIBER_OCCUPANCY_FACTOR",
     "DEFAULT_MAX_EXTRUSION_RATIO",
@@ -97,6 +100,7 @@ __all__ = [
     "build_orientation_field",
     "build_conformal_lattice_path_graph",
     "compute_dynamic_resin_profile",
+    "compute_layer_dynamic_resin_profiles",
     "compose_design_fields",
     "compose_design_fields_from_spec",
     "conformal_lattice_preview_payload",

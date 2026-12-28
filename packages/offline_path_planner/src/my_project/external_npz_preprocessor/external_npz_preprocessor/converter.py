@@ -17,6 +17,17 @@ from path_processing_core.types import (
     ToolChangeCommand,
 )
 
+from .dense_fiber_detection import (
+    DenseFiberDetectionReport,
+    detect_dense_fiber_covered_resin_layers,
+)
+from .fiber_lead_in import (
+    FIBER_LEAD_IN_APPROACH_RAW,
+    PartFootprint2D,
+    build_fiber_lead_in_arc_command,
+    build_part_footprint_from_xy_paths,
+    plan_fiber_lead_in,
+)
 from .process_params import (
     ProcessParams,
     RESIN_FILAMENT_LENGTH_PER_MM3,
@@ -70,11 +81,20 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
             primeline_y_mm=float(params.primeline_y_mm) - source_min_y,
         )
     first_layer_indexes = _first_material_layer_indexes(job)
+    dense_fiber_report = detect_dense_fiber_covered_resin_layers(job, params)
+    dense_fiber_resin_layers = set(dense_fiber_report.triggered_resin_layers)
+    fiber_lead_in_active = (
+        bool(params.fiber.lead_in_enabled)
+        and float(params.fiber.lead_in_distance_mm) > 1e-6
+    )
+    fiber_lead_in_distance_mm = float(params.fiber.lead_in_distance_mm)
+    layer_footprint_cache: dict[int, PartFootprint2D] = {}
     source_travel_mode = any(layer.travel_paths for layer in job.layers)
     startup_travel_count = _startup_travel_count(job)
 
     initial_travel_added = False
     initial_print_prepare_done = False
+    previous_was_fiber_cut = False
 
     primeline_inserted = False
 
@@ -114,6 +134,15 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
 
     stage_transitions_by_after_layer: dict[int, dict[str, object]] = {}
     stage_first_layers: set[int] = set()
+    soluble_support_layers: set[int] = set()
+    raw_stages = job.meta.get("material_stages")
+    if isinstance(raw_stages, list):
+        for stage in raw_stages:
+            if not isinstance(stage, dict) or stage.get("role") != "support_pva":
+                continue
+            lrange = stage.get("layer_range")
+            if isinstance(lrange, (list, tuple)) and len(lrange) == 2:
+                soluble_support_layers.update(range(int(lrange[0]), int(lrange[1]) + 1))
     raw_transitions = job.meta.get("stage_transitions")
     if isinstance(raw_transitions, list):
         for transition in raw_transitions:
@@ -215,11 +244,33 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
             source_path_id = (
                 f"external-source:{layer.index}:{material_path.material}:{source_path_index}"
             )
-            first_pose = _offset_source_position(
-                _position_from_row(material_path.points[0]),
-                params,
-                source_min_x=source_min_x,
-                source_min_y=source_min_y,
+            source_positions = [
+                _offset_source_position(
+                    _position_from_row(row),
+                    params,
+                    source_min_x=source_min_x,
+                    source_min_y=source_min_y,
+                )
+                for row in material_path.points
+            ]
+            first_pose = source_positions[0]
+            lead_in_plan = None
+            if is_fiber and fiber_lead_in_active:
+                footprint = _layer_part_footprint_for_fiber_lead_in(
+                    job,
+                    layer,
+                    params,
+                    source_min_x=source_min_x,
+                    source_min_y=source_min_y,
+                    cache=layer_footprint_cache,
+                )
+                lead_in_plan = plan_fiber_lead_in(
+                    source_positions,
+                    distance_mm=fiber_lead_in_distance_mm,
+                    footprint=footprint,
+                )
+            approach_pose = (
+                lead_in_plan.start_pose if lead_in_plan is not None else first_pose
             )
             skip_prusa_initial_travel = (
                 is_resin_source_path
@@ -253,7 +304,7 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
                     fiber_prepare_pose = Position(
                         x=0.0,
                         y=0.0,
-                        z=first_pose.z,
+                        z=approach_pose.z,
                         a=float(params.default_a),
                         b=float(params.default_b),
                         c=float(params.default_c),
@@ -297,12 +348,12 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
                 # horizontally above the Stage-2 start point first, then descend
                 # vertically onto the first PLA deposition start (no second primeline).
                 high_above = Position(
-                    x=first_pose.x,
-                    y=first_pose.y,
-                    z=max(current_pose.z, first_pose.z),
-                    a=first_pose.a,
-                    b=first_pose.b,
-                    c=first_pose.c,
+                    x=approach_pose.x,
+                    y=approach_pose.y,
+                    z=max(current_pose.z, approach_pose.z),
+                    a=approach_pose.a,
+                    b=approach_pose.b,
+                    c=approach_pose.c,
                 )
                 line = _append_linear_travel(
                     commands,
@@ -317,28 +368,58 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
                 line = _append_linear_travel(
                     commands,
                     current_pose,
-                    first_pose,
+                    approach_pose,
                     params,
                     line,
                     layer.index,
                     raw="external_npz_stage_resume_descend",
                 )
-                current_pose = first_pose
+                current_pose = approach_pose
                 pending_stage_resume_approach = False
                 initial_travel_added = True
             elif deferred_startup_travels:
-                for travel_path in deferred_startup_travels:
-                    line, current_pose = _append_source_travel_path(
-                        commands,
-                        travel_path,
-                        current_pose,
-                        params,
-                        line,
-                        layer.index,
-                        raw="external_npz_start_xy_travel",
-                        source_min_x=startup_source_min[0],
-                        source_min_y=startup_source_min[1],
+                if lead_in_plan is not None:
+                    start_pose = (
+                        current_pose
+                        if current_pose is not None
+                        else _offset_source_position(
+                            _position_from_row(deferred_startup_travels[0].points[0]),
+                            params,
+                            source_min_x=startup_source_min[0],
+                            source_min_y=startup_source_min[1],
+                        )
                     )
+                    if _distance(start_pose, approach_pose) > _EPS:
+                        commands.append(
+                            MoveCommand(
+                                type="TRAVEL",
+                                cmd="G0",
+                                start_pos=start_pose,
+                                pos=approach_pose,
+                                e_val=current_e,
+                                delta_e=0.0,
+                                feedrate=destination_travel_feed_mm_s * 60.0,
+                                line=line,
+                                layer=layer.index,
+                                subtype="TRAVEL",
+                                raw="external_npz_start_xy_travel",
+                            )
+                        )
+                        line += 1
+                    current_pose = approach_pose
+                else:
+                    for travel_path in deferred_startup_travels:
+                        line, current_pose = _append_source_travel_path(
+                            commands,
+                            travel_path,
+                            current_pose,
+                            params,
+                            line,
+                            layer.index,
+                            raw="external_npz_start_xy_travel",
+                            source_min_x=startup_source_min[0],
+                            source_min_y=startup_source_min[1],
+                        )
                 deferred_startup_travels.clear()
                 initial_travel_added = True
             elif source_travel is not None:
@@ -365,82 +446,136 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
                 line = _append_initial_start_xy_travel(
                     commands,
                     params,
-                    first_pose,
+                    approach_pose,
                     line,
                     layer.index,
                     feed_mm_s=destination_travel_feed_mm_s,
                 )
                 initial_travel_added = True
-                current_pose = first_pose
+                current_pose = approach_pose
 
-            fiber_travel = (
-                _source_travel_for_fiber_path(job, layer, fiber_path_number)
-                if is_fiber and fiber_path_number > 0
-                else None
-            )
-            if fiber_travel is not None:
-                line, current_pose = _append_source_travel_path(
-                    commands,
-                    fiber_travel,
-                    current_pose,
-                    params,
-                    line,
-                    layer.index,
-                    raw="external_npz_fiber_travel",
-                    source_min_x=source_min_x,
-                    source_min_y=source_min_y,
-                )
-            elif (
-                current_pose is not None
-                and _distance(current_pose, first_pose) > _EPS
-            ):
-                # Prusa owns only the source travel geometry it emitted.  If
-                # that travel ends away from the deposited path start (for
-                # example after an inserted fiber-layer Z offset), no source
-                # motion covers the residual distance.  Make that missing
-                # segment an explicit Core travel so it follows the same
-                # seven-order, fixed-acceleration sampling path as every
-                # other spatial motion rather than becoming a 4 ms pose jump.
+            if lead_in_plan is not None:
+                # When fiber lead-in is enabled, travel directly from the active
+                # high pose (tool-change safe lift or previous fiber CUT lift)
+                # to the outward/lifted lead-in start, then sweep along the
+                # quarter-circle arc onto the fiber print start.
+                if current_pose is not None and (
+                    switching_from_other_tool
+                    or previous_was_fiber_cut
+                    or _distance(current_pose, approach_pose) > _EPS
+                ):
+                    commands.append(
+                        MoveCommand(
+                            type="TRAVEL",
+                            cmd="G0",
+                            start_pos=current_pose,
+                            pos=approach_pose,
+                            e_val=current_e,
+                            delta_e=0.0,
+                            feedrate=destination_travel_feed_mm_s * 60.0,
+                            line=line,
+                            layer=layer.index,
+                            subtype="TRAVEL",
+                            raw=FIBER_LEAD_IN_APPROACH_RAW,
+                        )
+                    )
+                    line += 1
+                    current_pose = approach_pose
+                fiber_lead_in_feed_mm_s = float(params.fiber.lead_in_feed_mm_s)
                 commands.append(
-                    MoveCommand(
-                        type="TRAVEL",
-                        cmd="G0",
-                        start_pos=current_pose,
-                        pos=first_pose,
-                        e_val=current_e,
-                        delta_e=0.0,
-                        feedrate=destination_travel_feed_mm_s * 60.0,
+                    build_fiber_lead_in_arc_command(
+                        lead_in_plan,
+                        feed_mm_s=fiber_lead_in_feed_mm_s,
                         line=line,
                         layer=layer.index,
-                        subtype="TRAVEL",
-                        raw="external_npz_travel",
                     )
                 )
                 line += 1
                 current_pose = first_pose
+            else:
+                fiber_travel = (
+                    _source_travel_for_fiber_path(job, layer, fiber_path_number)
+                    if is_fiber and fiber_path_number > 0
+                    else None
+                )
+                if fiber_travel is not None:
+                    line, current_pose = _append_source_travel_path(
+                        commands,
+                        fiber_travel,
+                        current_pose,
+                        params,
+                        line,
+                        layer.index,
+                        raw="external_npz_fiber_travel",
+                        source_min_x=source_min_x,
+                        source_min_y=source_min_y,
+                    )
+                elif (
+                    current_pose is not None
+                    and _distance(current_pose, first_pose) > _EPS
+                ):
+                    # Prusa owns only the source travel geometry it emitted.  If
+                    # that travel ends away from the deposited path start (for
+                    # example after an inserted fiber-layer Z offset), no source
+                    # motion covers the residual distance.  Make that missing
+                    # segment an explicit Core travel so it follows the same
+                    # seven-order, fixed-acceleration sampling path as every
+                    # other spatial motion rather than becoming a 4 ms pose jump.
+                    commands.append(
+                        MoveCommand(
+                            type="TRAVEL",
+                            cmd="G0",
+                            start_pos=current_pose,
+                            pos=first_pose,
+                            e_val=current_e,
+                            delta_e=0.0,
+                            feedrate=destination_travel_feed_mm_s * 60.0,
+                            line=line,
+                            layer=layer.index,
+                            subtype="TRAVEL",
+                            raw="external_npz_travel",
+                        )
+                    )
+                    line += 1
+                    current_pose = first_pose
 
-            e_per_mm = _e_per_mm_for_material(material_path.material, params)
+            path_role = _source_path_role(
+                job, material_path.material, layer.index, int(material_path.order)
+            )
+            is_pva_support_path = is_resin_source_path and (
+                layer.index in soluble_support_layers
+                or path_role in ("support", "support_interface")
+            )
+            is_dense_fiber_covered_resin = (
+                is_resin_source_path
+                and not is_pva_support_path
+                and not is_first_material_layer
+                and path_role != "brim"
+                and layer.index in dense_fiber_resin_layers
+            )
+            e_per_mm = _e_per_mm_for_material(
+                material_path.material,
+                params,
+                is_pva_support=is_pva_support_path,
+                is_dense_fiber_covered=is_dense_fiber_covered_resin,
+            )
             feedrate = _feed_mm_s_for_material(
                 material_path.material,
                 params,
                 first_layer=is_first_material_layer,
+                is_pva_support=is_pva_support_path,
             ) * 60.0
-            source_positions = [
-                _offset_source_position(
-                    _position_from_row(row),
-                    params,
-                    source_min_x=source_min_x,
-                    source_min_y=source_min_y,
-                )
-                for row in material_path.points
-            ]
             source_e_profile = _normalize_source_e_profile(
                 material_path.extrusion,
                 len(source_positions),
             )
             if source_e_profile is not None:
                 source_e_scale = _source_e_scale_factor(
-                    job, material_path.material, params
+                    job,
+                    material_path.material,
+                    params,
+                    is_pva_support=is_pva_support_path,
+                    is_dense_fiber_covered=is_dense_fiber_covered_resin,
                 )
                 if source_e_scale != 1.0:
                     source_e_profile = source_e_profile * source_e_scale
@@ -553,6 +688,9 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
                 resin_path_number += 1
             if is_fiber:
                 fiber_path_number += 1
+                previous_was_fiber_cut = True
+            else:
+                previous_was_fiber_cut = False
 
         transition = stage_transitions_by_after_layer.get(layer.index)
         if transition is not None and current_pose is not None:
@@ -1113,7 +1251,7 @@ def _append_initial_start_xy_travel(
     start_pose = Position(
         x=0.0,
         y=0.0,
-        z=first_pose.z,
+        z=0.0,
         a=float(params.default_a),
         b=float(params.default_b),
         c=float(params.default_c),
@@ -1483,9 +1621,14 @@ def _source_resin_baseline_e_per_mm(job: SourceJob, params: ProcessParams) -> fl
 
 
 def _source_e_scale_factor(
-    job: SourceJob, material: str, params: ProcessParams
+    job: SourceJob,
+    material: str,
+    params: ProcessParams,
+    *,
+    is_pva_support: bool = False,
+    is_dense_fiber_covered: bool = False,
 ) -> float:
-    """Scale factor applying Core resin extrusion controls to external source E profiles.
+    """Scale factor applying Core resin/PVA extrusion controls to external source E profiles.
 
     Conformal lattice and solid double-sine bridge jobs already bake
     ``params.resin.e_per_mm()`` into their authored ``_E`` arrays upstream, so
@@ -1504,14 +1647,29 @@ def _source_e_scale_factor(
         if not math.isfinite(baseline) or baseline <= 0.0:
             raise ValueError("resin baseline e_per_mm must be finite and > 0")
         return override / baseline
-    scale = float(params.resin.extrusion_scale)
+    if is_pva_support:
+        scale = float(params.resin.pva_extrusion_scale)
+    elif is_dense_fiber_covered:
+        scale = float(params.resin.dense_fiber_extrusion_scale)
+    else:
+        scale = float(params.resin.extrusion_scale)
     if not math.isfinite(scale) or scale < 0.0:
-        raise ValueError("resin.extrusion_scale must be finite and >= 0")
+        raise ValueError("resin extrusion scale must be finite and >= 0")
     return scale
 
 
-def _e_per_mm_for_material(material: str, params: ProcessParams) -> float:
+def _e_per_mm_for_material(
+    material: str,
+    params: ProcessParams,
+    *,
+    is_pva_support: bool = False,
+    is_dense_fiber_covered: bool = False,
+) -> float:
     if material == "R":
+        if is_pva_support:
+            return params.resin.pva_e_per_mm()
+        if is_dense_fiber_covered:
+            return params.resin.dense_fiber_e_per_mm()
         return params.resin.e_per_mm()
     if material == "F":
         return params.fiber.e_per_mm()
@@ -1523,7 +1681,13 @@ def _feed_mm_s_for_material(
     params: ProcessParams,
     *,
     first_layer: bool,
+    is_pva_support: bool = False,
 ) -> float:
+    if material == "R" and is_pva_support:
+        pva_feed = float(params.resin.pva_feed_mm_s)
+        if first_layer:
+            return min(float(params.resin.first_layer_feed_mm_s), pva_feed)
+        return pva_feed
     process = _process_params_for_material(material, params)
     if first_layer:
         return float(process.first_layer_feed_mm_s)
@@ -1625,3 +1789,66 @@ def _append_startup_head_events(
             )
         line += 1
     return line
+
+
+def _layer_part_footprint_for_fiber_lead_in(
+    job: SourceJob,
+    layer: LayerPaths,
+    params: ProcessParams,
+    *,
+    source_min_x: float,
+    source_min_y: float,
+    cache: dict[int, PartFootprint2D],
+) -> PartFootprint2D:
+    """Resolve and cache the 2D part footprint used for fiber lead-in direction."""
+    cached = cache.get(layer.index)
+    if cached is not None:
+        return cached
+
+    dx = float(params.start_x_mm) - float(source_min_x)
+    dy = float(params.start_y_mm) - float(source_min_y)
+
+    def _footprint_for_resin_layer(target_layer: LayerPaths) -> PartFootprint2D:
+        if not target_layer.resin_paths:
+            return PartFootprint2D()
+        xy_paths: list[np.ndarray] = []
+        roles: list[str | None] = []
+        for mp in target_layer.resin_paths:
+            if _is_primeline_path(mp):
+                continue
+            pts = np.asarray(mp.points, dtype=np.float64)
+            if pts.ndim != 2 or pts.shape[0] < 2 or pts.shape[1] < 2:
+                continue
+            shifted = pts[:, :2].copy()
+            shifted[:, 0] += dx
+            shifted[:, 1] += dy
+            xy_paths.append(shifted)
+            roles.append(_source_path_role(job, "R", target_layer.index, int(mp.order)))
+        return build_part_footprint_from_xy_paths(xy_paths, roles)
+
+    footprint = _footprint_for_resin_layer(layer)
+    if footprint.is_empty:
+        # Prefer the nearest preceding resin layer (or nearest overall) when a
+        # fiber layer has no co-located resin paths.
+        candidates = sorted(
+            (cand for cand in job.layers if cand.resin_paths and cand.index != layer.index),
+            key=lambda cand: (0 if cand.index < layer.index else 1, abs(cand.index - layer.index)),
+        )
+        for cand in candidates:
+            footprint = _footprint_for_resin_layer(cand)
+            if not footprint.is_empty:
+                break
+    if footprint.is_empty and layer.fiber_paths:
+        fiber_xy: list[np.ndarray] = []
+        for mp in layer.fiber_paths:
+            pts = np.asarray(mp.points, dtype=np.float64)
+            if pts.ndim != 2 or pts.shape[0] < 2 or pts.shape[1] < 2:
+                continue
+            shifted = pts[:, :2].copy()
+            shifted[:, 0] += dx
+            shifted[:, 1] += dy
+            fiber_xy.append(shifted)
+        footprint = build_part_footprint_from_xy_paths(fiber_xy)
+
+    cache[layer.index] = footprint
+    return footprint

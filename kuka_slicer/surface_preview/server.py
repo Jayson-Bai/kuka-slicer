@@ -815,6 +815,20 @@ def _rectangular_lattice_config_payload(
     config["part"]["specimen_variant"] = "bending"  # type: ignore[index]
     course_phase = params.get("continuous_course_phase", ["centered"])[0]
     config["lattice"]["continuous_course_phase"] = course_phase  # type: ignore[index]
+    overlap_enabled = _query_bool(params, "double_wall_overlap_enabled", False)
+    if overlap_enabled:
+        overlap_mm = _query_float(params, "double_wall_overlap_mm", 0.20, positive=False)
+        outer_auto_fit = _query_bool(params, "outer_frame_overlap_auto_fit", True)
+        outer_overlap_mm = _query_float(params, "outer_frame_overlap_mm", 1.00, positive=False)
+        config["lattice"]["double_wall_overlap_enabled"] = True  # type: ignore[index]
+        config["lattice"]["double_wall_overlap_mm"] = overlap_mm  # type: ignore[index]
+        config["lattice"]["outer_frame_overlap_auto_fit"] = outer_auto_fit  # type: ignore[index]
+        config["lattice"]["outer_frame_overlap_mm"] = outer_overlap_mm  # type: ignore[index]
+    staggered_seam_enabled = _query_bool(params, "resin_staggered_seam_enabled", False)
+    if staggered_seam_enabled:
+        seam_offset_mm = _query_float(params, "resin_staggered_seam_offset_mm", 0.40, positive=False)
+        config["lattice"]["resin_staggered_seam_enabled"] = True  # type: ignore[index]
+        config["lattice"]["resin_staggered_seam_offset_mm"] = seam_offset_mm  # type: ignore[index]
     if "bending_span_mm" in params:
         config["part"]["bending_fixture"] = {  # type: ignore[index]
             "mode": "symmetric_three_point_y_lines",
@@ -1388,7 +1402,7 @@ def surface_preview_html() -> str:
           <div class="parameterGrid partParameterGrid">
             <div class="field"><label for="part_length_mm" data-tip="零件沿 X 方向总长度（mm），曲面波长与波数按完整 X 长度计算。">长度 X (mm)</label><input id="part_length_mm" type="number" min="0.001" step="1" value="150"></div>
             <div class="field"><label for="part_width_mm" data-tip="零件沿 Y 方向总宽度（mm），曲面波长与波数按完整 Y 宽度计算。">宽度 Y (mm)</label><input id="part_width_mm" type="number" min="0.001" step="1" value="60"></div>
-            <div class="field"><label for="part_height_mm" data-tip="期望最终物理厚度（mm）。固定树脂层栈，最终按主界面的实际树脂层高取最近整层数。">厚度 (mm)</label><input id="part_height_mm" type="number" min="0.001" step="0.1" value="8" aria-describedby="fiberAwareHeightHint"></div>
+            <div class="field"><label for="part_height_mm" data-tip="期望最终物理厚度（mm）。固定树脂层栈，最终按主界面的实际树脂层高取最近整层数。">厚度 (mm)</label><input id="part_height_mm" type="number" min="0.001" step="0.1" value="7" aria-describedby="fiberAwareHeightHint"></div>
             <div class="field baseCellField"><label for="base_cell_size_mm" data-tip="正六边形孔洞参考边长 a（mm），连续纤维丝束按 2 mm 宽度贴壁生成。">六边形边长 (mm)</label><input id="base_cell_size_mm" type="number" min="0.001" step="0.01" value="10"></div>
           </div>
           <!-- Kept only so the still-supported legacy JSON form remains readable while
@@ -1454,8 +1468,12 @@ def surface_preview_html() -> str:
           </div>
         <div class="parameterGrid bendingParameterGrid">
           <div id="bendingFixtureFields">
-            <div class="field"><label for="continuous_course_phase" data-tip="控制蜂窝胞元相对跨中加载线的相位；斜边中点加载使跨中落在斜壁中点，曲面相位保持不变。">蜂窝相位</label><select id="continuous_course_phase" aria-describedby="bendingFixtureHint"><option value="bending_zigzag_midline" selected>斜边中点</option><option value="centered">居中相位</option></select></div>
-            <div class="field bendingSpanField"><label for="bending_span_preview_mm" data-tip="三点弯曲下支承跨度预览线（mm），仅作夹具参考，不改变打印路径。">跨度 (mm)</label><input id="bending_span_preview_mm" type="number" min="0.001" step="any" value="96.92820323027551" aria-describedby="bendingFixtureHint bendingFixtureSummary"></div>
+            <div class="field"><label for="continuous_course_phase" data-tip="控制蜂窝胞元相对跨中加载线的相位；斜边中点加载使跨中落在斜壁中点，曲面相位保持不变。">蜂窝相位</label><select id="continuous_course_phase" aria-describedby="bendingFixtureHint"><option value="bending_zigzag_midline">斜边中点</option><option value="centered" selected>居中相位</option></select></div>
+            <div class="field"><label for="double_wall_overlap_enabled" data-tip="黄金方案 A（默认启用）：缩小共享双壁排布距并可选自动微调边长与外框强咬合，零新增剪纤。">双壁搭接防拉脱</label><input id="double_wall_overlap_enabled" type="checkbox" checked></div>
+            <div class="field" id="doubleWallOverlapMmField"><label for="double_wall_overlap_mm" data-tip="共享水平双壁搭接量（mm），默认 0.20 mm。">双壁搭接 (mm)</label><input id="double_wall_overlap_mm" type="number" min="0" max="0.6" step="0.05" value="0.20"></div>
+            <div class="field" id="outerFrameOverlapMmField"><label for="outer_frame_overlap_mm" data-tip="最外水平壁与长边外框重叠量（mm），默认 1.00 mm。">外框搭接 (mm)</label><input id="outer_frame_overlap_mm" type="number" min="0.25" max="1.5" step="0.05" value="1.00"></div>
+            <div class="field" id="outerFrameAutoFitField"><label for="outer_frame_overlap_auto_fit" data-tip="按目标外框搭接量自动微调等效边长，保证整行排布、0 边缘碎段。">自动微调边长</label><input id="outer_frame_overlap_auto_fit" type="checkbox" checked></div>
+            <div class="field bendingSpanField"><label for="bending_span_preview_mm" data-tip="三点弯曲下支承跨度预览线（mm），仅作夹具参考，不改变打印路径。">跨度 (mm)</label><input id="bending_span_preview_mm" type="number" min="0.001" step="any" value="70" aria-describedby="bendingFixtureHint bendingFixtureSummary"></div>
             <button type="button" class="secondary compactAction" id="restoreBendingSpanPreview" data-tip="将弯曲支承跨度重置为当前蜂窝周期 3Px，使左右支点接触对称。">匹配 3Px</button>
           </div>
           <div class="field inspectionToggle"><label for="inspection_enabled" data-tip="勾选后可在画布与统计气泡中检查任意 (X, Y) 点的高度 H、坡度与平均曲率。">检验点</label><input id="inspection_enabled" type="checkbox"></div>
@@ -1586,6 +1604,10 @@ def surface_preview_html() -> str:
       'continuous_course_phase',
       'bending_span_preview_mm',
       'resin_layer_count',
+      'double_wall_overlap_enabled',
+      'double_wall_overlap_mm',
+      'outer_frame_overlap_mm',
+      'outer_frame_overlap_auto_fit',
       'surfaceZScale',
       'sectionZScale',
       'previewMode',
@@ -1905,6 +1927,13 @@ def surface_preview_html() -> str:
       });
       query.set('continuous_course_phase', document.getElementById('continuous_course_phase').value);
       query.set('bending_span_mm', document.getElementById('bending_span_preview_mm').value);
+      const overlapToggle = document.getElementById('double_wall_overlap_enabled');
+      if (overlapToggle && overlapToggle.checked) {
+        query.set('double_wall_overlap_enabled', 'true');
+        query.set('double_wall_overlap_mm', document.getElementById('double_wall_overlap_mm').value);
+        query.set('outer_frame_overlap_mm', document.getElementById('outer_frame_overlap_mm').value);
+        query.set('outer_frame_overlap_auto_fit', String(Boolean(document.getElementById('outer_frame_overlap_auto_fit').checked)));
+      }
       return query;
     }
 
@@ -2112,11 +2141,11 @@ def surface_preview_html() -> str:
     }
 
     function continuousCoursePreview() {
-      const fiberTowWidthMm = 2.0;
-      const edgeLength = positiveNumber('base_cell_size_mm');
+      const nominalTowWidthMm = 2.0;
+      const baseEdgeLength = positiveNumber('base_cell_size_mm');
       const activeXBounds = honeycombActiveXBounds();
-      if (!payload || edgeLength === null || activeXBounds === null) {
-        return { courses: [], pores: [], edgeLength: 0, fiberTowWidthMm, totalLengthMm: 0, activeXBounds: [0, 0] };
+      if (!payload || baseEdgeLength === null || activeXBounds === null) {
+        return { courses: [], pores: [], edgeLength: 0, fiberTowWidthMm: nominalTowWidthMm, totalLengthMm: 0, activeXBounds: [0, 0] };
       }
       const partBounds = payload.coordinate_system.xy_bounds_mm;
       const bounds = [activeXBounds[0], partBounds[1], activeXBounds[1], partBounds[3]];
@@ -2124,6 +2153,35 @@ def surface_preview_html() -> str:
       // planned on their nominal resin-bead centre lines.  A pore may reach
       // only the material's *inner* edge, hence the half-bead inset here.
       const resinContourWidthMm = positiveNumber('wall_width_mm') ?? 2.0;
+      const overlapToggleEl = document.getElementById('double_wall_overlap_enabled');
+      const overlapEnabled = Boolean(overlapToggleEl && overlapToggleEl.checked);
+      const overlapMmRaw = overlapEnabled ? Number(document.getElementById('double_wall_overlap_mm')?.value) : 0.0;
+      const doubleWallOverlapMm = overlapEnabled && Number.isFinite(overlapMmRaw) && overlapMmRaw >= 0 && overlapMmRaw < 1.5
+        ? overlapMmRaw : 0.0;
+      const fiberTowWidthMm = overlapEnabled ? (nominalTowWidthMm - doubleWallOverlapMm) : nominalTowWidthMm;
+      const autoFitEl = document.getElementById('outer_frame_overlap_auto_fit');
+      const outerAutoFit = overlapEnabled && (autoFitEl ? Boolean(autoFitEl.checked) : true);
+      const outerOvRaw = overlapEnabled ? Number(document.getElementById('outer_frame_overlap_mm')?.value) : 0.0;
+      const outerFrameOverlapMm = outerAutoFit && Number.isFinite(outerOvRaw) && outerOvRaw >= 0 && outerOvRaw <= 1.8
+        ? outerOvRaw : 1.0;
+      let edgeLength = baseEdgeLength;
+      if (outerAutoFit) {
+        const partWidthMm = bounds[3] - bounds[1];
+        const yTarget = (resinContourWidthMm * 0.5 + nominalTowWidthMm * 0.5) - outerFrameOverlapMm;
+        if (yTarget >= 0 && 2.0 * yTarget < partWidthMm) {
+          const estRowPitch = Math.sqrt(3.0) * baseEdgeLength + 2.0 * fiberTowWidthMm;
+          const targetSpan = partWidthMm - 2.0 * yTarget + fiberTowWidthMm;
+          let nRows = Math.max(1, Math.round(targetSpan / estRowPitch));
+          while (nRows >= 1) {
+            const candidateEdge = ((targetSpan / nRows) - 2.0 * fiberTowWidthMm) / Math.sqrt(3.0);
+            if (candidateEdge > 0.5) {
+              edgeLength = candidateEdge;
+              break;
+            }
+            nRows -= 1;
+          }
+        }
+      }
       const contourInnerInsetMm = resinContourWidthMm * 0.5;
       const poreClipBounds = [
         bounds[0] + contourInnerInsetMm,
@@ -2132,7 +2190,16 @@ def surface_preview_html() -> str:
         bounds[3] - contourInnerInsetMm,
       ];
       const phaseMode = document.getElementById('continuous_course_phase').value;
-      const key = JSON.stringify({ edgeLength, bounds, resinContourWidthMm, phaseMode });
+      const key = JSON.stringify({
+        edgeLength,
+        bounds,
+        resinContourWidthMm,
+        phaseMode,
+        overlapEnabled,
+        doubleWallOverlapMm,
+        outerAutoFit,
+        outerFrameOverlapMm,
+      });
       if (continuousCoursePreviewCache?.key === key) return continuousCoursePreviewCache.value;
       if (poreClipBounds[0] >= poreClipBounds[2] || poreClipBounds[1] >= poreClipBounds[3]) {
         return { courses: [], pores: [], poreClipBounds, resinContourWidthMm, edgeLength, fiberTowWidthMm, totalLengthMm: 0, activeXBounds };
@@ -3475,6 +3542,39 @@ def surface_preview_html() -> str:
       updateLatticeLengthSummary();
       if (payload) render();
     });
+    function syncDoubleWallOverlapControls() {
+      const enabled = Boolean(document.getElementById('double_wall_overlap_enabled')?.checked);
+      const autoFit = Boolean(document.getElementById('outer_frame_overlap_auto_fit')?.checked);
+      const dwField = document.getElementById('doubleWallOverlapMmField');
+      const outField = document.getElementById('outerFrameOverlapMmField');
+      const autoField = document.getElementById('outerFrameAutoFitField');
+      const outInput = document.getElementById('outer_frame_overlap_mm');
+      if (dwField) dwField.hidden = !enabled;
+      if (outField) outField.hidden = !enabled;
+      if (autoField) autoField.hidden = !enabled;
+      if (outInput) outInput.disabled = !enabled || !autoFit;
+    }
+    ['double_wall_overlap_enabled', 'outer_frame_overlap_auto_fit'].forEach((id) => {
+      document.getElementById(id)?.addEventListener('change', () => {
+        syncDoubleWallOverlapControls();
+        saveDesignerState();
+        invalidateLatticePreview();
+        updateBendingFixtureSummary();
+        updateLatticeLengthSummary();
+        if (payload) render();
+      });
+    });
+    ['double_wall_overlap_mm', 'outer_frame_overlap_mm'].forEach((id) => {
+      document.getElementById(id)?.addEventListener('input', () => {
+        syncDoubleWallOverlapControls();
+        saveDesignerState();
+        invalidateLatticePreview();
+        updateBendingFixtureSummary();
+        updateLatticeLengthSummary();
+        if (payload) render();
+      });
+    });
+    syncDoubleWallOverlapControls();
     ['wall_width_mm', 'base_cell_size_mm', 'orientation_angle_deg', 'honeycomb_align_x_mm', 'honeycomb_align_y_mm'].forEach((id) => document.getElementById(id).addEventListener('input', () => {
       invalidateLatticePreview();
       updateBendingFixtureSummary();
@@ -3597,7 +3697,7 @@ def surface_preview_html() -> str:
       render();
     });
     document.getElementById('reset').addEventListener('click', () => {
-      const defaults = { part_length_mm: 150, part_width_mm: 60, part_height_mm: 8, curvature_x_enabled: true, curvature_y_enabled: true, surface_parameter_mode: 'tensile_centered_wave_count', amplitude_mm: 1.5, wave_count_x: 2.5, wave_count_y: 0.5, wavelength_x_mm: 60, wavelength_y_mm: 120, phase_x_pi: 0, phase_y_pi: 0, z_reference_mm: 0, inspection_enabled: false, check_x_mm: 75, check_y_mm: 30, wall_width_mm: 2, base_cell_size_mm: 10, orientation_angle_deg: 0, continuous_course_phase: 'bending_zigzag_midline', bending_span_preview_mm: 3 * (30 + 4 / Math.sqrt(3)), honeycomb_align_x: false, honeycomb_align_x_mm: 75, honeycomb_align_y: false, honeycomb_align_y_mm: 30, surface_start_layer: 2, transition_step_count: 6, transition_step_policy: 'auto_to_midplane', layer_transition: 'linear', samples_x: 49, samples_y: 49, boundary_mode: 'clip', random_seed: 0, samples: 49, resin_layer_count: 10, surfaceZScale: 5, sectionZScale: 3, previewMode: 'surface' };
+      const defaults = { part_length_mm: 150, part_width_mm: 60, part_height_mm: 7, curvature_x_enabled: true, curvature_y_enabled: true, surface_parameter_mode: 'tensile_centered_wave_count', amplitude_mm: 1.5, wave_count_x: 2.5, wave_count_y: 0.5, wavelength_x_mm: 100, wavelength_y_mm: 66.667, phase_x_pi: 1, phase_y_pi: 1, z_reference_mm: 0, inspection_enabled: false, check_x_mm: 75, check_y_mm: 30, wall_width_mm: 2, base_cell_size_mm: 10, orientation_angle_deg: 0, continuous_course_phase: 'centered', bending_span_preview_mm: 70, double_wall_overlap_enabled: true, double_wall_overlap_mm: 0.20, outer_frame_overlap_mm: 1.00, outer_frame_overlap_auto_fit: true, honeycomb_align_x: false, honeycomb_align_x_mm: 75, honeycomb_align_y: false, honeycomb_align_y_mm: 25, surface_start_layer: 2, transition_step_count: 6, transition_step_policy: 'auto_to_midplane', layer_transition: 'linear', samples_x: 49, samples_y: 49, boundary_mode: 'clip', random_seed: 0, samples: 49, resin_layer_count: 10, surfaceZScale: 5, sectionZScale: 3, previewMode: 'surface' };
       Object.entries(defaults).forEach(([id, value]) => {
         const element = document.getElementById(id);
         if (element.type === 'checkbox') element.checked = value;
@@ -3609,6 +3709,7 @@ def surface_preview_html() -> str:
       syncTransitionStepInput({ restoreAutomatic: true });
       syncInspectionPointControls();
       syncLoadLineAlignmentControls();
+      syncDoubleWallOverlapControls();
       invalidateLatticePreview();
       saveDesignerState();
       updateConformalDesignSummary();
@@ -3629,6 +3730,7 @@ def surface_preview_html() -> str:
       syncTransitionStepInput();
       syncInspectionPointControls();
       syncLoadLineAlignmentControls();
+      syncDoubleWallOverlapControls();
       updateConformalDesignSummary();
       updateBendingFixtureSummary();
       refresh();

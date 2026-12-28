@@ -230,12 +230,27 @@ def test_optimized_resin_and_fiber_share_visits_with_valid_core_travel_indexes()
         fiber_layer_height_mm=.1, fiber_e_per_mm=.7,
     )
     assert result.total_path_count == 28
+    from kuka_slicer.surface_mapper.orientation import upward_normal_from_kuka_abc
     for layer in result.resin_layer_indices:
         resin = next(g for g in job.material_paths if g.material == "R" and g.layer_index == layer)
         fiber = next(g for g in job.material_paths if g.material == "F" and g.layer_index == layer)
-        for r, f in zip(resin.paths[1:], fiber.paths):
-            np.testing.assert_array_equal(r[:, [0, 1, 3, 4, 5]], f[:, [0, 1, 3, 4, 5]])
-            np.testing.assert_allclose(f[:, 2] - r[:, 2], .1, atol=1e-15)
+        assert len(fiber.paths) == len(resin.paths[1:])
+        for f, f_prof in zip(fiber.paths, fiber.extrusion):
+            normals = upward_normal_from_kuka_abc(f[:, 3], f[:, 4], f[:, 5])
+            foot = f.copy()
+            foot[:, :3] -= 0.1 * normals
+            matches = [
+                cand
+                for r in resin.paths[1:]
+                for cand in (r, r[::-1])
+                if cand.shape == foot.shape and np.allclose(cand[:, :3], foot[:, :3], atol=1e-9)
+            ]
+            assert matches
+            r_aligned = matches[0]
+            np.testing.assert_allclose(r_aligned[:, 3:], f[:, 3:], atol=1e-9)
+            np.testing.assert_allclose(f[:, :3] - r_aligned[:, :3], 0.1 * normals, atol=1e-9)
+            ds = np.linalg.norm(np.diff(f[:, :3], axis=0), axis=1)
+            np.testing.assert_allclose(np.diff(f_prof), ds * 0.7, rtol=1e-10, atol=1e-10)
         travel = next(g.paths for g in job.travel_paths if g.layer_index == layer)
         records = job.meta["motion_order"][str(layer)]
         pending = None

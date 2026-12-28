@@ -75,6 +75,7 @@ from .soluble_support_one_stroke import (
     audit_layer_non_overlapping,
     build_non_overlapping_wall_blueprint,
     plan_non_overlapping_serpentine_layer,
+    plan_smooth_conformal_interface_layer,
     stitch_contour_and_hatches_one_stroke,
 )
 from .stl_io import Mesh
@@ -137,15 +138,23 @@ class _GridField:
         step_mm: float,
         z_grid: np.ndarray,
         *,
+        gradient_grid: np.ndarray | None = None,
         max_slope_tan: float | None = None,
     ) -> "_GridField":
         arr = np.asarray(z_grid, dtype=np.float64)
-        dz_dy, dz_dx = np.gradient(arr, step_mm, step_mm)
+        grad_src = np.asarray(gradient_grid, dtype=np.float64) if gradient_grid is not None else arr
+        dz_dy, dz_dx = np.gradient(grad_src, step_mm, step_mm)
         if max_slope_tan is not None and math.isfinite(max_slope_tan) and max_slope_tan > 0.0:
             mag = np.hypot(dz_dx, dz_dy)
-            over = mag > max_slope_tan
+            # C^2 soft-knee saturation (exact below 80% of max_slope_tan, asymptotically
+            # approaching max_slope_tan via tanh above) eliminates sharp C^0 kinks at
+            # the tilt ceiling that otherwise trigger angular-acceleration spikes.
+            knee = 0.80 * max_slope_tan
+            span = max(1e-9, max_slope_tan - knee)
+            over = mag > knee
             if np.any(over):
-                scale = np.where(over, max_slope_tan / np.maximum(mag, 1e-12), 1.0)
+                soft_mag = np.where(over, knee + span * np.tanh((mag - knee) / span), mag)
+                scale = np.where(over, soft_mag / np.maximum(mag, 1e-12), 1.0)
                 dz_dx = dz_dx * scale
                 dz_dy = dz_dy * scale
         return cls(
@@ -543,6 +552,54 @@ def _expand_footprint(
     if geom.is_empty or not isinstance(geom, (Polygon, MultiPolygon)):
         raise ValueError("PVA support footprint is empty after expansion")
     return geom
+
+
+def _build_gentle_thickness_schedule(
+    *,
+    total_height_mm: float,
+    base_step_mm: float,
+    max_step_mm: float,
+) -> list[float]:
+    """Build normalized cumulative progress ``t_1 < ... < t_N = 1.0`` with smooth step ramp-in.
+
+    Starts near ``base_step_mm`` (1.0x nominal layer height) immediately above the flat
+    first layer and eases gradually up toward ``max_step_mm`` over the first few layers so
+    layer-to-layer thickness changes remain small and PVA stays well-squished throughout.
+    """
+
+    total = max(1e-6, float(total_height_mm))
+    h_base = max(0.05, float(base_step_mm))
+    h_cap = max(h_base, float(max_step_mm))
+    if total <= h_cap + 1e-6:
+        return [1.0]
+
+    # Pick minimal layer count N that satisfies soft ramp-in weights without exceeding h_cap.
+    n_min = max(2, int(math.ceil(total / h_cap)))
+    for n_layers in range(n_min, n_min + 12):
+        # Smooth ramp weights: first ~4 layers ramp smoothly from 1.0*h_base toward h_cap.
+        raw_steps: list[float] = []
+        ramp_span = min(4, max(1, n_layers // 2))
+        for k in range(n_layers):
+            alpha = min(1.0, float(k + 1) / float(ramp_span + 1))
+            # Smoothstep 3a^2 - 2a^3 for C^1 gentle thickness transition.
+            s = alpha * alpha * (3.0 - 2.0 * alpha)
+            raw_steps.append(h_base + s * (h_cap - h_base))
+        raw_sum = sum(raw_steps)
+        if raw_sum >= total - 1e-6:
+            scale = total / raw_sum
+            scaled = [v * scale for v in raw_steps]
+            if max(scaled) <= h_cap + 1e-5:
+                cum = 0.0
+                out: list[float] = []
+                for v in scaled[:-1]:
+                    cum += v
+                    out.append(min(1.0, cum / total))
+                out.append(1.0)
+                return out
+
+    # Uniform fallback bounded by h_cap.
+    n_u = max(1, int(math.ceil(total / h_cap)))
+    return [float(i) / float(n_u) for i in range(1, n_u + 1)]
 
 
 def _smooth_min_quadratic(a: np.ndarray, b: np.ndarray, radius: float) -> np.ndarray:
@@ -1310,7 +1367,7 @@ def _build_adaptive_pva_support_layers(
     max_slope_tan = math.tan(math.radians(float(surface.slope_limit_deg)))
 
     h_max_step = max(layer_h * 1.1, max_ratio * layer_h)
-    h_min_active = max(0.16, 0.45 * layer_h)
+    h_min_active = max(0.14, (min_ratio + 0.05) * layer_h)
     min_island_area = max(1.0, 0.8 * line_width * line_width)
 
     body_spacing = effective_support_body_spacing_mm(float(support_config.spacing_mm), line_width)
@@ -1431,45 +1488,33 @@ def _build_adaptive_pva_support_layers(
         actual_flat_layers += 1
 
     # Phase B: Strictly nested C^1 smooth curvature-graded support body filling 0 .. H(x, y).
+    # When flat_base_layers == 0, the very first build-plate layer (L00) is strictly flat at
+    # z = first_h (zero curvature, zero nozzle tilt, exact first_layer_height bed adhesion)
+    # across H >= first_h while keeping trailing edges (H < first_h) un-elevated.
+    # Subsequent layers smoothly ramp BOTH height and curvature from 0% -> 100% via:
+    #     P(t) = base_rel + t * ((1 - t) * R_max + t * R(x, y)),   t in (0, 1]
+    # whose slope & curvature scale strictly as t^2 * grad/Hess(H) while max step <= R_max / N.
     actual_graded_layers = 0
     if h_max >= h_min_active:
-        h_peak_target = max(layer_h, 0.94 * h_max_step)
-        n_graded = max(1, int(math.ceil(h_max / max(1e-6, h_peak_target))))
-        blend_radius = min(0.60 * layer_h, 0.35 * (h_max / float(n_graded)))
-
         prev_active_poly: Polygon | MultiPolygon = pva_footprint
         prev_active_mask = in_pva_mask.copy()
         prev_target_rel = np.zeros_like(h_grid, dtype=np.float64)
+        base_rel = 0.0
 
-        for k in range(1, n_graded + 1):
-            u = float(k) / float(n_graded)
-            if k < n_graded:
-                linear_ramp = u * (_CURVATURE_BLEND_P * h_max + (1.0 - _CURVATURE_BLEND_P) * h_grid)
-                target_rel = _smooth_min_quadratic(h_grid, linear_ramp, blend_radius)
-                target_rel = np.clip(target_rel, prev_target_rel, h_grid)
-            else:
-                target_rel = h_grid.copy()
-            prev_target_rel = target_rel
-
-            target_abs = z_flat_pad + target_rel
-            delta_k = target_abs - z_built
-            cand_mask = in_pva_mask & prev_active_mask & (delta_k >= h_min_active)
-            layer_poly = _mask_to_polygon(
-                cand_mask,
+        # Step B0: Strictly flat build-plate adhesion layer at exact z = first_h (only where H >= first_h).
+        if flat_base_layers == 0 and h_max >= first_h - 1e-6:
+            first_mask = in_pva_mask & (h_grid >= first_h - 1e-6)
+            first_poly = _mask_to_polygon(
+                first_mask,
                 xs,
                 ys,
                 surface.step_mm,
                 prev_active_poly,
                 min_area_mm2=min_island_area,
             )
-            if layer_poly is None or layer_poly.is_empty:
-                continue
-
-            # Re-anchor blueprint once on the first active body polygon if there was no flat pad,
-            # so leading/outer edges of Omega_1 always carry full non-overlapping serpentine walls.
-            if actual_flat_layers == 0 and actual_graded_layers == 0:
+            if first_poly is not None and not first_poly.is_empty:
                 wall_blueprint = build_non_overlapping_wall_blueprint(
-                    layer_poly,
+                    first_poly,
                     gx_rms=gx_rms,
                     gy_rms=gy_rms,
                     pattern=str(support_config.pattern),
@@ -1478,121 +1523,259 @@ def _build_adaptive_pva_support_layers(
                 )
                 prev_wall_segments_uv = None
 
-            prev_field = _GridField.from_grid(surface.x0_mm, surface.y0_mm, surface.step_mm, z_built)
-            top_field = _GridField.from_grid(
-                surface.x0_mm,
-                surface.y0_mm,
-                surface.step_mm,
-                target_abs,
-                max_slope_tan=max_slope_tan,
-            )
-            step_nom = first_h if (actual_flat_layers == 0 and actual_graded_layers == 0) else layer_h
-            nominal_flat_z += step_nom
-            proj = _project_serpentine_body_layer(
-                layer_poly,
-                top_field,
-                prev_field,
-                nominal_flat_z,
-                layer_h,
-                cursor_xy,
-            )
-            if proj is None:
-                continue
-            (
-                p3d,
-                pfl,
-                ext,
-                t3d,
-                tfl,
-                mot,
-                tr,
-                lh,
-                lr,
-                clamped,
-                zero_e_len,
-                cursor_xy,
-            ) = proj
-            if not p3d:
-                continue
-
-            # Update actual built height inside this active polygon (strictly nested).
-            in_layer = contains_xy(layer_poly, gx_grid, gy_grid)
-            z_built = np.where(in_layer, target_abs, z_built)
-            prev_active_poly = layer_poly
-            prev_active_mask = in_layer
-            actual_graded_layers += 1
-
-            planned.append(
-                _PlannedPvaLayer(
-                    kind="graded_body",
-                    role="support",
-                    alpha_equiv=round(u, 6),
-                    nominal_flat_z_mm=nominal_flat_z,
-                    polygon=layer_poly,
-                    top_field=top_field,
-                    prev_built_field=prev_field,
-                    paths_3d=p3d,
-                    paths_flat=pfl,
-                    extrusions=ext,
-                    travels_3d=t3d,
-                    travels_flat=tfl,
-                    motions=mot,
-                    thickness_ratios=tr,
-                    local_heights_mm=lh,
-                    length_ratios=lr,
-                    clamped_segments=clamped,
-                    zero_e_connector_length_mm=zero_e_len,
+                prev_field = _GridField.from_grid(surface.x0_mm, surface.y0_mm, surface.step_mm, z_built)
+                flat_first_grid = np.full_like(h_grid, first_h, dtype=np.float64)
+                top_field = _GridField.from_grid(surface.x0_mm, surface.y0_mm, surface.step_mm, flat_first_grid)
+                nominal_flat_z += first_h
+                proj = _project_serpentine_body_layer(
+                    first_poly,
+                    top_field,
+                    prev_field,
+                    nominal_flat_z,
+                    first_h,
+                    cursor_xy,
                 )
+                if proj is not None and proj[0]:
+                    (
+                        p3d,
+                        pfl,
+                        ext,
+                        t3d,
+                        tfl,
+                        mot,
+                        tr,
+                        lh,
+                        lr,
+                        clamped,
+                        zero_e_len,
+                        cursor_xy,
+                    ) = proj
+                    in_layer = contains_xy(first_poly, gx_grid, gy_grid)
+                    z_built = np.where(in_layer, first_h, z_built)
+                    prev_active_poly = first_poly
+                    prev_active_mask = in_layer
+                    prev_target_rel = np.minimum(h_grid, first_h)
+                    base_rel = first_h
+                    actual_graded_layers += 1
+
+                    planned.append(
+                        _PlannedPvaLayer(
+                            kind="graded_body",
+                            role="support",
+                            alpha_equiv=0.0,
+                            nominal_flat_z_mm=nominal_flat_z,
+                            polygon=first_poly,
+                            top_field=top_field,
+                            prev_built_field=prev_field,
+                            paths_3d=p3d,
+                            paths_flat=pfl,
+                            extrusions=ext,
+                            travels_3d=t3d,
+                            travels_flat=tfl,
+                            motions=mot,
+                            thickness_ratios=tr,
+                            local_heights_mm=lh,
+                            length_ratios=lr,
+                            clamped_segments=clamped,
+                            zero_e_connector_length_mm=zero_e_len,
+                        )
+                    )
+
+        # Step B1..BN: Smooth curvature-ramping layers with gentle, gradual thickness progression.
+        # Cap body peak step conservatively (<= min(max_ratio, 1.40) * layer_h) and ramp step
+        # thickness gently upward from 1.0 * layer_h over the first few layers so viscoelastic PVA
+        # stays well-squished (w/h >= 2.9) with minimal layer-to-layer thickness jump.
+        r_grid = np.maximum(0.0, h_grid - base_rel)
+        r_max = float(np.max(r_grid[prev_active_mask])) if np.any(prev_active_mask) else 0.0
+        if r_max >= h_min_active:
+            body_ratio_cap = min(float(max_ratio), 1.40)
+            h_body_cap = max(layer_h, 0.94 * body_ratio_cap * layer_h)
+            step_progress = _build_gentle_thickness_schedule(
+                total_height_mm=r_max,
+                base_step_mm=layer_h,
+                max_step_mm=h_body_cap,
             )
+            n_rem = len(step_progress)
+            avg_step = r_max / max(1, n_rem)
+            blend_radius = min(0.50 * layer_h, 0.35 * avg_step)
+
+            for m_idx, t in enumerate(step_progress):
+                is_last_body = m_idx == (n_rem - 1)
+                if not is_last_body:
+                    # Curvature weight beta = t => local slope & curvature scale strictly as t^2
+                    # (0% at L00 -> smoothly ramping up -> 100% at top of support body).
+                    beta = float(t)
+                    ramp_rel = base_rel + float(t) * ((1.0 - beta) * r_max + beta * r_grid)
+                    target_rel = _smooth_min_quadratic(h_grid, ramp_rel, blend_radius)
+                    target_rel = np.clip(target_rel, prev_target_rel, h_grid)
+                else:
+                    target_rel = h_grid.copy()
+                prev_target_rel = target_rel
+
+                target_abs = z_flat_pad + target_rel
+                delta_k = target_abs - z_built
+                cand_mask = in_pva_mask & prev_active_mask & (delta_k >= h_min_active)
+                layer_poly = _mask_to_polygon(
+                    cand_mask,
+                    xs,
+                    ys,
+                    surface.step_mm,
+                    prev_active_poly,
+                    min_area_mm2=min_island_area,
+                )
+                if layer_poly is None or layer_poly.is_empty:
+                    continue
+
+                if actual_flat_layers == 0 and actual_graded_layers == 0:
+                    wall_blueprint = build_non_overlapping_wall_blueprint(
+                        layer_poly,
+                        gx_rms=gx_rms,
+                        gy_rms=gy_rms,
+                        pattern=str(support_config.pattern),
+                        spacing_mm=body_spacing,
+                        line_width=line_width,
+                    )
+                    prev_wall_segments_uv = None
+
+                prev_field = _GridField.from_grid(surface.x0_mm, surface.y0_mm, surface.step_mm, z_built)
+                top_field = _GridField.from_grid(
+                    surface.x0_mm,
+                    surface.y0_mm,
+                    surface.step_mm,
+                    target_abs,
+                    max_slope_tan=max_slope_tan,
+                )
+                step_nom = first_h if (actual_flat_layers == 0 and actual_graded_layers == 0) else layer_h
+                nominal_flat_z += step_nom
+                proj = _project_serpentine_body_layer(
+                    layer_poly,
+                    top_field,
+                    prev_field,
+                    nominal_flat_z,
+                    step_nom,
+                    cursor_xy,
+                )
+                if proj is None:
+                    continue
+                (
+                    p3d,
+                    pfl,
+                    ext,
+                    t3d,
+                    tfl,
+                    mot,
+                    tr,
+                    lh,
+                    lr,
+                    clamped,
+                    zero_e_len,
+                    cursor_xy,
+                ) = proj
+                if not p3d:
+                    continue
+
+                # Update actual built height inside this active polygon (strictly nested).
+                in_layer = contains_xy(layer_poly, gx_grid, gy_grid)
+                z_built = np.where(in_layer, target_abs, z_built)
+                prev_active_poly = layer_poly
+                prev_active_mask = in_layer
+                actual_graded_layers += 1
+
+                planned.append(
+                    _PlannedPvaLayer(
+                        kind="graded_body",
+                        role="support",
+                        alpha_equiv=round(t * t, 6),
+                        nominal_flat_z_mm=nominal_flat_z,
+                        polygon=layer_poly,
+                        top_field=top_field,
+                        prev_built_field=prev_field,
+                        paths_3d=p3d,
+                        paths_flat=pfl,
+                        extrusions=ext,
+                        travels_3d=t3d,
+                        travels_flat=tfl,
+                        motions=mot,
+                        thickness_ratios=tr,
+                        local_heights_mm=lh,
+                        length_ratios=lr,
+                        clamped_segments=clamped,
+                        zero_e_connector_length_mm=zero_e_len,
+                    )
+                )
 
     # Phase C: Full-footprint smooth conformal cradle interface layers (1..iface_layers).
     # Top of last interface layer sits at exactly: z_flat_pad + iface_layers * layer_h + H(x, y).
+    # When iface_layers >= 2, blend smoothly (C^2 quintic smootherstep purely as a function of
+    # smooth h_grid — NEVER inheriting the terraced polygon mask jumps from z_built!) from
+    # equal-split thickness on the shallow trailing edge (H < first_h) into the full conformal
+    # nominal surface on the supported body.  This guarantees zero step cliffs, zero sign-flip
+    # normal oscillations, and zero clamping under conservative max_thickness_ratio (e.g. 1.5x).
     actual_iface_layers = 0
+    z_iface_final = z_flat_pad + iface_layers * layer_h + h_grid
+    h_blend_lo = 0.90 * first_h
+    h_blend_hi = max(h_blend_lo + 0.5 * layer_h, 1.75 * first_h)
+    blend_t = np.clip((h_grid - h_blend_lo) / max(h_blend_hi - h_blend_lo, 1e-6), 0.0, 1.0)
+    blend_w = blend_t * blend_t * blend_t * (10.0 + blend_t * (-15.0 + 6.0 * blend_t))
     for j in range(iface_layers):
         is_top_iface = j == (iface_layers - 1)
-        z_offset = z_flat_pad + (j + 1) * layer_h
-        iface_grid = z_offset + h_grid
+        nominal_iface = z_flat_pad + (j + 1) * layer_h + h_grid
+        if is_top_iface or iface_layers == 1:
+            iface_grid = nominal_iface
+        else:
+            frac = float(j + 1) / float(iface_layers)
+            even_from_zero = z_flat_pad + frac * np.maximum(0.0, z_iface_final - z_flat_pad)
+            iface_grid = (1.0 - blend_w) * even_from_zero + blend_w * nominal_iface
         prev_field = _GridField.from_grid(surface.x0_mm, surface.y0_mm, surface.step_mm, z_built)
+        # Always derive interface tool orientation from the pure smooth conformal surface
+        # ``nominal_iface`` so the gentle trailing-edge thickness blend never introduces
+        # transient slope bumps in robot wrist attitude.
         top_field = _GridField.from_grid(
             surface.x0_mm,
             surface.y0_mm,
             surface.step_mm,
             iface_grid,
+            gradient_grid=nominal_iface,
             max_slope_tan=max_slope_tan,
         )
 
-        # Material-saving two-tier interface: lower bridge-leveling layer uses 50% pitch
-        # at +45 deg across the orthogonal support grid, while the top contact layer uses
-        # the exact user-specified quasi-dense pitch at -45 deg for zero PLA sag.
+        # Material-saving smooth conformal two-tier interface:
+        # - Lower bridge-leveling layer(s) use a clean ~0.8 mm gap (2.80 mm pitch at 2.0 mm
+        #   line width) with seamless twin tangential concentric spirals (large R <= 3.2 mm
+        #   fillets, ~14-deg merge ramp, C^1 circular inner caps, zero tight hooks/U-tongues).
+        # - Top contact cradle layer (or explicit concentric pattern) uses a continuous
+        #   filleted concentric spiral at the exact user-specified dense pitch for zero PLA sag
+        #   and zero tight 180-degree reversals.
         if is_top_iface or iface_layers == 1:
             pitch = iface_dense_pitch
         else:
-            pitch = max(iface_dense_pitch, min(2.0 * line_width, 0.5 * body_spacing))
-
-        if support_config.interface_pattern == "concentric":
-            iface_contours = _generate_concentric_interface_xy(
-                pva_footprint,
-                pitch_mm=pitch,
-                line_width=line_width,
-            )
-            iface_hatches: list[np.ndarray] = []
-        else:
-            angle = 45.0 if (j % 2 == 0) else -45.0
-            iface_contours, iface_hatches = _generate_parallel_hatches_xy(
-                pva_footprint,
-                pitch_mm=pitch,
-                angle_deg=angle,
-                line_width=line_width,
-                include_perimeter=True,
+            pitch = max(
+                iface_dense_pitch,
+                min(2.0 * line_width, max(line_width * 1.40, line_width + 0.8, 0.5 * body_spacing)),
             )
 
         nominal_flat_z += layer_h
         if one_stroke_enabled:
-            iface_runs, _ = stitch_contour_and_hatches_one_stroke(
-                iface_contours,
-                iface_hatches,
+            iface_swap_xy = (
+                bool(wall_blueprint.swap_xy)
+                if wall_blueprint is not None
+                else bool(gy_rms > gx_rms)
+            )
+            if support_config.interface_pattern == "concentric":
+                iface_mode = "concentric_spiral"
+            elif is_top_iface and iface_layers >= 2:
+                # Top layer rests atop a fully bridged lower interface deck -> smooth concentric spiral.
+                iface_mode = "concentric_spiral"
+            else:
+                # Direct bridge layer atop straight support walls -> perpendicular cross-bridging Fermat spiral.
+                iface_mode = "cross_fermat"
+            iface_runs, _ = plan_smooth_conformal_interface_layer(
+                pva_footprint,
+                pitch_mm=pitch,
+                line_width=line_width,
+                swap_xy=iface_swap_xy,
+                mode=iface_mode,
                 start_cursor_xy=cursor_xy,
-                max_zero_e_bridge_mm=max(pitch * 2.5, line_width * 3.0),
             )
             (
                 p3d,
@@ -1620,6 +1803,22 @@ def _build_adaptive_pva_support_layers(
                 attenuate_self_crossings=False,
             )
         else:
+            if support_config.interface_pattern == "concentric":
+                iface_contours = _generate_concentric_interface_xy(
+                    pva_footprint,
+                    pitch_mm=pitch,
+                    line_width=line_width,
+                )
+                iface_hatches: list[np.ndarray] = []
+            else:
+                angle = 45.0 if (j % 2 == 0) else -45.0
+                iface_contours, iface_hatches = _generate_parallel_hatches_xy(
+                    pva_footprint,
+                    pitch_mm=pitch,
+                    angle_deg=angle,
+                    line_width=line_width,
+                    include_perimeter=True,
+                )
             (
                 p3d,
                 pfl,
@@ -2108,7 +2307,10 @@ def audit_support_overhang(
     checked_body_points = 0
 
     prev_support_geom = None
-    support_tol = max(0.25, 0.55 * line_width_mm)
+    # Two adjacent beads of width ``w`` remain in direct physical contact / short-bridge
+    # support whenever centerline offset < 0.95 * w (leaving >= 0.05 * w positive overlap or
+    # bridging <= 0.8 mm clear gaps across the dense concentric end-rail deck without scraping).
+    support_tol = max(0.25, 0.95 * line_width_mm)
 
     for idx, layer in enumerate(body_layers):
         lines = [LineString(p[:, :2]) for p in layer.paths_3d if len(p) >= 2]

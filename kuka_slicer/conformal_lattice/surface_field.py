@@ -20,6 +20,8 @@ class HeightField(Protocol):
 
     def gradient(self, x_mm, y_mm) -> tuple[np.ndarray, np.ndarray]: ...
 
+    def second_derivatives(self, x_mm, y_mm) -> tuple[np.ndarray, np.ndarray, np.ndarray]: ...
+
 
 @dataclass(frozen=True, slots=True)
 class PlanarSurface:
@@ -40,6 +42,14 @@ class PlanarSurface:
             np.asarray(y_mm, dtype=np.float64),
         )
         return np.zeros(x.shape, dtype=np.float64), np.zeros(y.shape, dtype=np.float64)
+
+    def second_derivatives(self, x_mm, y_mm) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        x, y = np.broadcast_arrays(
+            np.asarray(x_mm, dtype=np.float64),
+            np.asarray(y_mm, dtype=np.float64),
+        )
+        zeros = np.zeros(x.shape, dtype=np.float64)
+        return zeros, zeros.copy(), zeros.copy()
 
 
 def height_field_from_source_surface(source_surface: Mapping[str, object]) -> HeightField:

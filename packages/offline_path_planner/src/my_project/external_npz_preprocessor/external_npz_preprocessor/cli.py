@@ -15,6 +15,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out", default="", help="Output system NPZ location; defaults next to source")
     parser.add_argument("--resin-layer-height-mm", type=float, default=0.5)
     parser.add_argument("--resin-extrusion-scale", type=float, default=1.0)
+    parser.add_argument(
+        "--no-auto-dense-fiber-extrusion",
+        action="store_false",
+        dest="auto_dense_fiber_extrusion",
+    )
+    parser.add_argument(
+        "--dense-fiber-resin-extrusion-scale",
+        type=float,
+        default=0.8,
+    )
     parser.add_argument("--resin-feed-mm-s", type=float, default=10.0)
     parser.add_argument("--first-layer-resin-feed-mm-s", type=float, default=10.0)
     parser.add_argument("--resin-temperature-c", type=float, default=250.0)
@@ -49,6 +59,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_false",
         dest="fiber_corner_cap_extrusion_rate",
     )
+    parser.add_argument(
+        "--fiber-lead-in",
+        action="store_true",
+        dest="fiber_lead_in_enabled",
+    )
+    parser.add_argument("--fiber-lead-in-distance-mm", type=float, default=3.0)
+    parser.add_argument("--fiber-lead-in-feed-mm-s", type=float, default=5.0)
     parser.add_argument("--travel-feed-mm-s", type=float, default=10.0)
     parser.add_argument("--first-layer-travel-feed-mm-s", type=float, default=10.0)
     parser.add_argument("--default-a", type=float, default=0.0)
@@ -63,8 +80,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.set_defaults(
         resin_fan=True,
         fiber_fan=True,
+        auto_dense_fiber_extrusion=True,
         fiber_corner_outer_arc_compensation=False,
         fiber_corner_cap_extrusion_rate=True,
+        fiber_lead_in_enabled=False,
     )
     return parser
 
@@ -82,6 +101,8 @@ def params_from_args(args) -> ProcessParams:
             prime_speed_mm_s=args.resin_prime_speed_mm_s,
             retract_length_mm=args.resin_retract_length_mm,
             retract_speed_mm_s=args.resin_retract_speed_mm_s,
+            auto_dense_fiber_extrusion_enabled=args.auto_dense_fiber_extrusion,
+            dense_fiber_extrusion_scale=args.dense_fiber_resin_extrusion_scale,
         ),
         fiber=FiberProcessParams(
             layer_height_mm=args.fiber_layer_height_mm,
@@ -102,6 +123,9 @@ def params_from_args(args) -> ProcessParams:
             corner_max_extrusion_scale=args.fiber_corner_max_extrusion_scale,
             corner_curvature_window_mm=args.fiber_corner_curvature_window_mm,
             corner_cap_extrusion_rate=args.fiber_corner_cap_extrusion_rate,
+            lead_in_enabled=args.fiber_lead_in_enabled,
+            lead_in_distance_mm=args.fiber_lead_in_distance_mm,
+            lead_in_feed_mm_s=args.fiber_lead_in_feed_mm_s,
         ),
         travel_feed_mm_s=args.travel_feed_mm_s,
         first_layer_travel_feed_mm_s=args.first_layer_travel_feed_mm_s,

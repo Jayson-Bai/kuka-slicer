@@ -78,25 +78,18 @@ def prepare_material_source(spec, core_params, params=None, *, progress=None, ph
     from .fiber_reinforcement import (
         ContinuousCourseFiberSettings,
         apply_continuous_course_fiber_strategy,
-        derive_symmetric_curvature_fiber_interfaces,
     )
 
     if not run.continuous_course_paths_by_layer:
         raise RuntimeError("当前共形工作区不能生成连续填充路径")
-    if is_planar:
-        planar_schedule = plan_flat_resin_interlayers(
-            group.layer_index
-            for group in conformal_source_job.material_paths
-            if group.material == "R"
-        )
-        planar_window = planar_schedule.physical_interface_window
-        first_fiber_interface, last_fiber_interface = planar_window or (1, 1)
-        fiber_interface_source = planar_schedule.source
-    else:
-        first_fiber_interface, last_fiber_interface = derive_symmetric_curvature_fiber_interfaces(
-            run.layer_embedding
-        )
-        fiber_interface_source = "design_json_symmetric_nonzero_curvature"
+    interlayer_schedule = plan_flat_resin_interlayers(
+        group.layer_index
+        for group in conformal_source_job.material_paths
+        if group.material == "R"
+    )
+    fiber_window = interlayer_schedule.physical_interface_window
+    first_fiber_interface, last_fiber_interface = fiber_window or (1, 1)
+    fiber_interface_source = interlayer_schedule.source
     stack_plan = run.layer_embedding.report.get("physical_stack_plan")
     if not isinstance(stack_plan, dict):
         stack_plan = {}
@@ -106,17 +99,41 @@ def prepare_material_source(spec, core_params, params=None, *, progress=None, ph
     conformal_source_job.meta["physical_stack_plan"] = dict(stack_plan)
     planned_fiber_layers = tuple(int(value) for value in stack_plan.get("fiber_layer_indices", []))
     resin_z_preplanned_for_fiber = bool(stack_plan.get("resin_z_preplanned_for_fiber", False))
-    from .dynamic_extrusion import DEFAULT_FIBER_LINE_WIDTH_MM
+    from .dynamic_extrusion import (
+        DEFAULT_FIBER_FILAMENT_DIAMETER_MM,
+        DEFAULT_FIBER_LINE_WIDTH_MM,
+    )
 
     fiber_line_width_mm = _float_param(
         params,
         "conformal_fiber_line_width_mm",
         float(getattr(core_params.fiber, "line_width_mm", DEFAULT_FIBER_LINE_WIDTH_MM)),
     )
+    fiber_filament_diameter_mm = _float_param(
+        params,
+        "conformal_fiber_filament_diameter_mm",
+        float(getattr(core_params.fiber, "filament_diameter_mm", DEFAULT_FIBER_FILAMENT_DIAMETER_MM)),
+    )
+    conformal_min_travel = _bool_param(params, "conformal_min_travel", True)
+    initial_start_xy: tuple[float, float] | None = None
+    if conformal_min_travel and bool(getattr(core_params, "primeline_enabled", False)) and spec.part:
+        # Map the print-plane Primeline exit back into the pre-normalized part
+        # frame so Layer 0 (Brim / outer contour) starts nearest the real pose.
+        pl_end_x = float(getattr(core_params, "primeline_x_mm", 0.0)) + float(
+            getattr(core_params, "primeline_length_mm", 0.0)
+        )
+        pl_end_y = float(getattr(core_params, "primeline_y_mm", 0.0))
+        part_cx = float(spec.part["length_mm"]) * 0.5
+        part_cy = float(spec.part["width_mm"]) * 0.5
+        shift_x = float(getattr(core_params, "start_x_mm", 0.0)) - part_cx
+        shift_y = float(getattr(core_params, "start_y_mm", 0.0)) - part_cy
+        initial_start_xy = (pl_end_x - shift_x, pl_end_y - shift_y)
     fiber_reinforcement = apply_continuous_course_fiber_strategy(
         source_job=conformal_source_job,
         graph=run.path_graph,
         course_paths_by_layer=run.continuous_course_paths_by_layer,
+        resin_course_paths_by_layer=run.resin_course_paths_by_layer or None,
+        resin_course_segment_width_scales_by_layer=run.resin_course_segment_width_scales_by_layer or None,
         settings=ContinuousCourseFiberSettings(
             enabled=conformal_fiber_enabled,
             first_after_resin_layer_physical=first_fiber_interface,
@@ -125,7 +142,10 @@ def prepare_material_source(spec, core_params, params=None, *, progress=None, ph
             resin_z_preplanned_for_fiber=resin_z_preplanned_for_fiber,
             planned_resin_layer_indices=planned_fiber_layers,
             dynamic_resin_extrusion=True,
+            fiber_filament_diameter_mm=fiber_filament_diameter_mm,
             fiber_line_width_mm=fiber_line_width_mm,
+            min_travel=conformal_min_travel,
+            initial_start_xy=initial_start_xy,
         ),
         fiber_layer_height_mm=float(core_params.fiber.layer_height_mm),
         fiber_e_per_mm=float(core_params.fiber.e_per_mm()),

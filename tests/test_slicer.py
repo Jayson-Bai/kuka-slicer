@@ -4802,7 +4802,7 @@ def test_main_ui_recognizes_rectangular_conformal_design_json_before_slicing():
     assert "fetch('/conformal-slice'" in html
     assert 'id="conformalFiberFirstAfterResinLayer"' not in html
     assert 'id="conformalFiberLastAfterResinLayer"' not in html
-    assert "纤维层范围由设计 JSON 的起始层与终止层规则自动确定" in html
+    assert "曲面模式与平面模式采用统一的连续纤维铺设规则：首层仅打印树脂，从第 2 层树脂之后开始至倒数第 2 层树脂之后打印连续纤维，顶层仅打印树脂封顶" in html
     assert 'id="fiberJsonFile" name="fiberJsonFile" type="file" accept=".json,application/json">' in html
     assert "旧版纤维路径已停用" not in html
 
