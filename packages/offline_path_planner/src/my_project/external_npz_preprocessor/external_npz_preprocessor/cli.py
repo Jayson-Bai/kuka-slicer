@@ -60,6 +60,12 @@ def build_parser() -> argparse.ArgumentParser:
         dest="fiber_corner_cap_extrusion_rate",
     )
     parser.add_argument(
+        "--no-fiber-corner-slowdown",
+        action="store_false",
+        dest="fiber_corner_slowdown",
+    )
+    parser.add_argument("--fiber-corner-min-speed-ratio", type=float, default=0.35)
+    parser.add_argument(
         "--fiber-lead-in",
         action="store_true",
         dest="fiber_lead_in_enabled",
@@ -83,6 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
         auto_dense_fiber_extrusion=True,
         fiber_corner_outer_arc_compensation=False,
         fiber_corner_cap_extrusion_rate=True,
+        fiber_corner_slowdown=True,
         fiber_lead_in_enabled=False,
     )
     return parser
@@ -123,6 +130,8 @@ def params_from_args(args) -> ProcessParams:
             corner_max_extrusion_scale=args.fiber_corner_max_extrusion_scale,
             corner_curvature_window_mm=args.fiber_corner_curvature_window_mm,
             corner_cap_extrusion_rate=args.fiber_corner_cap_extrusion_rate,
+            corner_slowdown_enabled=args.fiber_corner_slowdown,
+            corner_min_speed_ratio=args.fiber_corner_min_speed_ratio,
             lead_in_enabled=args.fiber_lead_in_enabled,
             lead_in_distance_mm=args.fiber_lead_in_distance_mm,
             lead_in_feed_mm_s=args.fiber_lead_in_feed_mm_s,

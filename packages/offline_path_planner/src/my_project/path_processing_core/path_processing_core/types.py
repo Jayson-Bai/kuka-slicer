@@ -33,6 +33,10 @@ class MoveCommand:
     target_v_in: Optional[float] = None  # planned entry speed (mm/s) 七阶多项式插值边界条件
     target_v_out: Optional[float] = None  # planned exit speed (mm/s)
     is_pure_state_change: bool = False  # 标记无位移且无挤出的纯状态改变指令
+    # Explicit upstream provenance marker: True when ``pos`` is an interior
+    # adaptive E breakpoint inserted on a curved/straight edge rather than an
+    # original geometry skeleton vertex.
+    end_is_e_breakpoint_only: bool = False
 
 
 @dataclass
@@ -123,6 +127,11 @@ class GlobalCurveCommand(CurveCommand):
     # not to B-spline control points, so they are safe for SPLINE commands.
     source_e_parameters: Optional[List[float]] = None
     source_e_values: Optional[List[float]] = None
+    # Parameter axis convention for ``source_e_parameters``:
+    # - "curve_u" (legacy default): normalized B-spline parameter u in [0, 1]
+    # - "fit_arc_fraction": normalized physical arc length s_fit / L_fit in [0, 1]
+    #   produced by edge-locked monotonic spatial projection onto the fitted curve.
+    source_e_parameter_mode: str = "curve_u"
     # KUKA A(Z)-B(Y)-C(X) quaternion samples on the position B-spline's
     # normalized parameter axis.  Sampling uses local SLERP to prevent a
     # global least-squares attitude fit from overshooting surface normals.

@@ -336,6 +336,7 @@ def convert_source_job(
         "resin_coast_distance_mm": params.resin.coast_distance_mm,
         "resin_layer_last_coast_distance_mm": params.resin.layer_last_coast_distance_mm,
         "fiber_corner_compensation": params.fiber.corner_compensation_config(),
+        "fiber_corner_slowdown": params.fiber.corner_slowdown_config(),
         "collect_detailed_timing": os.environ.get(
             "KUKA_CORE_DETAILED_TIMING", ""
         ).strip().lower() in {"1", "true", "yes", "on"},

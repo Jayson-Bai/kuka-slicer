@@ -601,6 +601,13 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
                     current_e += wait.delta_e
                     line += 1
 
+            geom_skeleton_indices = _source_path_geometry_skeleton_indices(
+                job,
+                material_path.material,
+                layer.index,
+                int(material_path.order),
+                len(source_positions),
+            )
             print_moves, current_e = _print_moves_from_positions(
                 source_positions=source_positions,
                 e_start=current_e,
@@ -611,6 +618,7 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
                 layer=layer.index,
                 subtype=subtype,
                 source_path_id=source_path_id,
+                geometry_skeleton_indices=geom_skeleton_indices,
             )
             if is_last_resin_in_layer:
                 for move in print_moves:
@@ -1108,6 +1116,32 @@ def _make_extrude_wait(
     )
 
 
+def _source_path_geometry_skeleton_indices(
+    job: SourceJob,
+    material: str,
+    layer_index: int,
+    order: int,
+    point_count: int,
+) -> set[int] | None:
+    """Return explicit original geometry-vertex indices for a dynamically subdivided resin path."""
+
+    if material != "R" or point_count < 2:
+        return None
+    masks_root = job.meta.get("dynamic_resin_geometry_skeleton_masks")
+    if not isinstance(masks_root, dict):
+        return None
+    layer_masks = masks_root.get(str(layer_index))
+    if not isinstance(layer_masks, list) or order < 0 or order >= len(layer_masks):
+        return None
+    raw_indices = layer_masks[order]
+    if not isinstance(raw_indices, (list, tuple)) or len(raw_indices) < 2:
+        return None
+    indices = {int(v) for v in raw_indices if 0 <= int(v) < point_count}
+    if 0 not in indices or (point_count - 1) not in indices:
+        return None
+    return indices
+
+
 def _print_moves_from_positions(
     *,
     source_positions: list[Position],
@@ -1119,6 +1153,7 @@ def _print_moves_from_positions(
     subtype: str,
     source_path_id: str | None = None,
     source_e_profile: np.ndarray | None = None,
+    geometry_skeleton_indices: set[int] | None = None,
 ) -> tuple[list[MoveCommand], float]:
     if source_e_profile is not None:
         source_e_profile = _normalize_source_e_profile(
@@ -1143,6 +1178,11 @@ def _print_moves_from_positions(
             target_e = e_start + float(source_e_profile[offset + 1])
             delta_e = target_e - current_e
             current_e = target_e
+        end_vertex_idx = offset + 1
+        end_is_bp_only = (
+            geometry_skeleton_indices is not None
+            and end_vertex_idx not in geometry_skeleton_indices
+        )
         moves.append(
             MoveCommand(
                 type="PRINT",
@@ -1157,6 +1197,7 @@ def _print_moves_from_positions(
                 subtype=subtype,
                 raw="external_npz_print_source",
                 source_path_id=source_path_id,
+                end_is_e_breakpoint_only=end_is_bp_only,
             )
         )
         previous = next_pos

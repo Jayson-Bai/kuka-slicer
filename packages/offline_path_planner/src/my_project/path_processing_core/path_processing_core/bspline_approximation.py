@@ -487,6 +487,343 @@ def _build_kuka_orientation_samples(
     return [float(value) for value in param], quaternions
 
 
+
+
+def _extract_source_samples_and_skeleton(
+    moves: List[MoveCommand],
+) -> Tuple[List[_FitSample], List[int]]:
+    """Extract deduplicated source (position, E) samples and explicit geometry skeleton indices.
+
+    Each move's endpoint belongs to the original geometry skeleton unless
+    ``move.end_is_e_breakpoint_only`` is explicitly ``True``.  The first and
+    last vertices are always forced into the skeleton.
+    """
+    if not moves:
+        return [], []
+
+    raw_items: List[Tuple[Position, float, bool]] = [
+        (moves[0].start_pos, float(moves[0].e_val - moves[0].delta_e), True)
+    ]
+    for move in moves:
+        is_geom = not bool(getattr(move, "end_is_e_breakpoint_only", False))
+        raw_items.append((move.pos, float(move.e_val), is_geom))
+    raw_items[-1] = (raw_items[-1][0], raw_items[-1][1], True)
+
+    unique_samples: List[_FitSample] = [_FitSample(raw_items[0][0], raw_items[0][1])]
+    unique_is_geom: List[bool] = [True]
+    for pos, abs_e, is_geom in raw_items[1:]:
+        previous = unique_samples[-1]
+        if _distance_xyz(previous.position, pos) < 1e-9:
+            if abs(previous.absolute_e - abs_e) > 1e-9:
+                raise ValueError("cannot fit non-zero E change across a zero-XYZ source segment")
+            if is_geom:
+                unique_is_geom[-1] = True
+            continue
+        unique_samples.append(_FitSample(pos, abs_e))
+        unique_is_geom.append(is_geom)
+    unique_is_geom[-1] = True
+
+    geom_indices = [idx for idx, flag in enumerate(unique_is_geom) if flag]
+    return unique_samples, geom_indices
+
+
+def _generate_fitting_points_from_positions(
+    positions: List[Position],
+    angle_threshold_deg: float,
+    corner_retreat_ratio: float,
+) -> Tuple[List[Position], List[int]]:
+    """Apply corner retreat on deduplicated skeleton positions and track each skeleton index."""
+    if len(positions) <= 2:
+        return list(positions), list(range(len(positions)))
+
+    densified: List[Position] = [positions[0]]
+    tracked: List[int] = [0]
+    retreat_ratio = max(0.0, min(corner_retreat_ratio, 0.49))
+
+    for i in range(1, len(positions) - 1):
+        prev_pt = positions[i - 1]
+        curr_pt = positions[i]
+        next_pt = positions[i + 1]
+
+        v0 = (curr_pt.x - prev_pt.x, curr_pt.y - prev_pt.y, curr_pt.z - prev_pt.z)
+        v1 = (next_pt.x - curr_pt.x, next_pt.y - curr_pt.y, next_pt.z - curr_pt.z)
+        len0 = math.sqrt(sum(c * c for c in v0))
+        len1 = math.sqrt(sum(c * c for c in v1))
+
+        if len0 < 1e-9 or len1 < 1e-9:
+            tracked.append(len(densified))
+            densified.append(curr_pt)
+            continue
+
+        if compute_angle_deg(v0, v1) >= angle_threshold_deg:
+            retreat0 = len0 * retreat_ratio
+            retreat1 = len1 * retreat_ratio
+            u0 = (v0[0] / len0, v0[1] / len0, v0[2] / len0)
+            u1 = (v1[0] / len1, v1[1] / len1, v1[2] / len1)
+
+            before_a, before_b, before_c = _interpolate_kuka_abc(
+                prev_pt, curr_pt, 1.0 - retreat_ratio
+            )
+            densified.append(Position(
+                x=curr_pt.x - u0[0] * retreat0,
+                y=curr_pt.y - u0[1] * retreat0,
+                z=curr_pt.z - u0[2] * retreat0,
+                a=before_a,
+                b=before_b,
+                c=before_c,
+            ))
+
+            tracked.append(len(densified))
+            densified.append(curr_pt)
+
+            after_a, after_b, after_c = _interpolate_kuka_abc(
+                curr_pt, next_pt, retreat_ratio
+            )
+            densified.append(Position(
+                x=curr_pt.x + u1[0] * retreat1,
+                y=curr_pt.y + u1[1] * retreat1,
+                z=curr_pt.z + u1[2] * retreat1,
+                a=after_a,
+                b=after_b,
+                c=after_c,
+            ))
+        else:
+            tracked.append(len(densified))
+            densified.append(curr_pt)
+
+    tracked.append(len(densified))
+    densified.append(positions[-1])
+    return densified, tracked
+
+
+def _subdivide_long_positions_with_map(
+    points: List[Position],
+    max_chord: float,
+    tracked_indices: List[int],
+) -> Tuple[List[Position], List[int]]:
+    """Subdivide segments longer than ``max_chord`` while remapping tracked vertex indices."""
+    if len(points) < 2 or max_chord <= 0.0:
+        return list(points), list(tracked_indices)
+    out: List[Position] = [points[0]]
+    old_to_new: List[int] = [0] * len(points)
+    old_to_new[0] = 0
+    for seg_i in range(len(points) - 1):
+        first = points[seg_i]
+        second = points[seg_i + 1]
+        dist = _distance_xyz(first, second)
+        if dist > max_chord:
+            n_sub = int(math.ceil(dist / max_chord))
+            for step_i in range(1, n_sub):
+                t = step_i / n_sub
+                a, b, c = _interpolate_kuka_abc(first, second, t)
+                out.append(Position(
+                    x=first.x + (second.x - first.x) * t,
+                    y=first.y + (second.y - first.y) * t,
+                    z=first.z + (second.z - first.z) * t,
+                    a=a,
+                    b=b,
+                    c=c,
+                ))
+        old_to_new[seg_i + 1] = len(out)
+        out.append(second)
+    return out, [old_to_new[idx] for idx in tracked_indices]
+
+
+def _eval_bspline_xyz_batch(
+    ctrl_xyz: np.ndarray,
+    knots: np.ndarray,
+    degree: int,
+    u_vals: np.ndarray,
+) -> np.ndarray:
+    """Vectorized Cox-de Boor evaluation of a clamped B-spline curve."""
+    n_ctrl = int(ctrl_xyz.shape[0])
+    u = np.clip(
+        np.asarray(u_vals, dtype=np.float64),
+        float(knots[degree]),
+        float(knots[n_ctrl]),
+    )
+    m = int(u.shape[0])
+    span = np.searchsorted(knots[degree:n_ctrl], u, side="right") + degree - 1
+    span = np.clip(span, degree, n_ctrl - 1)
+    at_end = np.abs(u - knots[n_ctrl]) <= 1e-12
+    span = np.where(at_end, n_ctrl - 1, span)
+
+    basis = np.zeros((m, degree + 1), dtype=np.float64)
+    basis[:, 0] = 1.0
+    left = np.zeros((m, degree + 1), dtype=np.float64)
+    right = np.zeros((m, degree + 1), dtype=np.float64)
+
+    for j in range(1, degree + 1):
+        left[:, j] = u - knots[span + 1 - j]
+        right[:, j] = knots[span + j] - u
+        saved = np.zeros(m, dtype=np.float64)
+        for r in range(j):
+            denom = right[:, r + 1] + left[:, j - r]
+            safe = np.abs(denom) > 1e-15
+            temp = np.where(safe, basis[:, r] / np.where(safe, denom, 1.0), 0.0)
+            basis[:, r] = saved + right[:, r + 1] * temp
+            saved = left[:, j - r] * temp
+        basis[:, j] = saved
+
+    ctrl_idx = span[:, None] - degree + np.arange(degree + 1, dtype=np.int64)[None, :]
+    return np.einsum("ij,ijk->ik", basis, ctrl_xyz[ctrl_idx])
+
+
+def _project_point_onto_polyline_window(
+    point_xyz: np.ndarray,
+    fit_xyz: np.ndarray,
+    fit_s: np.ndarray,
+    idx_lo: int,
+    idx_hi: int,
+) -> float:
+    """Project a 3D point continuously onto fitted polyline segments ``[idx_lo, idx_hi]``."""
+    if idx_hi <= idx_lo:
+        return float(fit_s[idx_lo])
+    a = fit_xyz[idx_lo:idx_hi]
+    b = fit_xyz[idx_lo + 1 : idx_hi + 1]
+    ab = b - a
+    ab2 = np.sum(ab * ab, axis=1)
+    ap = point_xyz[None, :] - a
+    safe = ab2 > 1e-18
+    t = np.where(safe, np.sum(ap * ab, axis=1) / np.where(safe, ab2, 1.0), 0.0)
+    t = np.clip(t, 0.0, 1.0)
+    proj = a + t[:, None] * ab
+    d2 = np.sum((proj - point_xyz[None, :]) ** 2, axis=1)
+    best = int(np.argmin(d2))
+    seg_idx = idx_lo + best
+    return float(fit_s[seg_idx] + float(t[best]) * (fit_s[seg_idx + 1] - fit_s[seg_idx]))
+
+
+def _project_source_e_breakpoints_by_edge(
+    unique_samples: List[_FitSample],
+    geom_indices: List[int],
+    ctrl_xyz: np.ndarray,
+    knots_arr: np.ndarray,
+    degree: int,
+    geom_u_params: List[float],
+    *,
+    start_e: float,
+    final_e: float,
+) -> Tuple[Optional[Tuple[List[float], List[float]]], float, float]:
+    """Map every source E sample onto the fitted B-spline physical arc-length axis [0, 1].
+
+    Each original geometry edge locks its search window to the corresponding
+    monotonic sub-span on the fitted curve, preventing parallel U-turn cross-jump
+    and preserving zero-E boundaries and short extrusion pulses.
+
+    Returns ``(validated_profile_or_None, max_anchor_dev_mm, arc_len_rel_diff)``.
+    """
+    n_ctrl = int(ctrl_xyz.shape[0])
+    n_base_samples = min(60000, max(1600, n_ctrl * 24))
+    u_base = np.linspace(0.0, 1.0, n_base_samples, dtype=np.float64)
+    u_anchors = np.clip(np.asarray(geom_u_params, dtype=np.float64), 0.0, 1.0)
+    u_grid = np.unique(np.concatenate((u_base, u_anchors)))
+    fit_xyz = _eval_bspline_xyz_batch(ctrl_xyz, knots_arr, degree, u_grid)
+    seg_ds = np.linalg.norm(np.diff(fit_xyz, axis=0), axis=1)
+    fit_s = np.empty(u_grid.shape[0], dtype=np.float64)
+    fit_s[0] = 0.0
+    fit_s[1:] = np.cumsum(seg_ds)
+    total_fit_len = float(fit_s[-1])
+    if not math.isfinite(total_fit_len) or total_fit_len <= 1e-9:
+        return None, float("inf"), float("inf")
+
+    src_xyz = np.array(
+        [[s.position.x, s.position.y, s.position.z] for s in unique_samples],
+        dtype=np.float64,
+    )
+    total_src_len = float(np.sum(np.linalg.norm(np.diff(src_xyz, axis=0), axis=1)))
+    arc_len_rel_diff = abs(total_fit_len - total_src_len) / max(total_src_len, 1e-9)
+
+    geom_xyz = src_xyz[geom_indices]
+    anchor_grid_idx = np.clip(
+        np.searchsorted(u_grid, u_anchors, side="left"),
+        0,
+        u_grid.shape[0] - 1,
+    )
+    anchor_devs = np.linalg.norm(fit_xyz[anchor_grid_idx] - geom_xyz, axis=1)
+    max_anchor_dev = float(np.max(anchor_devs)) if anchor_devs.size > 0 else 0.0
+
+    # Monotonic continuous spatial anchors for each geometry skeleton vertex.
+    n_geom = len(geom_indices)
+    s_anchors = np.empty(n_geom, dtype=np.float64)
+    s_anchors[0] = 0.0
+    s_anchors[-1] = total_fit_len
+    n_grid_last = u_grid.shape[0] - 1
+    for g in range(1, n_geom - 1):
+        a_prev = int(anchor_grid_idx[g - 1])
+        a_curr = int(anchor_grid_idx[g])
+        a_next = int(anchor_grid_idx[g + 1])
+        win_lo = max(0, (a_prev + a_curr) // 2)
+        win_hi = min(n_grid_last, (a_curr + a_next + 1) // 2)
+        if win_hi <= win_lo:
+            win_lo = max(0, a_curr - 1)
+            win_hi = min(n_grid_last, a_curr + 1)
+        s_val = _project_point_onto_polyline_window(
+            geom_xyz[g], fit_xyz, fit_s, win_lo, win_hi
+        )
+        s_anchors[g] = min(total_fit_len, max(float(s_anchors[g - 1]), s_val))
+
+    # Project interior source E breakpoints strictly inside their parent geometry edge window.
+    raw_params: List[float] = [0.0]
+    raw_values: List[float] = [float(start_e)]
+    prev_s = 0.0
+    for g in range(n_geom - 1):
+        idx0 = geom_indices[g]
+        idx1 = geom_indices[g + 1]
+        s_lo = float(s_anchors[g])
+        s_hi = float(s_anchors[g + 1])
+        grid_lo = max(0, int(np.searchsorted(fit_s, s_lo, side="right")) - 1)
+        grid_hi = min(n_grid_last, int(np.searchsorted(fit_s, s_hi, side="left")))
+        if grid_hi <= grid_lo:
+            grid_hi = min(n_grid_last, grid_lo + 1)
+            if grid_hi <= grid_lo and grid_lo > 0:
+                grid_lo -= 1
+
+        for k in range(idx0 + 1, idx1):
+            s_proj = _project_point_onto_polyline_window(
+                src_xyz[k], fit_xyz, fit_s, grid_lo, grid_hi
+            )
+            s_proj = min(s_hi, max(prev_s, s_proj))
+            raw_params.append(s_proj / total_fit_len)
+            raw_values.append(float(unique_samples[k].absolute_e))
+            prev_s = s_proj
+
+        end_s = max(prev_s, s_hi)
+        raw_params.append(1.0 if g == n_geom - 2 else (end_s / total_fit_len))
+        raw_values.append(
+            float(final_e if g == n_geom - 2 else unique_samples[idx1].absolute_e)
+        )
+        prev_s = end_s
+
+    # Clean into strictly increasing parameter axis [0.0, ..., 1.0] without losing E steps.
+    clean_p: List[float] = [0.0]
+    clean_v: List[float] = [float(start_e)]
+    for p_raw, v_raw in zip(raw_params[1:-1], raw_values[1:-1]):
+        p = min(1.0 - 1e-12, max(0.0, float(p_raw)))
+        v = max(clean_v[-1], min(float(final_e), float(v_raw)))
+        if p > clean_p[-1] + 1e-12:
+            clean_p.append(p)
+            clean_v.append(v)
+        elif v > clean_v[-1] + 1e-12:
+            p_nudged = clean_p[-1] + 1e-9
+            if p_nudged < 1.0 - 1e-12:
+                clean_p.append(p_nudged)
+                clean_v.append(v)
+    while len(clean_p) > 1 and clean_p[-1] >= 1.0 - 1e-12:
+        clean_p.pop()
+        clean_v.pop()
+    clean_p.append(1.0)
+    clean_v.append(float(final_e))
+
+    validated = validate_source_e_profile(
+        clean_p,
+        clean_v,
+        start_e=float(start_e),
+        end_e=float(final_e),
+    )
+    return validated, max_anchor_dev, arc_len_rel_diff
+
+
 class GlobalSplinePlanner:
     def __init__(self):
         self.last_fit_profile = self._new_fit_profile()
@@ -525,6 +862,10 @@ class GlobalSplinePlanner:
         - 生成拟合数据点（包含回退点和加密点）。
         - 使用 BSpline 库进行 Centripetal 参数化和 Averaging Knots 生成。
         - 执行最小二乘逼近。
+        - 当 ``preserve_source_e=True`` 且上游显式标记了仅用于 E 断点的控制点
+          （``MoveCommand.end_is_e_breakpoint_only``）时，仅使用原始几何骨架拟合
+          B 样条，配合几何拟合守卫与边锁定连续单调空间投影将所有源 E 断点精确
+          映射到拟合曲线物理弧长轴（``fit_arc_fraction``）。
         """
         self.last_fit_profile = self._new_fit_profile()
         profile = self.last_fit_profile
@@ -532,78 +873,90 @@ class GlobalSplinePlanner:
         if not moves:
             return None
 
+        total_delta_e = sum(m.delta_e for m in moves)
+        final_e = moves[-1].e_val
+        start_e = final_e - total_delta_e
+        max_fit_points = max(2, int(max_fit_points))
+
         # 1. 生成拟合点（包含回退点逻辑）
         t0 = time.perf_counter()
-        fit_samples = None
+        unique_source_samples: Optional[List[_FitSample]] = None
+        geom_indices: Optional[List[int]] = None
+        has_explicit_e_breakpoints = False
+        base_samples: Optional[List[_FitSample]] = None
+        base_tracked_indices: Optional[List[int]] = None
+
         if preserve_source_e:
-            fit_samples = _generate_fitting_samples(
-                moves=moves,
-                angle_threshold_deg=corner_angle_deg,
-                corner_retreat_ratio=corner_retreat_ratio,
+            unique_source_samples, geom_indices = _extract_source_samples_and_skeleton(moves)
+            has_explicit_e_breakpoints = (
+                len(geom_indices) >= 2 and len(geom_indices) < len(unique_source_samples)
             )
-            fit_points = [sample.position for sample in fit_samples]
+            if has_explicit_e_breakpoints:
+                geom_positions = [unique_source_samples[i].position for i in geom_indices]
+                base_points, base_tracked_indices = _generate_fitting_points_from_positions(
+                    positions=geom_positions,
+                    angle_threshold_deg=corner_angle_deg,
+                    corner_retreat_ratio=corner_retreat_ratio,
+                )
+            else:
+                base_samples = _generate_fitting_samples(
+                    moves=moves,
+                    angle_threshold_deg=corner_angle_deg,
+                    corner_retreat_ratio=corner_retreat_ratio,
+                )
+                base_points = [sample.position for sample in base_samples]
         else:
-            fit_points = _generate_fitting_points(
+            base_points = _generate_fitting_points(
                 moves=moves,
                 angle_threshold_deg=corner_angle_deg,
                 corner_retreat_ratio=corner_retreat_ratio,
             )
-        base_samples = fit_samples
-        base_points = fit_points
         profile["fit_gen_points_s"] += time.perf_counter() - t0
 
-        # 2. 根据密度参数递归加密数据点
-        t0 = time.perf_counter()
-        max_fit_points = max(2, int(max_fit_points))
-        for _ in range(max(0, int(density))):
-            projected_points = len(fit_points) * 2 - 1
-            if projected_points > max_fit_points:
-                break
-            if fit_samples is not None:
-                fit_samples = _subdivide_samples(fit_samples)
-                fit_points = [sample.position for sample in fit_samples]
-            else:
-                fit_points = _subdivide_points(fit_points)
-        profile["fit_density_s"] += time.perf_counter() - t0
+        def _run_bspline_attempt(eff_density: int):
+            # 2. 根据密度参数递归加密数据点
+            t_d0 = time.perf_counter()
+            fit_samples = base_samples
+            fit_points = list(base_points)
+            tracked = list(base_tracked_indices) if base_tracked_indices is not None else None
+            for _ in range(max(0, int(eff_density))):
+                projected_points = len(fit_points) * 2 - 1
+                if projected_points > max_fit_points:
+                    break
+                if fit_samples is not None:
+                    fit_samples = _subdivide_samples(fit_samples)
+                    fit_points = [sample.position for sample in fit_samples]
+                else:
+                    fit_points = _subdivide_points(fit_points)
+                    if tracked is not None:
+                        tracked = [idx * 2 for idx in tracked]
+            profile["fit_density_s"] += time.perf_counter() - t_d0
 
-        n_points = len(fit_points)
-        # 至少需要 degree + 1 个点才能进行 B 样条拟合 (或者至少2个点)
-        if n_points < 2:
-            return None
+            n_points = len(fit_points)
+            if n_points < 2:
+                return None
 
-        # 3. 控制点数量设为数据点数量的 1/5（向上取整），保持逼近（H < N, H > degree）
-        calc_n_ctrl = math.ceil(n_points / 5)
-        calc_n_ctrl = max(degree + 1, calc_n_ctrl)
-        # 逼近要求控制点数量小于数据点数量
-        if calc_n_ctrl >= n_points:
-            calc_n_ctrl = n_points - 1
-        if calc_n_ctrl <= degree:
-            # 数据点不足以进行逼近
-            return None
+            # 3. 控制点数量设为数据点数量的 1/5（向上取整），保持逼近（H < N, H > degree）
+            calc_n_ctrl = _calc_ctrl_count(n_points, degree)
+            if calc_n_ctrl <= degree:
+                return None
 
-        # 4. 准备 BSpline 库所需的数据格式 [[x...], [y...], ...]
-        t0 = time.perf_counter()
-        D_X = [p.x for p in fit_points]
-        D_Y = [p.y for p in fit_points]
-        D_Z = [p.z for p in fit_points]
-        # The spatial B-spline must be parameterised by XYZ only.  KUKA ABC
-        # is fitted separately as a quaternion curve on the same parameter u.
-        D = [D_X, D_Y, D_Z]
-        D_N = n_points
-        profile["fit_prepare_data_s"] += time.perf_counter() - t0
+            # 4. 准备 BSpline 库所需的数据格式 [[x...], [y...], ...]
+            t_p0 = time.perf_counter()
+            D = [
+                [p.x for p in fit_points],
+                [p.y for p in fit_points],
+                [p.z for p in fit_points],
+            ]
+            D_N = n_points
+            profile["fit_prepare_data_s"] += time.perf_counter() - t_p0
 
-        # 5. 调用 BSpline 库算法
-        try:
-            # 计算参数 (Centripetal)
-            t0 = time.perf_counter()
+            # 5. 调用 BSpline 库算法
+            t_par0 = time.perf_counter()
             param = ps.centripetal(D_N, D)
-            profile["fit_param_s"] += time.perf_counter() - t0
+            profile["fit_param_s"] += time.perf_counter() - t_par0
 
-            # Guard uniform-knot least-squares fitting against empty knot spans
-            # caused by extreme chord-length ratios (e.g. long straight Brim
-            # edges mixed with dense rounded-corner chords).  Well-conditioned
-            # curves with zero empty spans bypass this completely and stay
-            # bit-exact.
+            # Guard uniform-knot least-squares fitting against empty knot spans.
             empty_spans, min_span_count, max_du_ratio = _uniform_knot_span_stats(
                 param, calc_n_ctrl, degree
             )
@@ -611,7 +964,7 @@ class GlobalSplinePlanner:
                 t_rebal = time.perf_counter()
                 balanced_chord = _find_balanced_max_chord(
                     base_points,
-                    density=density,
+                    density=eff_density,
                     degree=degree,
                     max_fit_points=max_fit_points,
                     current_empty=empty_spans,
@@ -622,10 +975,15 @@ class GlobalSplinePlanner:
                     if base_samples is not None:
                         fit_samples = _subdivide_long_samples(base_samples, balanced_chord)
                         fit_points = [sample.position for sample in fit_samples]
+                    elif base_tracked_indices is not None:
+                        fit_samples = None
+                        fit_points, tracked = _subdivide_long_positions_with_map(
+                            base_points, balanced_chord, base_tracked_indices
+                        )
                     else:
                         fit_samples = None
                         fit_points = _subdivide_long_positions(base_points, balanced_chord)
-                    for _ in range(max(0, int(density))):
+                    for _ in range(max(0, int(eff_density))):
                         projected_points = len(fit_points) * 2 - 1
                         if projected_points > max_fit_points:
                             break
@@ -634,6 +992,8 @@ class GlobalSplinePlanner:
                             fit_points = [sample.position for sample in fit_samples]
                         else:
                             fit_points = _subdivide_points(fit_points)
+                            if tracked is not None:
+                                tracked = [idx * 2 for idx in tracked]
                     n_points = len(fit_points)
                     calc_n_ctrl = _calc_ctrl_count(n_points, degree)
                     if calc_n_ctrl <= degree:
@@ -647,9 +1007,7 @@ class GlobalSplinePlanner:
                     param = ps.centripetal(D_N, D)
                 profile["fit_density_s"] += time.perf_counter() - t_rebal
 
-            # 逼近模式（不再退化到插值）
-            # 生成适合控制点数量的均匀节点向量：节点数量 = H + k + 1
-            t0 = time.perf_counter()
+            t_k0 = time.perf_counter()
             knot = [0.0] * (degree + 1)
             if calc_n_ctrl > degree + 1:
                 num_internal = calc_n_ctrl - (degree + 1)
@@ -657,7 +1015,7 @@ class GlobalSplinePlanner:
                 for i in range(num_internal):
                     knot.append(step * (i + 1))
             knot.extend([1.0] * (degree + 1))
-            profile["fit_knot_s"] += time.perf_counter() - t0
+            profile["fit_knot_s"] += time.perf_counter() - t_k0
 
             lsq_profile = {
                 "lsq_basis_build_s": 0.0,
@@ -666,10 +1024,11 @@ class GlobalSplinePlanner:
                 "lsq_solve_s": 0.0,
                 "lsq_total_s": 0.0,
             }
-            t0 = time.perf_counter()
+            t_l0 = time.perf_counter()
             ctrl_raw = bc.curve_approximation(
-                D, D_N, calc_n_ctrl, degree, param, knot, profile=lsq_profile)
-            profile["fit_lsq_s"] += time.perf_counter() - t0
+                D, D_N, calc_n_ctrl, degree, param, knot, profile=lsq_profile
+            )
+            profile["fit_lsq_s"] += time.perf_counter() - t_l0
             profile["fit_lsq_basis_build_s"] += lsq_profile["lsq_basis_build_s"]
             profile["fit_lsq_qk_build_s"] += lsq_profile["lsq_qk_build_s"]
             profile["fit_lsq_normal_mat_s"] += lsq_profile["lsq_normal_mat_s"]
@@ -683,40 +1042,140 @@ class GlobalSplinePlanner:
             orientation_samples = _build_kuka_orientation_samples(fit_points, param)
             profile["fit_orientation_s"] += time.perf_counter() - t_orientation
 
-            # 6. 转换回 Position 列表
-            t0 = time.perf_counter()
-            res_ctrl_points = []
+            t_c0 = time.perf_counter()
             n_res = len(ctrl_raw[0])
-            for i in range(n_res):
-                res_ctrl_points.append(Position(
+            res_ctrl_points = [
+                Position(
                     x=ctrl_raw[0][i],
                     y=ctrl_raw[1][i],
                     z=ctrl_raw[2][i],
                     a=fit_points[0].a,
                     b=fit_points[0].b,
-                    c=fit_points[0].c
-                ))
-            profile["fit_post_ctrl_s"] += time.perf_counter() - t0
+                    c=fit_points[0].c,
+                )
+                for i in range(n_res)
+            ]
+            profile["fit_post_ctrl_s"] += time.perf_counter() - t_c0
+
+            return (
+                fit_points,
+                fit_samples,
+                param,
+                knot,
+                res_ctrl_points,
+                orientation_samples,
+                tracked,
+            )
+
+        try:
+            eff_density = max(0, int(density))
+            attempt_result = None
+            source_e_profile = None
+            source_e_parameter_mode = "curve_u"
+
+            if has_explicit_e_breakpoints:
+                assert unique_source_samples is not None and geom_indices is not None
+                max_anchor_dev = float("inf")
+                arc_len_rel_diff = float("inf")
+                for retry_i in range(3):
+                    attempt_result = _run_bspline_attempt(eff_density)
+                    if attempt_result is None:
+                        if (
+                            eff_density < 6
+                            and len(base_points) * 2 - 1 <= max_fit_points
+                            and retry_i < 2
+                        ):
+                            eff_density = min(6, max(eff_density + 2, 3))
+                            continue
+                        return None
+                    (
+                        fit_points,
+                        _fit_samples,
+                        param,
+                        knot,
+                        res_ctrl_points,
+                        orientation_samples,
+                        tracked,
+                    ) = attempt_result
+                    assert tracked is not None
+                    ctrl_xyz = np.array(
+                        [[p.x, p.y, p.z] for p in res_ctrl_points],
+                        dtype=np.float64,
+                    )
+                    geom_u_params = [float(param[idx]) for idx in tracked]
+                    source_e_profile, max_anchor_dev, arc_len_rel_diff = (
+                        _project_source_e_breakpoints_by_edge(
+                            unique_source_samples,
+                            geom_indices,
+                            ctrl_xyz,
+                            np.asarray(knot, dtype=np.float64),
+                            degree,
+                            geom_u_params,
+                            start_e=start_e,
+                            final_e=final_e,
+                        )
+                    )
+                    if (
+                        source_e_profile is not None
+                        and max_anchor_dev <= 0.15
+                        and arc_len_rel_diff <= 0.012
+                    ):
+                        break
+                    if (
+                        eff_density < 6
+                        and len(fit_points) * 2 - 1 <= max_fit_points
+                        and retry_i < 2
+                    ):
+                        eff_density = min(6, max(eff_density + 2, 3))
+                        continue
+                    break
+
+                # Hard geometry guard: fall back cleanly to exact polyline instead of shrinking E.
+                if (
+                    attempt_result is None
+                    or source_e_profile is None
+                    or max_anchor_dev > 0.25
+                    or arc_len_rel_diff > 0.025
+                ):
+                    return None
+                source_e_parameter_mode = "fit_arc_fraction"
+            else:
+                attempt_result = _run_bspline_attempt(eff_density)
+                if attempt_result is None:
+                    return None
+                (
+                    fit_points,
+                    fit_samples,
+                    param,
+                    knot,
+                    res_ctrl_points,
+                    orientation_samples,
+                    _tracked,
+                ) = attempt_result
+                if fit_samples is not None:
+                    source_e_profile = validate_source_e_profile(
+                        [float(value) for value in param],
+                        [sample.absolute_e for sample in fit_samples],
+                        start_e=start_e,
+                        end_e=final_e,
+                    )
 
         except Exception as e:
-            # 容错处理
             if preserve_source_e:
                 raise ValueError(f"B样条共形源 E 拟合失败：{e}") from e
             print(f"B样条拟合失败：{e}")
             return None
 
-        # 挤出量处理
-        total_delta_e = sum(m.delta_e for m in moves)
-        final_e = moves[-1].e_val
+        (
+            _fit_points,
+            _fit_samples,
+            _param,
+            _knot,
+            res_ctrl_points,
+            orientation_samples,
+            _tracked,
+        ) = attempt_result
         constraints: List[Tuple[float, float]] = []
-        source_e_profile = None
-        if fit_samples is not None:
-            source_e_profile = validate_source_e_profile(
-                [float(value) for value in param],
-                [sample.absolute_e for sample in fit_samples],
-                start_e=final_e - total_delta_e,
-                end_e=final_e,
-            )
 
         return GlobalCurveCommand(
             # 保留原始段类型并标注拟合
@@ -733,6 +1192,7 @@ class GlobalSplinePlanner:
             original_moves=moves,
             source_e_parameters=(source_e_profile[0] if source_e_profile else None),
             source_e_values=(source_e_profile[1] if source_e_profile else None),
+            source_e_parameter_mode=source_e_parameter_mode,
             orientation_parameters=(orientation_samples[0] if orientation_samples else None),
             orientation_quaternions=(orientation_samples[1] if orientation_samples else None),
         )

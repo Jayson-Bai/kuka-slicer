@@ -86,6 +86,9 @@ class ExternalNpzPreprocessorWindow(QtWidgets.QWidget):
         self.fiber_corner_curvature_window = self._spin(1.5, minimum=0.1, maximum=50.0)
         self.fiber_corner_cap_extrusion_rate = QtWidgets.QCheckBox()
         self.fiber_corner_cap_extrusion_rate.setChecked(True)
+        self.fiber_corner_slowdown_enabled = QtWidgets.QCheckBox()
+        self.fiber_corner_slowdown_enabled.setChecked(True)
+        self.fiber_corner_min_speed_ratio = self._spin(0.35, minimum=0.1, maximum=1.0)
         self.fiber_lead_in_enabled = QtWidgets.QCheckBox()
         self.fiber_lead_in_enabled.setChecked(False)
         self.fiber_lead_in_distance = self._spin(3.0, minimum=0.0, maximum=100.0)
@@ -133,7 +136,8 @@ class ExternalNpzPreprocessorWindow(QtWidgets.QWidget):
             ("满补偿半径 mm", self.fiber_corner_full_radius, "默认 A", self.default_a),
             ("拐角最大挤出倍率", self.fiber_corner_max_extrusion_scale, "默认 B", self.default_b),
             ("曲率滑窗长度 mm", self.fiber_corner_curvature_window, "默认 C", self.default_c),
-            ("外圈送丝速率封顶", self.fiber_corner_cap_extrusion_rate, "", QtWidgets.QLabel("")),
+            ("外圈送丝速率封顶", self.fiber_corner_cap_extrusion_rate, "纤维拐角降速", self.fiber_corner_slowdown_enabled),
+            ("纤维拐角速比", self.fiber_corner_min_speed_ratio, "", QtWidgets.QLabel("")),
             ("启用纤维起始切入", self.fiber_lead_in_enabled, "纤维起始切入距离 mm", self.fiber_lead_in_distance),
             ("纤维起始切入速度 mm/s", self.fiber_lead_in_feed, "", QtWidgets.QLabel("")),
         ]
@@ -267,6 +271,8 @@ class ExternalNpzPreprocessorWindow(QtWidgets.QWidget):
         self.fiber_corner_max_extrusion_scale.setValue(params.fiber.corner_max_extrusion_scale)
         self.fiber_corner_curvature_window.setValue(params.fiber.corner_curvature_window_mm)
         self.fiber_corner_cap_extrusion_rate.setChecked(params.fiber.corner_cap_extrusion_rate)
+        self.fiber_corner_slowdown_enabled.setChecked(params.fiber.corner_slowdown_enabled)
+        self.fiber_corner_min_speed_ratio.setValue(params.fiber.corner_min_speed_ratio)
         self.fiber_lead_in_enabled.setChecked(params.fiber.lead_in_enabled)
         self.fiber_lead_in_distance.setValue(params.fiber.lead_in_distance_mm)
         self.fiber_lead_in_feed.setValue(params.fiber.lead_in_feed_mm_s)
@@ -308,6 +314,8 @@ class ExternalNpzPreprocessorWindow(QtWidgets.QWidget):
                 corner_max_extrusion_scale=self.fiber_corner_max_extrusion_scale.value(),
                 corner_curvature_window_mm=self.fiber_corner_curvature_window.value(),
                 corner_cap_extrusion_rate=self.fiber_corner_cap_extrusion_rate.isChecked(),
+                corner_slowdown_enabled=self.fiber_corner_slowdown_enabled.isChecked(),
+                corner_min_speed_ratio=self.fiber_corner_min_speed_ratio.value(),
                 lead_in_enabled=self.fiber_lead_in_enabled.isChecked(),
                 lead_in_distance_mm=self.fiber_lead_in_distance.value(),
                 lead_in_feed_mm_s=self.fiber_lead_in_feed.value(),

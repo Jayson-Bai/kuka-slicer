@@ -17,14 +17,19 @@ import numpy as np
 
 from .types import Position, GlobalCurveCommand, validate_source_e_profile
 from .fiber_corner_extrusion import (
+    ContinuousSpeedMapping,
     CornerSpeedSlowdownConfig,
     FiberCornerCompensationConfig,
     active_corner_speed_slowdown,
     active_fiber_corner_config,
     apply_corner_extrusion_profile,
+    compute_continuous_speed_timing_profile,
     compute_corner_slowdown_timing_scales,
+    compute_geodesic_window_curvature,
     compute_smoothed_timing_increments,
+    compute_spatial_window_curvature,
     kuka_abc_tool_normals,
+    map_timing_fraction_to_arc_fraction,
     quaternion_tool_normals,
     subdivide_polyline_for_corner_analysis,
 )
@@ -836,6 +841,7 @@ def _lookup_u_from_target_len_monotonic(
     len_list: List[float],
     total_length: float,
     start_idx: int,
+    node_speeds: Optional[ContinuousSpeedMapping] = None,
 ):
     """单调递增弧长的快速查找，返回 (u, idx)."""
     if target_len <= 1e-9:
@@ -856,6 +862,17 @@ def _lookup_u_from_target_len_monotonic(
     if abs(l1 - l0) < 1e-12:
         return u0, idx
     ratio = (target_len - l0) / (l1 - l0)
+    if node_speeds is not None:
+        ratio = float(
+            map_timing_fraction_to_arc_fraction(
+                ratio,
+                float(node_speeds.node_speeds[idx]),
+                float(node_speeds.node_speeds[idx + 1]),
+                a0=float(node_speeds.node_accels[idx]),
+                a1=float(node_speeds.node_accels[idx + 1]),
+                dt_seg=float(node_speeds.seg_dts[idx]),
+            )
+        )
     return u0 + ratio * (u1 - u0), idx
 
 
@@ -1218,6 +1235,7 @@ def sample_global_curve_iter(
             return
 
         start_e = curve.e_val - curve.delta_e
+        node_speeds = None
         if apply_corner_comp:
             (
                 points,
@@ -1225,6 +1243,7 @@ def sample_global_curve_iter(
                 seg_lengths,
                 timing_seg_lengths,
                 e_profile,
+                node_speeds,
             ) = _prepare_polyline_corner_compensation(
                 points,
                 point_qs,
@@ -1300,6 +1319,17 @@ def sample_global_curve_iter(
                 else (curr_timing - seg_start_timing) / timing_seg_len
             )
             local = max(0.0, min(1.0, local))
+            if node_speeds is not None:
+                local = float(
+                    map_timing_fraction_to_arc_fraction(
+                        local,
+                        float(node_speeds.node_speeds[seg_idx]),
+                        float(node_speeds.node_speeds[seg_idx + 1]),
+                        a0=float(node_speeds.node_accels[seg_idx]),
+                        a1=float(node_speeds.node_accels[seg_idx + 1]),
+                        dt_seg=float(node_speeds.seg_dts[seg_idx]),
+                    )
+                )
             curr_s = seg_start_s + local * seg_len
             start = points[seg_idx]
             end = points[seg_idx + 1]
@@ -1526,11 +1556,15 @@ def sample_global_curve_iter(
         start_e=start_e,
         end_e=curve.e_val,
     )
+    source_e_parameter_mode = str(
+        getattr(curve, "source_e_parameter_mode", "curve_u") or "curve_u"
+    )
     fixed_a = curve.start_pos.a
     fixed_b = curve.start_pos.b
     fixed_c = curve.start_pos.c
 
     comp_e_list = None
+    spline_node_speeds = None
     if apply_corner_comp:
         (
             u_list,
@@ -1540,6 +1574,7 @@ def sample_global_curve_iter(
             timing_len_arr,
             total_timing_length,
             comp_e_arr,
+            spline_node_speeds,
         ) = _prepare_spline_corner_compensation(
             ctrl,
             degree,
@@ -1558,6 +1593,7 @@ def sample_global_curve_iter(
             end_q=end_q,
             fixed_abc=(fixed_a, fixed_b, fixed_c),
             source_e_profile=source_e_profile,
+            source_e_parameter_mode=source_e_parameter_mode,
             start_e=start_e,
             delta_e=curve.delta_e,
             target_velocity=target_velocity,
@@ -1648,6 +1684,7 @@ def sample_global_curve_iter(
                 timing_len_list,
                 total_timing_length,
                 _l_idx,
+                node_speeds=spline_node_speeds,
             )
             _nu = (_u - u_min) / u_span if u_span > 1e-12 else 0.0
             _nu = max(0.0, min(1.0, _nu))
@@ -1683,6 +1720,7 @@ def sample_global_curve_iter(
             timing_len_list,
             total_timing_length,
             lookup_idx,
+            node_speeds=spline_node_speeds,
         )
         curr_s = _interpolate_mapped_value(
             u, u_list, len_list, lookup_idx
@@ -1750,8 +1788,16 @@ def sample_global_curve_iter(
             elif i == num_steps:
                 target_e = source_e_profile[1][-1]
             else:
+                if source_e_parameter_mode == "fit_arc_fraction":
+                    e_query_param = (
+                        min(1.0, max(0.0, curr_s / total_length))
+                        if total_length > 1e-12
+                        else 0.0
+                    )
+                else:
+                    e_query_param = normalized_u
                 target_e = _sample_source_e_profile(
-                    normalized_u,
+                    e_query_param,
                     source_e_profile[0],
                     source_e_profile[1],
                 )
@@ -1928,36 +1974,66 @@ def _prepare_polyline_corner_compensation(
         comp_e = grid_base_e
         timing_scales = np.ones(max(0, n_grid - 1), dtype=np.float64)
 
-    eff_t_acc = t_acc
-    eff_t_dec = t_dec
+    eff_t_acc = float(t_acc)
+    eff_t_dec = float(t_dec)
+    geodesic_kappa = None
+    spatial_kappa = None
+    max_t_acc = None
+    max_t_dec = None
+    max_n_acc = None
+    max_jerk = None
     if slowdown_config is not None:
+        geodesic_kappa = compute_geodesic_window_curvature(
+            grid_xyz,
+            grid_s,
+            grid_normals,
+            window_length_mm=slowdown_config.window_length_mm,
+        )
         slow_scales = compute_corner_slowdown_timing_scales(
             grid_xyz,
             grid_s,
             grid_normals,
             slowdown_config,
+            precomputed_kappa=geodesic_kappa,
         )
         timing_scales = np.maximum(timing_scales, slow_scales)
-        if corner_config is None and slowdown_config.corner_ramp_s > 0.0:
-            eff_t_acc = min(float(t_acc), float(slowdown_config.corner_ramp_s))
-            eff_t_dec = min(float(t_dec), float(slowdown_config.corner_ramp_s))
+        if slowdown_config.corner_ramp_s > 0.0:
+            eff_t_acc = min(eff_t_acc, float(slowdown_config.corner_ramp_s))
+            eff_t_dec = min(eff_t_dec, float(slowdown_config.corner_ramp_s))
+        max_t_acc = slowdown_config.max_tangential_accel_mm_s2
+        max_t_dec = slowdown_config.max_tangential_decel_mm_s2
+        max_n_acc = slowdown_config.max_normal_accel_mm_s2
+        max_jerk = slowdown_config.max_jerk_mm_s3
+        if max_n_acc is not None and float(max_n_acc) > 0.0:
+            spatial_kappa = compute_spatial_window_curvature(
+                grid_xyz,
+                grid_s,
+                window_length_mm=slowdown_config.window_length_mm,
+            )
 
-    grid_seg_lengths = np.diff(grid_s).tolist()
-    timing_seg_lengths = compute_smoothed_timing_increments(
-        grid_seg_lengths,
+    grid_seg_lengths_arr = np.diff(grid_s)
+    timing_inc_arr, node_speeds = compute_continuous_speed_timing_profile(
+        grid_seg_lengths_arr,
         target_velocity=target_velocity,
         t_acc=eff_t_acc,
         t_dec=eff_t_dec,
         angles_deg=grid_angles,
         max_angular_speed_deg_s=max_angular_speed_deg_s,
         timing_scales=timing_scales,
+        geodesic_curvatures=geodesic_kappa,
+        spatial_curvatures=spatial_kappa,
+        max_tangential_accel_mm_s2=max_t_acc,
+        max_tangential_decel_mm_s2=max_t_dec,
+        max_normal_accel_mm_s2=max_n_acc,
+        max_jerk_mm_s3=max_jerk,
     )
     return (
         grid_points,
         grid_qs,
-        grid_seg_lengths,
-        timing_seg_lengths,
+        grid_seg_lengths_arr.tolist(),
+        timing_inc_arr.tolist(),
         comp_e.tolist(),
+        node_speeds,
     )
 
 
@@ -1978,6 +2054,7 @@ def _prepare_spline_corner_compensation(
     end_q,
     fixed_abc: tuple[float, float, float],
     source_e_profile,
+    source_e_parameter_mode: str = "curve_u",
     start_e: float,
     delta_e: float,
     target_velocity: float,
@@ -2059,7 +2136,15 @@ def _prepare_spline_corner_compensation(
     else:
         ep_params = np.asarray(source_e_profile[0], dtype=np.float64)
         ep_vals = np.asarray(source_e_profile[1], dtype=np.float64)
-        map_base_e = np.interp(norm_u_arr, ep_params, ep_vals)
+        if source_e_parameter_mode == "fit_arc_fraction":
+            e_query_arr = (
+                np.clip(len_arr / float(total_length), 0.0, 1.0)
+                if float(total_length) > 1e-12
+                else np.zeros(len(u_list), dtype=np.float64)
+            )
+        else:
+            e_query_arr = norm_u_arr
+        map_base_e = np.interp(e_query_arr, ep_params, ep_vals)
         map_base_e[0] = ep_vals[0]
         map_base_e[-1] = ep_vals[-1]
 
@@ -2075,21 +2160,44 @@ def _prepare_spline_corner_compensation(
         comp_e_arr = map_base_e
         timing_scales = np.ones(max(0, len(len_arr) - 1), dtype=np.float64)
 
-    eff_t_acc = t_acc
-    eff_t_dec = t_dec
+    eff_t_acc = float(t_acc)
+    eff_t_dec = float(t_dec)
+    geodesic_kappa = None
+    spatial_kappa = None
+    max_t_acc = None
+    max_t_dec = None
+    max_n_acc = None
+    max_jerk = None
     if slowdown_config is not None:
+        geodesic_kappa = compute_geodesic_window_curvature(
+            map_xyz,
+            len_arr,
+            map_normals,
+            window_length_mm=slowdown_config.window_length_mm,
+        )
         slow_scales = compute_corner_slowdown_timing_scales(
             map_xyz,
             len_arr,
             map_normals,
             slowdown_config,
+            precomputed_kappa=geodesic_kappa,
         )
         timing_scales = np.maximum(timing_scales, slow_scales)
-        if corner_config is None and slowdown_config.corner_ramp_s > 0.0:
-            eff_t_acc = min(float(t_acc), float(slowdown_config.corner_ramp_s))
-            eff_t_dec = min(float(t_dec), float(slowdown_config.corner_ramp_s))
+        if slowdown_config.corner_ramp_s > 0.0:
+            eff_t_acc = min(eff_t_acc, float(slowdown_config.corner_ramp_s))
+            eff_t_dec = min(eff_t_dec, float(slowdown_config.corner_ramp_s))
+        max_t_acc = slowdown_config.max_tangential_accel_mm_s2
+        max_t_dec = slowdown_config.max_tangential_decel_mm_s2
+        max_n_acc = slowdown_config.max_normal_accel_mm_s2
+        max_jerk = slowdown_config.max_jerk_mm_s3
+        if max_n_acc is not None and float(max_n_acc) > 0.0:
+            spatial_kappa = compute_spatial_window_curvature(
+                map_xyz,
+                len_arr,
+                window_length_mm=slowdown_config.window_length_mm,
+            )
 
-    timing_increments = compute_smoothed_timing_increments(
+    timing_increments, node_speeds = compute_continuous_speed_timing_profile(
         np.diff(len_arr),
         target_velocity=target_velocity,
         t_acc=eff_t_acc,
@@ -2097,10 +2205,16 @@ def _prepare_spline_corner_compensation(
         angles_deg=timing_angles,
         max_angular_speed_deg_s=max_angular_speed_deg_s,
         timing_scales=timing_scales,
+        geodesic_curvatures=geodesic_kappa,
+        spatial_curvatures=spatial_kappa,
+        max_tangential_accel_mm_s2=max_t_acc,
+        max_tangential_decel_mm_s2=max_t_dec,
+        max_normal_accel_mm_s2=max_n_acc,
+        max_jerk_mm_s3=max_jerk,
     )
     timing_len_arr = np.empty(len(u_list), dtype=np.float64)
     timing_len_arr[0] = 0.0
-    timing_len_arr[1:] = np.cumsum(np.asarray(timing_increments, dtype=np.float64))
+    timing_len_arr[1:] = np.cumsum(timing_increments)
     total_timing_length = float(timing_len_arr[-1])
     return (
         u_list,
@@ -2110,6 +2224,7 @@ def _prepare_spline_corner_compensation(
         timing_len_arr,
         total_timing_length,
         comp_e_arr,
+        node_speeds,
     )
 
 
@@ -2227,6 +2342,7 @@ def sample_global_curve_columns(
             )
 
         start_e = curve.e_val - curve.delta_e
+        node_speeds = None
         if apply_corner_comp:
             (
                 points,
@@ -2234,6 +2350,7 @@ def sample_global_curve_columns(
                 seg_lengths,
                 timing_seg_lengths,
                 e_profile,
+                node_speeds,
             ) = _prepare_polyline_corner_compensation(
                 points,
                 point_qs,
@@ -2299,6 +2416,15 @@ def sample_global_curve_columns(
             / np.where(t_seg <= 1e-12, 1.0, t_seg),
         )
         local = np.clip(local, 0.0, 1.0)
+        if node_speeds is not None:
+            local = map_timing_fraction_to_arc_fraction(
+                local,
+                node_speeds.node_speeds[seg_idx],
+                node_speeds.node_speeds[seg_idx + 1],
+                a0=node_speeds.node_accels[seg_idx],
+                a1=node_speeds.node_accels[seg_idx + 1],
+                dt_seg=node_speeds.seg_dts[seg_idx],
+            )
         curr_s = seg_start_s[seg_idx] + local * seg_len_arr[seg_idx]
 
         px = np.array([p.x for p in points], dtype=np.float64)
@@ -2499,11 +2625,15 @@ def sample_global_curve_columns(
         start_e=start_e,
         end_e=curve.e_val,
     )
+    source_e_parameter_mode = str(
+        getattr(curve, "source_e_parameter_mode", "curve_u") or "curve_u"
+    )
     fixed_a = curve.start_pos.a
     fixed_b = curve.start_pos.b
     fixed_c = curve.start_pos.c
 
     comp_e_arr = None
+    spline_node_speeds = None
     if apply_corner_comp:
         (
             u_list,
@@ -2513,6 +2643,7 @@ def sample_global_curve_columns(
             timing_len_arr,
             total_timing_length,
             comp_e_arr,
+            spline_node_speeds,
         ) = _prepare_spline_corner_compensation(
             ctrl,
             degree,
@@ -2531,6 +2662,7 @@ def sample_global_curve_columns(
             end_q=end_q,
             fixed_abc=(fixed_a, fixed_b, fixed_c),
             source_e_profile=source_e_profile,
+            source_e_parameter_mode=source_e_parameter_mode,
             start_e=start_e,
             delta_e=curve.delta_e,
             target_velocity=target_velocity,
@@ -2623,6 +2755,15 @@ def sample_global_curve_columns(
     ratio_l = np.where(
         small_dl, 0.0, (curr_timing_length - l0) / np.where(small_dl, 1.0, dl)
     )
+    if spline_node_speeds is not None:
+        ratio_l = map_timing_fraction_to_arc_fraction(
+            ratio_l,
+            spline_node_speeds.node_speeds[idx],
+            spline_node_speeds.node_speeds[idx + 1],
+            a0=spline_node_speeds.node_accels[idx],
+            a1=spline_node_speeds.node_accels[idx + 1],
+            dt_seg=spline_node_speeds.seg_dts[idx],
+        )
     u_eval = u0 + ratio_l * (u1 - u0)
     u_eval = np.where(low_mask, u_arr[0], np.where(high_mask, u_arr[-1], u_eval))
 
@@ -2710,7 +2851,15 @@ def sample_global_curve_columns(
     else:
         ep_params = np.asarray(source_e_profile[0], dtype=np.float64)
         ep_vals = np.asarray(source_e_profile[1], dtype=np.float64)
-        right_idx = np.searchsorted(ep_params, normalized_u_arr, side="right")
+        if source_e_parameter_mode == "fit_arc_fraction":
+            e_query_arr = (
+                np.clip(curr_s / float(total_length), 0.0, 1.0)
+                if float(total_length) > 1e-12
+                else np.zeros(count, dtype=np.float64)
+            )
+        else:
+            e_query_arr = normalized_u_arr
+        right_idx = np.searchsorted(ep_params, e_query_arr, side="right")
         left_idx = np.clip(right_idx - 1, 0, len(ep_params) - 1)
         right_idx = np.clip(right_idx, 0, len(ep_params) - 1)
         span_ep = ep_params[right_idx] - ep_params[left_idx]
@@ -2718,12 +2867,12 @@ def sample_global_curve_columns(
         loc_ep = np.where(
             small_ep,
             0.0,
-            (normalized_u_arr - ep_params[left_idx])
+            (e_query_arr - ep_params[left_idx])
             / np.where(small_ep, 1.0, span_ep),
         )
         raw_e = ep_vals[left_idx] + (ep_vals[right_idx] - ep_vals[left_idx]) * loc_ep
-        raw_e = np.where(normalized_u_arr <= ep_params[0], ep_vals[0], raw_e)
-        raw_e = np.where(normalized_u_arr >= ep_params[-1], ep_vals[-1], raw_e)
+        raw_e = np.where(e_query_arr <= ep_params[0], ep_vals[0], raw_e)
+        raw_e = np.where(e_query_arr >= ep_params[-1], ep_vals[-1], raw_e)
         raw_e[0] = ep_vals[0]
         raw_e[-1] = ep_vals[-1]
         diffs_e = np.diff(raw_e, prepend=start_e)

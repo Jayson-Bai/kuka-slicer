@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import math
 
 from path_processing_core.fiber_corner_extrusion import (
+    CornerSpeedSlowdownConfig,
     FiberCornerCompensationConfig,
 )
 
@@ -126,6 +127,14 @@ class FiberProcessParams:
     corner_max_extrusion_scale: float = field(default=1.25, kw_only=True)
     corner_curvature_window_mm: float = field(default=1.5, kw_only=True)
     corner_cap_extrusion_rate: bool = field(default=True, kw_only=True)
+    # Dedicated curvature-gated corner deceleration for continuous fiber paths
+    # (applies to planar and curved XY/tangent corners independently of outer-arc E).
+    corner_slowdown_enabled: bool = field(default=True, kw_only=True)
+    corner_min_speed_ratio: float = field(default=0.35, kw_only=True)
+    corner_max_tangential_accel_mm_s2: float | None = field(default=None, kw_only=True)
+    corner_max_tangential_decel_mm_s2: float | None = field(default=None, kw_only=True)
+    corner_max_normal_accel_mm_s2: float | None = field(default=None, kw_only=True)
+    corner_max_jerk_mm_s3: float | None = field(default=None, kw_only=True)
     # Optional quarter-arc lead-in before every fiber stroke: offset outward
     # by ``lead_in_distance_mm`` and lift by ``lead_in_distance_mm``, then
     # descend along a tangent quarter-circle arc with zero extrusion at
@@ -136,6 +145,10 @@ class FiberProcessParams:
 
     def __post_init__(self) -> None:
         self.corner_compensation_config()
+        ratio = float(self.corner_min_speed_ratio)
+        if not math.isfinite(ratio) or not (0.1 <= ratio <= 1.0):
+            raise ValueError("fiber.corner_min_speed_ratio must be finite and in [0.1, 1.0]")
+        self.corner_slowdown_config()
         lead_dist = float(self.lead_in_distance_mm)
         if not math.isfinite(lead_dist) or lead_dist < 0.0:
             raise ValueError("fiber.lead_in_distance_mm must be finite and >= 0")
@@ -156,6 +169,16 @@ class FiberProcessParams:
             max_extrusion_scale=float(self.corner_max_extrusion_scale),
             window_length_mm=float(self.corner_curvature_window_mm),
             cap_extrusion_rate=bool(self.corner_cap_extrusion_rate),
+        )
+
+    def corner_slowdown_config(self) -> CornerSpeedSlowdownConfig:
+        return CornerSpeedSlowdownConfig(
+            enabled=bool(self.corner_slowdown_enabled),
+            min_speed_ratio=float(self.corner_min_speed_ratio),
+            max_tangential_accel_mm_s2=self.corner_max_tangential_accel_mm_s2,
+            max_tangential_decel_mm_s2=self.corner_max_tangential_decel_mm_s2,
+            max_normal_accel_mm_s2=self.corner_max_normal_accel_mm_s2,
+            max_jerk_mm_s3=self.corner_max_jerk_mm_s3,
         )
 
 

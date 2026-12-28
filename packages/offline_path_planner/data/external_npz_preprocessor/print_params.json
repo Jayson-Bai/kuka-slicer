@@ -46,6 +46,8 @@
       "corner_max_extrusion_scale": 1.25,
       "corner_curvature_window_mm": 1.5,
       "corner_cap_extrusion_rate": true,
+      "corner_slowdown_enabled": true,
+      "corner_min_speed_ratio": 0.35,
       "lead_in_enabled": true,
       "lead_in_distance_mm": 2.0,
       "lead_in_feed_mm_s": 5.0

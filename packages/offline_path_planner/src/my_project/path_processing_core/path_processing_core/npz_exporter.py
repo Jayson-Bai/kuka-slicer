@@ -453,6 +453,7 @@ def export_npz(
     resin_coast_distance_mm: float = 0.0,
     resin_layer_last_coast_distance_mm: float | None = None,
     fiber_corner_compensation=None,
+    fiber_corner_slowdown=None,
     pva_corner_slowdown=None,
     _compress_npz: bool = True,
     _timing_target_layer: int | None = None,
@@ -479,6 +480,7 @@ def export_npz(
     )
     parsed_fiber_corner_comp = parse_fiber_corner_config(fiber_corner_compensation)
     active_fiber_corner_comp = active_fiber_corner_config(parsed_fiber_corner_comp)
+    active_fiber_corner_slowdown = active_corner_speed_slowdown(fiber_corner_slowdown)
     active_pva_corner_slowdown = active_corner_speed_slowdown(pva_corner_slowdown)
     soluble_support_layer_set: set[int] = set()
     if isinstance(material_stages_manifest, Mapping):
@@ -748,8 +750,16 @@ def export_npz(
             "resin_layer_last_coast_distance_mm": float(resin_layer_last_coast_distance_mm),
             "default_feed_mm_s": float(default_feed_mm_s),
             **(
-                {"fiber_corner_compensation": active_fiber_corner_comp.to_dict()}
+                {
+                    "fiber_corner_compensation": active_fiber_corner_comp.to_dict(),
+                    "outer_arc_compensation_resin_deduction_mode": "not_deducted_uncalibrated",
+                }
                 if active_fiber_corner_comp is not None
+                else {}
+            ),
+            **(
+                {"fiber_corner_slowdown": active_fiber_corner_slowdown.to_dict()}
+                if active_fiber_corner_slowdown is not None
                 else {}
             ),
         },
@@ -1403,6 +1413,14 @@ def export_npz(
             and float(gc.delta_e) > 0.0
         ):
             sample_kwargs["fiber_corner_compensation"] = active_fiber_corner_comp
+        if (
+            active_fiber_corner_slowdown is not None
+            and current_tool == 1
+            and not in_cut_sequence
+            and gc.type in ("PRINT", "PRINT_FIT")
+            and float(gc.delta_e) > 0.0
+        ):
+            sample_kwargs["corner_speed_slowdown"] = active_fiber_corner_slowdown
         if (
             active_pva_corner_slowdown is not None
             and current_tool == 2

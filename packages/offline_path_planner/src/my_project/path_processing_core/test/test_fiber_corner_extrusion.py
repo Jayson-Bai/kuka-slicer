@@ -7,11 +7,15 @@ import pytest
 
 from path_processing_core.bspline_approximation import GlobalSplinePlanner
 from path_processing_core.fiber_corner_extrusion import (
+    CornerSpeedSlowdownConfig,
     FiberCornerCompensationConfig,
+    active_corner_speed_slowdown,
     active_fiber_corner_config,
     apply_corner_extrusion_profile,
+    compute_continuous_speed_timing_profile,
     compute_geodesic_window_curvature,
     kuka_abc_tool_normals,
+    map_timing_fraction_to_arc_fraction,
     parse_fiber_corner_config,
 )
 from path_processing_core.npz_exporter import export_npz
@@ -506,6 +510,7 @@ def test_export_npz_isolates_fiber_from_resin_cut_and_matches_parallel(tmp_path:
         m_on = json.loads(str(on_d["core_injection_manifest"].item()))
         assert "fiber_corner_compensation" not in m_off["base_parameters"]
         assert m_on["base_parameters"]["fiber_corner_compensation"] == cfg.to_dict()
+        assert m_on["base_parameters"]["outer_arc_compensation_resin_deduction_mode"] == "not_deducted_uncalibrated"
 
         # 2. Resin trajectories (tool_id == 2) are unchanged
         r_off = off_d["tool_id"] == 2
@@ -542,3 +547,166 @@ def test_export_npz_isolates_fiber_from_resin_cut_and_matches_parallel(tmp_path:
         # 4. Serial and parallel exports match identically
         for field in ("x", "y", "z", "a", "b", "c", "e", "tool_id", "move_type", "event_flag"):
             np.testing.assert_allclose(on_d[field], par_d[field], atol=1e-6)
+
+
+def test_continuous_speed_profile_eliminates_4ms_velocity_jumps_and_obeys_kinematic_limits():
+    """T11/T12/T13/T14: C0-continuous 4ms speed, bounded tangential/normal accel, jerk, and dual-enable parity."""
+    # Dense smooth U-turn (radius 3.5 mm) so discrete chord ripple is negligible.
+    pts = _u_turn_points(straight_len=30.0, radius=3.5, arc_steps=180)
+    curve = _polyline_curve(pts, e_per_mm=1.0)
+    dt = 0.004
+
+    # 1. Standard slowdown with corner_ramp_s=0.5 (target_v=10 -> a_max=20 mm/s^2).
+    sd = CornerSpeedSlowdownConfig(enabled=True, min_speed_ratio=0.35, corner_ramp_s=0.5)
+    cols = sample_global_curve_columns(curve, dt=dt, target_velocity=10.0, t_acc=2.0, t_dec=2.0, corner_speed_slowdown=sd)
+    iters = sample_global_curve(curve, dt=dt, target_velocity=10.0, t_acc=2.0, t_dec=2.0, corner_speed_slowdown=sd)
+    assert cols is not None
+    xs, ys, zs, aa, bb, cc, es = cols
+    assert len(iters) == len(xs)
+    np.testing.assert_allclose(xs, [p.pos.x for p in iters], atol=1e-11)
+    np.testing.assert_allclose(ys, [p.pos.y for p in iters], atol=1e-11)
+    np.testing.assert_allclose(es, [p.e for p in iters], atol=1e-11)
+
+    ds = np.linalg.norm(np.diff(np.column_stack((xs, ys, zs)), axis=0), axis=1)
+    v = ds / dt
+    dv = np.abs(np.diff(v))
+    acc = np.diff(v) / dt
+    jerk = np.abs(np.diff(acc)) / dt
+    # Previously stepped by ~1.54 mm/s (~384 mm/s^2); now strictly <= 20 mm/s^2 (<= 0.08 mm/s per frame).
+    assert float(np.max(dv)) <= 0.082
+    assert float(np.max(np.abs(acc))) <= 20.5
+    assert float(np.max(jerk)) < 500.0
+    assert float(np.min(v[550:-550])) == pytest.approx(3.5, abs=0.05)
+    assert float(np.max(v[550:-550])) == pytest.approx(10.0, abs=0.05)
+    # Unit arc-length E remains exact.
+    de = np.diff(es)
+    valid = ds > 1e-6
+    np.testing.assert_allclose(de[valid] / ds[valid], 1.0, atol=2e-4)
+
+    # 2. Explicit tangential accel, normal accel, and jerk limits (T12/T13).
+    # Note: float64 sampler trajectory obeys the exact configured kinematic limits;
+    # when exported to float32 NPZ, quantization at dt=4ms adds ~0.2-0.5 mm/s^2
+    # discrete differentiation noise, so float64 checks below enforce tight bounds.
+    sd_kin = CornerSpeedSlowdownConfig(
+        enabled=True,
+        min_speed_ratio=0.80,  # would allow 8 mm/s on its own
+        max_tangential_accel_mm_s2=12.0,
+        max_tangential_decel_mm_s2=12.0,
+        max_normal_accel_mm_s2=8.75,  # on R=3.5 mm -> sqrt(8.75 * 3.5) = 5.534 mm/s
+        max_jerk_mm_s3=120.0,
+    )
+    cols_k = sample_global_curve_columns(
+        curve, dt=dt, target_velocity=10.0, t_acc=2.0, t_dec=2.0, corner_speed_slowdown=sd_kin
+    )
+    assert cols_k is not None
+    ds_k = np.linalg.norm(np.diff(np.column_stack(cols_k[:3]), axis=0), axis=1)
+    v_k = ds_k / dt
+    acc_k = np.diff(v_k) / dt
+    jerk_k = np.abs(np.diff(acc_k)) / dt
+    assert float(np.max(np.abs(acc_k))) <= 12.5
+    assert float(np.min(v_k[550:-550])) == pytest.approx(math.sqrt(8.75 * 3.5), abs=0.15)
+    assert float(np.max(jerk_k)) <= 135.0
+    assert float(np.max(jerk_k)) < 0.35 * float(np.max(jerk))
+
+    # 3. T14: Simultaneous outer-arc compensation + corner slowdown keeps corner_ramp_s active and smooth.
+    comp_cfg = FiberCornerCompensationConfig(enabled=True, effective_half_width_mm=0.5)
+    cols_both = sample_global_curve_columns(
+        curve,
+        dt=dt,
+        target_velocity=10.0,
+        t_acc=2.0,
+        t_dec=2.0,
+        fiber_corner_compensation=comp_cfg,
+        corner_speed_slowdown=sd,
+    )
+    assert cols_both is not None
+    ds_b = np.linalg.norm(np.diff(np.column_stack(cols_both[:3]), axis=0), axis=1)
+    v_b = ds_b / dt
+    acc_b = np.diff(v_b) / dt
+    assert float(np.max(np.abs(acc_b))) <= 20.5
+    assert float(np.min(v_b[550:-550])) == pytest.approx(3.5, abs=0.05)
+    assert float(cols_both[6][-1]) > float(cols[6][-1]) + 1.0
+    # Dual-enable duration must never be shorter than slowdown-only duration.
+    assert len(cols_both[0]) >= len(cols[0])
+
+    # 4. B-spline path also maintains C0-continuous speed and columns/iter bit-equivalence.
+    planner = GlobalSplinePlanner()
+    sp_curve = planner.fit_global_curve(
+        _moves_from_points(pts),
+        corner_angle_deg=45.0,
+        corner_retreat_ratio=0.65,
+        density=4,
+        degree=3,
+        preserve_source_e=True,
+    )
+    assert sp_curve is not None and sp_curve.cmd == "SPLINE"
+    sp_cols = sample_global_curve_columns(
+        sp_curve, dt=dt, target_velocity=10.0, t_acc=2.0, t_dec=2.0, corner_speed_slowdown=sd
+    )
+    sp_iters = sample_global_curve(
+        sp_curve, dt=dt, target_velocity=10.0, t_acc=2.0, t_dec=2.0, corner_speed_slowdown=sd
+    )
+    assert sp_cols is not None
+    assert len(sp_iters) == len(sp_cols[0])
+    np.testing.assert_allclose(sp_cols[0], [p.pos.x for p in sp_iters], atol=1e-9)
+    np.testing.assert_allclose(sp_cols[6], [p.e for p in sp_iters], atol=1e-9)
+    sp_ds = np.linalg.norm(np.diff(np.column_stack(sp_cols[:3]), axis=0), axis=1)
+    sp_acc = np.diff(sp_ds / dt) / dt
+    assert float(np.max(np.abs(sp_acc))) <= 21.0
+
+
+
+def test_3d_spatial_curvature_bounds_normal_acceleration_on_steep_surface_bend():
+    """Stage 4: Pure out-of-plane surface normal bending is bounded by max_normal_accel_mm_s2
+    using full 3D spatial curvature while geodesic-only corner slowdown ignores pure normal slopes."""
+    r_mm = 5.0
+    angles = np.linspace(-math.pi / 3.0, math.pi / 3.0, 81)
+    arc = []
+    x_center = 25.0 + r_mm * math.sin(math.pi / 3.0)
+    z_center = -r_mm * math.cos(math.pi / 3.0)
+    for theta in angles:
+        x = x_center + r_mm * math.sin(theta)
+        z = z_center + r_mm * math.cos(theta)
+        b_deg = math.degrees(theta)
+        arc.append((x, 0.0, z, 0.0, b_deg, 0.0))
+    # C1-tangent entry and exit leads in the XZ normal plane (zero geodesic turn everywhere).
+    x_start_arc, _, z_start_arc, _, b_start, _ = arc[0]
+    tx0, tz0 = math.cos(-math.pi / 3.0), -math.sin(-math.pi / 3.0)
+    lead1 = [
+        (x_start_arc - s * tx0, 0.0, z_start_arc - s * tz0, 0.0, b_start, 0.0)
+        for s in np.linspace(25.0, 0.0, 51)[:-1]
+    ]
+    x_end_arc, _, z_end_arc, _, b_end, _ = arc[-1]
+    tx1, tz1 = math.cos(math.pi / 3.0), -math.sin(math.pi / 3.0)
+    lead2 = [
+        (x_end_arc + s * tx1, 0.0, z_end_arc + s * tz1, 0.0, b_end, 0.0)
+        for s in np.linspace(0.0, 25.0, 51)[1:]
+    ]
+    pts = [Position(*row) for row in (lead1 + arc + lead2)]
+    curve = _polyline_curve(pts, e_per_mm=1.0)
+    dt = 0.004
+
+    # Without max_normal_accel_mm_s2, geodesic-only slowdown ignores pure normal-plane bending.
+    sd_geo_only = CornerSpeedSlowdownConfig(enabled=True, min_speed_ratio=0.35)
+    cols_geo = sample_global_curve_columns(
+        curve, dt=dt, target_velocity=15.0, t_acc=0.3, t_dec=0.3, corner_speed_slowdown=sd_geo_only
+    )
+    assert cols_geo is not None
+    v_geo = np.linalg.norm(np.diff(np.column_stack(cols_geo[:3]), axis=0), axis=1) / dt
+    assert float(np.min(v_geo[150:-150])) > 14.0
+
+    # With max_normal_accel_mm_s2=10.0 on R=5.0 mm -> v_cap = sqrt(10 * 5) = 7.071 mm/s.
+    sd_3d = CornerSpeedSlowdownConfig(
+        enabled=True,
+        min_speed_ratio=0.90,
+        max_normal_accel_mm_s2=10.0,
+        max_tangential_accel_mm_s2=30.0,
+        max_tangential_decel_mm_s2=30.0,
+    )
+    cols_3d = sample_global_curve_columns(
+        curve, dt=dt, target_velocity=15.0, t_acc=0.3, t_dec=0.3, corner_speed_slowdown=sd_3d
+    )
+    assert cols_3d is not None
+    v_3d = np.linalg.norm(np.diff(np.column_stack(cols_3d[:3]), axis=0), axis=1) / dt
+    assert float(np.min(v_3d[150:-150])) == pytest.approx(math.sqrt(10.0 * r_mm), abs=0.4)
+    assert float(np.min(v_3d[150:-150])) < 7.6

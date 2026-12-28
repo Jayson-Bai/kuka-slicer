@@ -2314,11 +2314,16 @@ def _build_conformal_design_preview_payload(
     """Build a main-UI-compatible 3D/2D preview payload directly from designer params."""
     from .conformal_lattice.contracts import load_conformal_lattice_spec
     from .conformal_lattice.continuous_course import (
+        DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM,
         DEFAULT_RESIN_STAGGERED_SEAM_OFFSET_MM,
         build_continuous_course_plan,
+        build_fiber_smoothed_course_plan,
         build_resin_staggered_course_xy,
+        compute_3d_fiber_curvature_diagnostics,
+        resolve_fiber_corner_smoothing_params,
         subdivide_polyline_xy,
     )
+    from .conformal_lattice.fiber_params import resolve_conformal_fiber_process_params
     from .conformal_lattice.material_estimate import (
         _fiber_interface_indices,
         _layer_schedule,
@@ -2345,16 +2350,79 @@ def _build_conformal_design_preview_payload(
     seam_offset_mm = float(
         spec.lattice.get("resin_staggered_seam_offset_mm", DEFAULT_RESIN_STAGGERED_SEAM_OFFSET_MM)
     )
+    fiber_corner_smoothing = bool(spec.lattice.get("fiber_corner_smoothing_enabled", False))
     courses_xy = [
         subdivide_polyline_xy(xy, max_seg) if is_curved else np.asarray(xy, dtype=np.float64)
         for xy in plan.paths_xy
     ]
+    resolved_fiber = resolve_conformal_fiber_process_params(
+        spec,
+        core_params=core,
+        runtime_params=params,
+    )
+    fiber_h_mm = float(resolved_fiber.fiber_layer_height_mm) if fiber_enabled else 0.0
+    fiber_dep_w_mm = float(resolved_fiber.fiber_deposited_width_mm)
+    fiber_diam_mm = float(resolved_fiber.fiber_filament_diameter_mm)
+    smoothed_fiber_plan = None
+    if fiber_enabled and fiber_indices and fiber_corner_smoothing:
+        resolved_sm = resolve_fiber_corner_smoothing_params(
+            spec,
+            fiber_deposited_width_mm=fiber_dep_w_mm,
+        )
+        smoothed_fiber_plan = build_fiber_smoothed_course_plan(
+            plan,
+            horizontal_outward_offset_mm=float(resolved_sm["horizontal_outward_offset_mm"]),
+            diagonal_outward_offset_mm=float(resolved_sm["diagonal_outward_offset_mm"]),
+            corner_radius_mm=float(resolved_sm["corner_radius_mm"]),
+            min_bending_radius_mm=float(resolved_sm["min_bending_radius_mm"]),
+            fiber_deposited_width_mm=float(resolved_sm["fiber_deposited_width_mm"]),
+            fiber_pair_clearance_mm=float(resolved_sm["fiber_pair_clearance_mm"]),
+            nominal_tow_width_mm=float(resolved_sm["nominal_tow_width_mm"]),
+            resin_staggered_seam_enabled=bool(resolved_sm["resin_staggered_seam_enabled"]),
+            resin_staggered_seam_offset_mm=float(resolved_sm["resin_staggered_seam_offset_mm"]),
+            part_size_mm=resolved_sm["part_size_mm"],  # type: ignore[arg-type]
+            outer_contour_width_mm=float(resolved_sm["outer_contour_width_mm"]),
+        )
+        fiber_courses_xy = [
+            subdivide_polyline_xy(xy, max_seg) if is_curved else np.asarray(xy, dtype=np.float64)
+            for xy in smoothed_fiber_plan.paths_xy
+        ]
+        fiber_diag_courses_xy = [
+            subdivide_polyline_xy(xy, DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM)
+            if is_curved
+            else np.asarray(xy, dtype=np.float64)
+            for xy in smoothed_fiber_plan.paths_xy
+        ]
+    else:
+        fiber_courses_xy = courses_xy
+        fiber_diag_courses_xy = courses_xy
 
     def _lift_xyz(xy: np.ndarray, a_val: float, bz_val: float) -> list[list[float]]:
         h = np.asarray(surface.height(xy[:, 0], xy[:, 1]), dtype=np.float64)
         z = bz_val + a_val * (h - surface.z_reference_mm)
         return np.column_stack((xy[:, 0], xy[:, 1], z)).tolist()
 
+    def _lift_fiber_xyz_and_normals(
+        xy: np.ndarray, a_val: float, bz_val: float
+    ) -> tuple[np.ndarray, np.ndarray]:
+        h = np.asarray(surface.height(xy[:, 0], xy[:, 1]), dtype=np.float64)
+        xyz_base = np.column_stack((xy[:, 0], xy[:, 1], bz_val + a_val * (h - surface.z_reference_mm)))
+        if abs(a_val) <= 1e-12:
+            normals = np.zeros_like(xyz_base)
+            normals[:, 2] = 1.0
+        else:
+            gx, gy = surface.gradient(xy[:, 0], xy[:, 1])
+            normals = np.column_stack(
+                (
+                    -a_val * np.asarray(gx, dtype=np.float64),
+                    -a_val * np.asarray(gy, dtype=np.float64),
+                    np.ones(len(xy), dtype=np.float64),
+                )
+            )
+            normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+        return xyz_base, normals
+
+    embedded_fiber_layers_for_diag: list[list[tuple[np.ndarray, np.ndarray]]] = []
     layers: list[dict[str, object]] = []
     min_z = float("inf")
     max_z = float("-inf")
@@ -2375,15 +2443,19 @@ def _build_conformal_design_preview_payload(
             ]
             for xy in resin_layer_xy:
                 resin_paths.append({"role": "infill", "points": _lift_xyz(xy, a_val, bz_val)})
-            if has_fiber:
-                for xy in courses_xy:
-                    fiber_paths.append(_lift_xyz(xy, a_val, bz_val))
         else:
             for xy in courses_xy:
-                pts_xyz = _lift_xyz(xy, a_val, bz_val)
-                resin_paths.append({"role": "infill", "points": pts_xyz})
-                if has_fiber:
-                    fiber_paths.append(pts_xyz)
+                resin_paths.append({"role": "infill", "points": _lift_xyz(xy, a_val, bz_val)})
+        if has_fiber:
+            for xy in fiber_courses_xy:
+                xyz_base, normals = _lift_fiber_xyz_and_normals(xy, a_val, bz_val)
+                xyz_lifted = xyz_base + fiber_h_mm * normals if abs(fiber_h_mm) > 1e-12 else xyz_base
+                fiber_paths.append(xyz_lifted.tolist())
+            if smoothed_fiber_plan is not None:
+                layer_diag_pairs: list[tuple[np.ndarray, np.ndarray]] = []
+                for xy_diag in fiber_diag_courses_xy:
+                    layer_diag_pairs.append(_lift_fiber_xyz_and_normals(xy_diag, a_val, bz_val))
+                embedded_fiber_layers_for_diag.append(layer_diag_pairs)
         layer_resin_min_z = float("inf")
         layer_resin_max_z = float("-inf")
         for rp in resin_paths:
@@ -2472,7 +2544,13 @@ def _build_conformal_design_preview_payload(
             "lines_by_layer": lines_by_layer,
         }
 
-    estimate = estimate_material(config, fiber_enabled=fiber_enabled, core_params=core)
+    estimate = estimate_material(
+        config,
+        fiber_enabled=fiber_enabled,
+        core_params=core,
+        fiber_line_width_mm=fiber_dep_w_mm,
+        fiber_filament_diameter_mm=fiber_diam_mm,
+    )
     material_usage = {
         "source": "estimate",
         "basis": estimate.get("basis", "dynamic_local_layer_thickness_and_fiber_deduction_v2"),
@@ -2510,7 +2588,7 @@ def _build_conformal_design_preview_payload(
         "line_widths": {
             "resin": float(spec.manufacturing.get("nominal_bead_width_mm", 2.0)),
             "resin_nominal": float(spec.manufacturing.get("nominal_bead_width_mm", 2.0)),
-            "fiber": DEFAULT_FIBER_LINE_WIDTH_MM,
+            "fiber": fiber_dep_w_mm,
         },
         "preview_source": "conformal_design_live_preview",
         "bending_fixture_overlay": bending_fixture_overlay,
@@ -2535,6 +2613,21 @@ def _build_conformal_design_preview_payload(
             "actual_outer_frame_overlap_mm": float(plan.actual_outer_frame_overlap_mm),
             "resin_staggered_seam_enabled": bool(staggered_resin),
             "resin_staggered_seam_offset_mm": float(seam_offset_mm) if staggered_resin else 0.0,
+            "resolved_fiber_process_params": resolved_fiber.to_report_dict(),
+            "fiber_corner_smoothing_enabled": bool(fiber_corner_smoothing and fiber_enabled and bool(fiber_indices)),
+            "fiber_corner_smoothing": (
+                {
+                    **smoothed_fiber_plan.to_report_dict(),
+                    "spatial_curvature_diagnostics": compute_3d_fiber_curvature_diagnostics(
+                        embedded_fiber_layers_for_diag,
+                        fiber_layer_height_mm=fiber_h_mm,
+                        min_xy_radius_mm=float(smoothed_fiber_plan.min_applied_radius_mm),
+                        min_bending_radius_mm=float(smoothed_fiber_plan.min_bending_radius_mm),
+                    ),
+                }
+                if smoothed_fiber_plan is not None
+                else None
+            ),
             "length_mm": length_mm,
             "width_mm": width_mm,
             "final_height_mm": float(spec.part["final_height_mm"]),
@@ -2585,9 +2678,27 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
 
                 params = parse_qs(parsed.query)
                 config = conformal_lattice_config_payload(params)
+                parsed_core = None
+                if any(k.startswith("core_") for k in params):
+                    _ensure_offline_planner_import_paths()
+                    process_params_mod = importlib.import_module("external_npz_preprocessor.process_params")
+                    parsed_core = _parse_core_process_params(params, process_params_mod)
+                fiber_line_width_mm = (
+                    _optional_float_param(params, "conformal_fiber_line_width_mm")
+                    if "conformal_fiber_line_width_mm" in params
+                    else None
+                )
+                fiber_filament_diameter_mm = (
+                    _optional_float_param(params, "conformal_fiber_filament_diameter_mm")
+                    if "conformal_fiber_filament_diameter_mm" in params
+                    else None
+                )
                 result = estimate_material(
                     config,
                     fiber_enabled=_query_bool(params, "material_fiber_enabled", True),
+                    core_params=parsed_core,
+                    fiber_line_width_mm=fiber_line_width_mm,
+                    fiber_filament_diameter_mm=fiber_filament_diameter_mm,
                 )
             except (ValueError, TypeError, RuntimeError, OSError) as exc:
                 self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
@@ -4745,6 +4856,16 @@ def _parse_core_process_params(
             params,
             "core_fiber_corner_cap_extrusion_rate",
             fiber_defaults.corner_cap_extrusion_rate,
+        ),
+        corner_slowdown_enabled=_bool_param(
+            params,
+            "core_fiber_corner_slowdown",
+            fiber_defaults.corner_slowdown_enabled,
+        ),
+        corner_min_speed_ratio=_float_param(
+            params,
+            "core_fiber_corner_min_speed_ratio",
+            fiber_defaults.corner_min_speed_ratio,
         ),
         lead_in_enabled=_bool_param(
             params,
@@ -11341,6 +11462,13 @@ def _index_html() -> str:
               </div>
             </div>
             <div class="coreParameterSubgroup">
+              <h5 title="在平面与曲面 XY 拐角按切平面曲率自动前瞻平滑降速并保持单位弧长送丝守恒，防止纤维拐角拉直悬空；可与下方外圈补偿叠加。">拐角曲率降速</h5>
+              <div class="prusaSettingsGrid">
+                <div class="fieldGroup compactOptions"><label class="checkboxLabel" for="coreFiberCornerSlowdown" title="在连续纤维路径拐角按切平面曲率自动平滑降速（默认开启），不改变单位弧长送丝。"><input id="coreFiberCornerSlowdown" type="checkbox" checked> 纤维拐角降速</label></div>
+                <div class="fieldGroup"><label for="coreFiberCornerMinSpeedRatio" title="纤维拐角处按曲率自动平滑降速的最低速度比例（默认 0.35，即 10 mm/s 弯道降至 3.5 mm/s）。">纤维拐角速比</label><input id="coreFiberCornerMinSpeedRatio" type="number" min="0.1" max="1" step="0.05" value="0.35"></div>
+              </div>
+            </div>
+            <div class="coreParameterSubgroup">
               <h5 title="仅在弯曲半径小于直道判定半径的拐角平滑提升至外圈弧长挤出，直线/近似直线保持原挤出倍率。">拐角外圈挤出补偿</h5>
               <div class="prusaSettingsGrid">
                 <div class="fieldGroup compactOptions"><label class="checkboxLabel" for="coreFiberCornerOuterArcCompensation"><input id="coreFiberCornerOuterArcCompensation" type="checkbox"> 启用拐角外圈补偿</label></div>
@@ -11551,6 +11679,25 @@ def _index_html() -> str:
                 </div>
               </div>
               <div id="hcStaggeredSeamHint" class="honeycombDesignSummary"></div>
+              <div class="fieldGroup honeycombCheckPill isActive" id="fiberCornerSmoothingPill">
+                <label for="fiber_corner_smoothing_enabled" class="tooltipLabel checkboxLabel" data-tooltip="方案 A v2（默认启用）：按 1.5 mm 压扁纤维真实带宽解耦水平/斜壁外偏并在外偏骨架拐角生成方向无关相切圆弧（全线零 S 弯），保证双壁零重叠、完整带宽全支撑及最小弯曲半径安全，同时 Core 侧走保形采样。"><input id="fiber_corner_smoothing_enabled" type="checkbox" checked> 启用纤维拐角外偏圆弧平滑（防悬空）</label>
+              </div>
+              <div id="fiberCornerSmoothingSettings" class="honeycombBrimInline">
+                <div class="fieldGroup">
+                  <label for="fiber_corner_horizontal_outward_offset_mm" class="tooltipLabel" data-tooltip="水平双壁纤维向拐角外侧的偏移量（mm），默认 0.10 mm；按 1.50 mm 压扁带宽 + 0.10 mm 制造间隙自动限幅，确保双壁纤维零重叠。">水平外偏 mm</label>
+                  <input id="fiber_corner_horizontal_outward_offset_mm" type="number" min="0" max="0.65" step="0.05" value="0.10">
+                </div>
+                <div class="fieldGroup">
+                  <label for="fiber_corner_diagonal_outward_offset_mm" class="tooltipLabel" data-tooltip="斜壁单壁纤维向拐角外侧的旋转偏移量（mm），默认 0.25 mm；不受双壁间距制约，可独立外推圆弧并保持完整 1.5 mm 纤维带全支撑。">斜壁外偏 mm</label>
+                  <input id="fiber_corner_diagonal_outward_offset_mm" type="number" min="0" max="0.65" step="0.05" value="0.25">
+                </div>
+                <div class="fieldGroup">
+                  <label for="fiber_corner_radius_mm" class="tooltipLabel" data-tooltip="在外偏骨架拐角处拟合的目标相切圆弧半径 R（mm），默认 3.00 mm（最小弯曲半径硬下限 1.00 mm > 半带宽 0.75 mm）；遇到短边时采用方向无关对称二次规划联合分配。">圆弧半径 mm</label>
+                  <input id="fiber_corner_radius_mm" type="number" min="1.0" max="8.0" step="0.25" value="3.00">
+                </div>
+                <input id="fiber_corner_outward_offset_mm" type="hidden" value="0.10">
+              </div>
+              <div id="hcFiberCornerHint" class="honeycombDesignSummary"></div>
             </div>
             <div hidden aria-hidden="true">
               <input id="wall_width_mm" value="2">
@@ -12168,7 +12315,8 @@ def _index_html() -> str:
         'coreFiberStartAccel',
         'coreFiberCornerEffectiveHalfWidth', 'coreFiberCornerStraightRadius',
         'coreFiberCornerFullRadius', 'coreFiberCornerMaxExtrusionScale',
-        'coreFiberCornerCurvatureWindow', 'coreFiberLeadInDistance', 'coreFiberLeadInFeed', 'coreTravelFeed',
+        'coreFiberCornerCurvatureWindow', 'coreFiberCornerMinSpeedRatio',
+        'coreFiberLeadInDistance', 'coreFiberLeadInFeed', 'coreTravelFeed',
         'coreFirstLayerTravelFeed', 'corePrimeSettle', 'coreDefaultA',
         'coreDefaultB', 'coreDefaultC', 'coreBuildPlateX', 'coreBuildPlateY',
         'corePartPositionX', 'corePartPositionY',
@@ -12193,6 +12341,7 @@ def _index_html() -> str:
         ['coreCutAbsoluteE', 'core_external_npz_cut_absolute_e'],
         ['coreFiberCornerOuterArcCompensation', 'core_fiber_corner_outer_arc_compensation'],
         ['coreFiberCornerCapExtrusionRate', 'core_fiber_corner_cap_extrusion_rate'],
+        ['coreFiberCornerSlowdown', 'core_fiber_corner_slowdown'],
         ['coreFiberLeadInEnabled', 'core_fiber_lead_in_enabled'],
         ['coreResinPvaCornerSlowdown', 'core_resin_pva_corner_slowdown']
       ]) {{
@@ -12553,6 +12702,7 @@ def _index_html() -> str:
       ['coreFiberCornerFullRadius', 'core_fiber_corner_full_radius', 'fiber', 'corner_full_radius_mm'],
       ['coreFiberCornerMaxExtrusionScale', 'core_fiber_corner_max_extrusion_scale', 'fiber', 'corner_max_extrusion_scale'],
       ['coreFiberCornerCurvatureWindow', 'core_fiber_corner_curvature_window', 'fiber', 'corner_curvature_window_mm'],
+      ['coreFiberCornerMinSpeedRatio', 'core_fiber_corner_min_speed_ratio', 'fiber', 'corner_min_speed_ratio'],
       ['coreFiberLeadInDistance', 'core_fiber_lead_in_distance', 'fiber', 'lead_in_distance_mm'],
       ['coreFiberLeadInFeed', 'core_fiber_lead_in_feed', 'fiber', 'lead_in_feed_mm_s'],
       ['coreTravelFeed', 'core_travel_feed', 'root', 'travel_feed_mm_s'],
@@ -12594,6 +12744,7 @@ def _index_html() -> str:
       ['coreCutAbsoluteE', 'core_external_npz_cut_absolute_e', 'export', 'external_npz_cut_absolute_e'],
       ['coreFiberCornerOuterArcCompensation', 'core_fiber_corner_outer_arc_compensation', 'fiber', 'corner_outer_arc_compensation_enabled'],
       ['coreFiberCornerCapExtrusionRate', 'core_fiber_corner_cap_extrusion_rate', 'fiber', 'corner_cap_extrusion_rate'],
+      ['coreFiberCornerSlowdown', 'core_fiber_corner_slowdown', 'fiber', 'corner_slowdown_enabled'],
       ['coreFiberLeadInEnabled', 'core_fiber_lead_in_enabled', 'fiber', 'lead_in_enabled'],
       ['coreResinPvaCornerSlowdown', 'core_resin_pva_corner_slowdown', 'resin', 'pva_corner_slowdown_enabled']
     ];
@@ -12743,6 +12894,9 @@ def _index_html() -> str:
       }}, 120);
     }}
     function installSettingsPersistence() {{
+      const coreIds = new Set([
+        ...coreNumberSettings.map(([id]) => id), ...coreBooleanSettings.map(([id]) => id),
+      ]);
       const ids = [
         ...coreNumberSettings.map(([id]) => id), ...coreBooleanSettings.map(([id]) => id),
         ...prusaNumberSettings.map(([id]) => id), ...prusaBooleanSettings.map(([id]) => id),
@@ -12750,7 +12904,16 @@ def _index_html() -> str:
       ];
       for (const id of ids) {{
         const input = document.getElementById(id);
-        if (input) {{ input.addEventListener('input', scheduleSettingsSave); input.addEventListener('change', scheduleSettingsSave); }}
+        if (input) {{
+          const onChange = () => {{
+            scheduleSettingsSave();
+            if (coreIds.has(id) && typeof scheduleHoneycombEstimate === 'function') {{
+              scheduleHoneycombEstimate();
+            }}
+          }};
+          input.addEventListener('input', onChange);
+          input.addEventListener('change', onChange);
+        }}
       }}
     }}
     function magnitudeStepForValue(value) {{
@@ -13428,7 +13591,8 @@ def _index_html() -> str:
          'coreFiberStartAccel',
          'coreFiberCornerEffectiveHalfWidth', 'coreFiberCornerStraightRadius',
          'coreFiberCornerFullRadius', 'coreFiberCornerMaxExtrusionScale',
-         'coreFiberCornerCurvatureWindow', 'coreFiberLeadInDistance', 'coreFiberLeadInFeed', 'coreTravelFeed',
+         'coreFiberCornerCurvatureWindow', 'coreFiberCornerMinSpeedRatio',
+         'coreFiberLeadInDistance', 'coreFiberLeadInFeed', 'coreTravelFeed',
          'coreFirstLayerTravelFeed', 'corePrimeSettle', 'coreDefaultA',
          'coreDefaultB', 'coreDefaultC', 'coreBuildPlateX', 'coreBuildPlateY',
          'corePartPositionX', 'corePartPositionY',
@@ -13453,6 +13617,7 @@ def _index_html() -> str:
          ['coreCutAbsoluteE', 'core_external_npz_cut_absolute_e'],
          ['coreFiberCornerOuterArcCompensation', 'core_fiber_corner_outer_arc_compensation'],
          ['coreFiberCornerCapExtrusionRate', 'core_fiber_corner_cap_extrusion_rate'],
+         ['coreFiberCornerSlowdown', 'core_fiber_corner_slowdown'],
          ['coreFiberLeadInEnabled', 'core_fiber_lead_in_enabled'],
          ['coreResinPvaCornerSlowdown', 'core_resin_pva_corner_slowdown']
        ]) {{
@@ -15779,6 +15944,7 @@ def _index_html() -> str:
       'base_cell_size_mm', 'continuous_course_phase', 'bending_span_preview_mm',
       'double_wall_overlap_enabled', 'double_wall_overlap_mm', 'outer_frame_overlap_mm', 'outer_frame_overlap_auto_fit',
       'resin_staggered_seam_enabled', 'resin_staggered_seam_offset_mm',
+      'fiber_corner_smoothing_enabled', 'fiber_corner_horizontal_outward_offset_mm', 'fiber_corner_diagonal_outward_offset_mm', 'fiber_corner_outward_offset_mm', 'fiber_corner_radius_mm',
       'planar_part_enabled', 'curvature_x_enabled', 'curvature_y_enabled', 'surface_parameter_mode',
       'amplitude_mm', 'z_reference_mm', 'wave_count_x', 'wave_count_y',
       'wavelength_x_mm', 'wavelength_y_mm', 'phase_x_pi', 'phase_y_pi',
@@ -15795,6 +15961,7 @@ def _index_html() -> str:
       double_wall_overlap_enabled: true, double_wall_overlap_mm: '0.20',
       outer_frame_overlap_mm: '1.00', outer_frame_overlap_auto_fit: true,
       resin_staggered_seam_enabled: true, resin_staggered_seam_offset_mm: '0.50',
+      fiber_corner_smoothing_enabled: true, fiber_corner_horizontal_outward_offset_mm: '0.10', fiber_corner_diagonal_outward_offset_mm: '0.25', fiber_corner_outward_offset_mm: '0.10', fiber_corner_radius_mm: '3.00',
       planar_part_enabled: false, curvature_x_enabled: true, curvature_y_enabled: true,
       surface_parameter_mode: 'tensile_centered_wave_count',
       amplitude_mm: '1.5', z_reference_mm: '0', wave_count_x: '2.5', wave_count_y: '0.5',
@@ -15985,6 +16152,54 @@ def _index_html() -> str:
           }}
         }}
       }}
+      const fiberSmoothEnabled = Boolean(document.getElementById('fiber_corner_smoothing_enabled')?.checked);
+      const fiberSmoothPill = document.getElementById('fiberCornerSmoothingPill');
+      const fiberSmoothBox = document.getElementById('fiberCornerSmoothingSettings');
+      const fiberSmoothHint = document.getElementById('hcFiberCornerHint');
+      const hOffEl = document.getElementById('fiber_corner_horizontal_outward_offset_mm');
+      const dOffEl = document.getElementById('fiber_corner_diagonal_outward_offset_mm');
+      const legacyOffEl = document.getElementById('fiber_corner_outward_offset_mm');
+      if (legacyOffEl && hOffEl) legacyOffEl.value = hOffEl.value;
+      if (fiberSmoothPill) fiberSmoothPill.classList.toggle('isActive', fiberSmoothEnabled);
+      if (fiberSmoothBox) fiberSmoothBox.hidden = !fiberSmoothEnabled;
+      if (fiberSmoothHint) {{
+        const coreSlowdownOn = Boolean(document.getElementById('coreFiberCornerSlowdown')?.checked);
+        const coreOuterCompOn = Boolean(document.getElementById('coreFiberCornerOuterArcCompensation')?.checked);
+        const statusParts = [
+          `外偏圆弧平滑：${{fiberSmoothEnabled ? '开启' : '关闭'}}`,
+          `Core 几何保形：${{fiberSmoothEnabled ? '开启' : '关闭'}}`,
+          `Core 曲率降速：${{coreSlowdownOn ? '开启' : '关闭'}}`,
+          `外圈送丝补偿：${{coreOuterCompOn ? '开启' : '关闭'}}`,
+        ].join('｜');
+        fiberSmoothHint.hidden = false;
+        if (fiberSmoothEnabled) {{
+          const reqH = Number(hOffEl?.value);
+          const reqD = Number(dOffEl?.value);
+          const reqRad = Number(document.getElementById('fiber_corner_radius_mm')?.value);
+          const dwOvNow = overlapEnabled ? Number(document.getElementById('double_wall_overlap_mm')?.value) : 0;
+          const pitchW = Number.isFinite(dwOvNow) ? (2.0 - dwOvNow) : 2.0;
+          const resolvedFiberMeta = window.__hcResolvedFiberParams || null;
+          const fiberW = Number.isFinite(Number(resolvedFiberMeta?.fiber_deposited_width_mm))
+            ? Number(resolvedFiberMeta.fiber_deposited_width_mm)
+            : 1.50;
+          const pairClr = Number.isFinite(Number(resolvedFiberMeta?.fiber_pair_clearance_mm))
+            ? Number(resolvedFiberMeta.fiber_pair_clearance_mm)
+            : 0.10;
+          const pairMinTarget = fiberW + pairClr;
+          if (Number.isFinite(reqH) && reqH >= 0 && reqH <= 0.65 && Number.isFinite(reqD) && reqD >= 0 && reqD <= 0.65 && Number.isFinite(reqRad) && reqRad >= 1.0 && reqRad <= 8.0) {{
+            const hHoriz = Math.min(reqH, Math.max(0, 0.5 * (pitchW - pairMinTarget)), 0.65);
+            const pairSpacing = Math.max(0, pitchW - 2.0 * hHoriz);
+            const gapNote = pairSpacing >= fiberW - 1e-6
+              ? `净间隙 +${{(pairSpacing - fiberW).toFixed(2)}} mm`
+              : `重叠 ${{(fiberW - pairSpacing).toFixed(2)}} mm`;
+            fiberSmoothHint.textContent = `${{statusParts}} · 水平 ${{hHoriz.toFixed(2)}} / 斜壁 ${{reqD.toFixed(2)}} mm（双壁中心距 ${{pairSpacing.toFixed(2)}} mm，相对 ${{fiberW.toFixed(2)}} mm 纤维带宽 ${{gapNote}}）· R=${{reqRad.toFixed(2)}} mm。`;
+          }} else {{
+            fiberSmoothHint.textContent = `${{statusParts}} · 水平/斜壁外偏需在 0–0.65 mm、圆弧半径需在 1.0–8.0 mm 范围内。`;
+          }}
+        }} else {{
+          fiberSmoothHint.textContent = statusParts;
+        }}
+      }}
       const outerAutoFitEl = document.getElementById('outer_frame_overlap_auto_fit');
       const outerOverlapInput = document.getElementById('outer_frame_overlap_mm');
       if (overlapPill) overlapPill.classList.toggle('isActive', overlapEnabled);
@@ -16070,9 +16285,18 @@ def _index_html() -> str:
         }}).catch(() => {{}});
       }}, 260);
     }}
+    function appendCurrentCoreParamsToQuery(searchParams) {{
+      if (typeof collectPersistentSettings !== 'function') return;
+      const core = collectPersistentSettings().core || {{}};
+      for (const [k, v] of Object.entries(core)) {{
+        if (v === '' || v === null || v === undefined) continue;
+        searchParams.set(k, typeof v === 'boolean' ? (v ? 'true' : 'false') : String(v));
+      }}
+    }}
     async function validateInitialHoneycombState() {{
       const params = new URLSearchParams(collectHoneycombDesignerParams());
       params.set('material_fiber_enabled', conformalFiberEnabled.checked ? 'true' : 'false');
+      appendCurrentCoreParamsToQuery(params);
       const bar = document.getElementById('hcMaterialEstimateBar');
       try {{
         const res = await fetch('/api/material-estimate?' + params.toString());
@@ -16123,6 +16347,7 @@ def _index_html() -> str:
         const bar = document.getElementById('hcMaterialEstimateBar');
         const params = new URLSearchParams(collectHoneycombDesignerParams());
         params.set('material_fiber_enabled', conformalFiberEnabled.checked ? 'true' : 'false');
+        appendCurrentCoreParamsToQuery(params);
         try {{
           const res = await fetch('/api/material-estimate?' + params.toString());
           const data = await res.json();
@@ -16191,7 +16416,27 @@ def _index_html() -> str:
         const seamSummary = data.summary?.resin_staggered_seam_enabled
           ? `｜3B 奇偶错缝 ±${{Number(data.summary.resin_staggered_seam_offset_mm || 0).toFixed(2)}} mm`
           : '';
-        statusEl.textContent = '已更新主预览窗格：' + honeycombDesignLabel() + overlapSummary + seamSummary + '（可直接左键旋转、滚轮缩放、切换层）。';
+        const fiberSmoothInfo = data.summary?.fiber_corner_smoothing;
+        if (data.summary?.resolved_fiber_process_params) {{
+          window.__hcResolvedFiberParams = data.summary.resolved_fiber_process_params;
+          syncHoneycombFormState();
+        }}
+        let fiberSmoothSummary = '';
+        if (data.summary?.fiber_corner_smoothing_enabled && fiberSmoothInfo) {{
+          const rMin = Number(fiberSmoothInfo.min_applied_radius_mm || 0).toFixed(2);
+          const rMax = Number(fiberSmoothInfo.max_applied_radius_mm || 0).toFixed(2);
+          const hEff = Number(fiberSmoothInfo.effective_horizontal_offset_mm || 0).toFixed(2);
+          const dEff = Number(fiberSmoothInfo.effective_diagonal_offset_mm || 0).toFixed(2);
+          const ovArea = Number(fiberSmoothInfo.fiber_pair_overlap_area_mm2 || 0).toFixed(2);
+          const edgeM = fiberSmoothInfo.min_fiber_edge_support_margin_mm;
+          const edgeTxt = edgeM === null || edgeM === undefined ? '-' : `${{Number(edgeM) >= 0 ? '+' : ''}}${{Number(edgeM).toFixed(3)}} mm`;
+          const spR = fiberSmoothInfo.spatial_curvature_diagnostics?.min_spatial_radius_mm;
+          const spTxt = spR ? `，3D Rmin=${{Number(spR).toFixed(2)}} mm` : '';
+          const warnCnt = Array.isArray(fiberSmoothInfo.constraint_warnings) ? fiberSmoothInfo.constraint_warnings.length : 0;
+          const warnTxt = warnCnt > 0 ? `，⚠ ${{warnCnt}} 项几何约束告警` : '';
+          fiberSmoothSummary = `｜纤维圆弧 R=${{rMin}}~${{rMax}} mm（水平 ${{hEff}} / 斜壁 ${{dEff}} mm，双壁重叠 ${{ovArea}} mm²，支撑边距 ${{edgeTxt}}${{spTxt}}${{warnTxt}}）`;
+        }}
+        statusEl.textContent = '已更新主预览窗格：' + honeycombDesignLabel() + overlapSummary + seamSummary + fiberSmoothSummary + '（可直接左键旋转、滚轮缩放、切换层）。';
       }} catch (err) {{
         if (seq !== hcPreviewSeq) return;
         statusEl.className = 'status error';
@@ -16229,7 +16474,7 @@ def _index_html() -> str:
         syncHoneycombControls({{ sourceId: event.target?.id || null }});
         saveHoneycombState();
         scheduleHoneycombEstimate();
-        if (['bending_span_preview_mm', 'double_wall_overlap_mm', 'outer_frame_overlap_mm', 'resin_staggered_seam_offset_mm', 'base_cell_size_mm'].includes(event.target?.id)) {{
+        if (['bending_span_preview_mm', 'double_wall_overlap_mm', 'outer_frame_overlap_mm', 'resin_staggered_seam_offset_mm', 'fiber_corner_horizontal_outward_offset_mm', 'fiber_corner_diagonal_outward_offset_mm', 'fiber_corner_outward_offset_mm', 'fiber_corner_radius_mm', 'base_cell_size_mm'].includes(event.target?.id)) {{
           scheduleLiveDesignPreviewIfActive();
         }}
       }});
@@ -16241,9 +16486,9 @@ def _index_html() -> str:
         syncHoneycombControls({{ sourceId: event.target?.id || null }});
         saveHoneycombState();
         scheduleHoneycombEstimate();
-        if (event.target?.id === 'double_wall_overlap_enabled' || event.target?.id === 'resin_staggered_seam_enabled') {{
+        if (event.target?.id === 'double_wall_overlap_enabled' || event.target?.id === 'resin_staggered_seam_enabled' || event.target?.id === 'fiber_corner_smoothing_enabled') {{
           requestConformalDesignPreview();
-        }} else if (['planar_part_enabled', 'curvature_x_enabled', 'curvature_y_enabled', 'bending_span_preview_mm', 'continuous_course_phase', 'double_wall_overlap_mm', 'outer_frame_overlap_mm', 'outer_frame_overlap_auto_fit', 'resin_staggered_seam_offset_mm'].includes(event.target?.id)) {{
+        }} else if (['planar_part_enabled', 'curvature_x_enabled', 'curvature_y_enabled', 'bending_span_preview_mm', 'continuous_course_phase', 'double_wall_overlap_mm', 'outer_frame_overlap_mm', 'outer_frame_overlap_auto_fit', 'resin_staggered_seam_offset_mm', 'fiber_corner_horizontal_outward_offset_mm', 'fiber_corner_diagonal_outward_offset_mm', 'fiber_corner_outward_offset_mm', 'fiber_corner_radius_mm'].includes(event.target?.id)) {{
           scheduleLiveDesignPreviewIfActive();
         }}
       }});
@@ -16254,6 +16499,8 @@ def _index_html() -> str:
       }});
     }}
     conformalFiberEnabled.addEventListener('change', () => scheduleHoneycombEstimate());
+    document.getElementById('coreFiberCornerSlowdown')?.addEventListener('change', () => syncHoneycombControls());
+    document.getElementById('coreFiberCornerOuterArcCompensation')?.addEventListener('change', () => syncHoneycombControls());
     document.getElementById('restoreAutomaticTransition')?.addEventListener('click', () => {{
       syncHoneycombControls({{ restoreAuto: true }});
       saveHoneycombState();

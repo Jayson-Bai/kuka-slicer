@@ -196,3 +196,22 @@ def test_fiber_corner_outer_arc_compensation_defaults_and_validation():
         )
     with pytest.raises(ValueError, match="max_extrusion_scale"):
         FiberProcessParams(corner_max_extrusion_scale=0.9)
+
+
+
+def test_fiber_corner_slowdown_kinematic_limits_passthrough():
+    fiber = FiberProcessParams(
+        corner_slowdown_enabled=True,
+        corner_min_speed_ratio=0.4,
+        corner_max_tangential_accel_mm_s2=18.0,
+        corner_max_tangential_decel_mm_s2=16.0,
+        corner_max_normal_accel_mm_s2=12.0,
+        corner_max_jerk_mm_s3=150.0,
+    )
+    cfg = fiber.corner_slowdown_config()
+    assert cfg.enabled is True
+    assert cfg.min_speed_ratio == pytest.approx(0.4)
+    assert cfg.max_tangential_accel_mm_s2 == pytest.approx(18.0)
+    assert cfg.max_tangential_decel_mm_s2 == pytest.approx(16.0)
+    assert cfg.max_normal_accel_mm_s2 == pytest.approx(12.0)
+    assert cfg.max_jerk_mm_s3 == pytest.approx(150.0)

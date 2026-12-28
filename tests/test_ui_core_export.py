@@ -48,7 +48,9 @@ def test_conformal_design_json_generates_core_output_without_source_npz_round_tr
             "part_width_mm": ["8"],
             "part_height_mm": ["1"],
             "layer_height_mm": ["0.5"],
-            "amplitude_mm": ["0.15"],
+            # Keep Δz_min >= 0.19 mm under 0.25 mm layer height so the 0.6 mm prepreg
+            # fiber fits with positive net resin cross-section on all micro-segments.
+            "amplitude_mm": ["0.06"],
             "wall_width_mm": ["2"],
             "base_cell_size_mm": ["3"],
             "surface_start_layer": ["0"],
@@ -144,7 +146,7 @@ def test_conformal_design_json_generates_core_output_without_source_npz_round_tr
         assert print_job_manifest == {
             "abc_convention": "KUKA_AZ_BY_CX",
             "abc_semantics": "relative_to_calibrated_flat_printing_pose",
-            "cut_lift_frame": "surface_normal",
+            "cut_lift_frame": "world_z",
             "default_abc_policy": "fallback_only_never_override_xyzabc",
             "format": "kuka_print_job_v1",
             "global_z_compensation_frame": "world_z",
@@ -410,9 +412,8 @@ def test_height_guided_conformal_stack_hits_designer_height_with_and_without_fib
             if role == "conformal_continuous_course_fragment":
                 # Fiber deduction lowers net resin extrusion relative to the old broken 1.2x boost.
                 assert total_e < length_mm * 1.15
-    # The job stores bead centre-lines; its last 0.5 mm resin bead is centred
-    # at 6.75 mm and therefore has a 7.0 mm physical top extent.
-    assert max(float(path[:, 2].max()) for group in source_job.material_paths for path in group.paths) == pytest.approx(6.75)
+    # The job uses nozzle-exit/top-surface Z datum (layer 0 = 0.50 mm, layer 13 = 7.00 mm).
+    assert max(float(path[:, 2].max()) for group in source_job.material_paths for path in group.paths) == pytest.approx(7.0)
 
     resin_only_run = run_conformal_lattice_pipeline(
         config,
@@ -426,7 +427,7 @@ def test_height_guided_conformal_stack_hits_designer_height_with_and_without_fib
     assert resin_plan["fiber_layer_count"] == 0
     assert resin_plan["planned_final_height_mm"] == pytest.approx(7.0)
     resin_source_job = resin_only_run.path_graph.to_external_base_source_job()
-    assert max(float(path[:, 2].max()) for group in resin_source_job.material_paths for path in group.paths) == pytest.approx(6.75)
+    assert max(float(path[:, 2].max()) for group in resin_source_job.material_paths for path in group.paths) == pytest.approx(7.0)
 
 
 def test_main_ui_height_guided_conformal_export_keeps_7mm_physical_extent(tmp_path: Path):
@@ -470,7 +471,7 @@ def test_main_ui_height_guided_conformal_export_keeps_7mm_physical_extent(tmp_pa
             & (core["tool_id"] == 2)
             & (core["move_type"] == 1)
         )
-        assert float(np.max(core["z"][resin_print])) == pytest.approx(6.75, abs=2e-3)
+        assert float(np.max(core["z"][resin_print])) == pytest.approx(7.0, abs=2e-3)
 
 
 def test_main_ui_double_sine_without_fiber_ignores_old_height_override(tmp_path: Path):
@@ -574,7 +575,7 @@ def test_main_ui_planar_fiber_disabled_uses_requested_final_height(tmp_path: Pat
             & (core["tool_id"] == 2)
             & (core["move_type"] == 1)
         )
-        assert float(np.max(core["z"][resin_print])) == pytest.approx(6.75, abs=2e-3)
+        assert float(np.max(core["z"][resin_print])) == pytest.approx(7.0, abs=2e-3)
 
 
 def test_main_ui_planar_fiber_enabled_keeps_resin_only_height_grid(tmp_path: Path):
@@ -811,7 +812,9 @@ def test_conformal_debug_export_is_opt_in_and_never_becomes_core_input(tmp_path:
             "part_width_mm": ["8"],
             "part_height_mm": ["1"],
             "layer_height_mm": ["0.5"],
-            "amplitude_mm": ["0.15"],
+            # Keep Δz_min >= 0.19 mm under 0.25 mm layer height so the 0.6 mm prepreg
+            # fiber fits with positive net resin cross-section on all micro-segments.
+            "amplitude_mm": ["0.06"],
             "wall_width_mm": ["2"],
             "base_cell_size_mm": ["3"],
             "surface_start_layer": ["0"],
