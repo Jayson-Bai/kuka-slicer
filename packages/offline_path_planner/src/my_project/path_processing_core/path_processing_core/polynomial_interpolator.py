@@ -918,6 +918,42 @@ def _three_stage_sept_poly(t: float, total: float, t_acc: float, t_dec: float) -
         return 1.0 - s_rem
 
 
+_SEPT_HALF_RAMP_ACCEL_COEFF = 96.0 / (25.0 * math.sqrt(5.0))
+_SEPT_HALF_RAMP_JERK_COEFF = 6.0
+
+
+def _enforce_ramp_kinematic_lower_bounds(
+    t_acc: float,
+    t_dec: float,
+    target_v: float,
+    slowdown_config,
+) -> tuple[float, float]:
+    """Extend outer seventh-order start/stop ramp durations to respect explicit a/j limits.
+
+    For the half-range seventh-order S-curve P(tau) with tau = t / (2 * t_ramp)
+    on [0, 0.5], the exact peak tangential acceleration and jerk are
+    c_a * v / t_ramp (c_a = 96 / (25 * sqrt(5)) ~= 1.71730) and
+    6 * v / t_ramp^2 respectively. When no explicit acceleration/jerk limit is
+    configured on slowdown_config, (t_acc, t_dec) are returned unchanged.
+    """
+    if slowdown_config is None or target_v <= 0.0:
+        return float(t_acc), float(t_dec)
+    a_acc = getattr(slowdown_config, "max_tangential_accel_mm_s2", None)
+    a_dec = getattr(slowdown_config, "max_tangential_decel_mm_s2", None)
+    j_max = getattr(slowdown_config, "max_jerk_mm_s3", None)
+    out_acc = float(t_acc)
+    out_dec = float(t_dec)
+    v = float(target_v)
+    if a_acc is not None and float(a_acc) > 0.0:
+        out_acc = max(out_acc, _SEPT_HALF_RAMP_ACCEL_COEFF * v / float(a_acc))
+    if a_dec is not None and float(a_dec) > 0.0:
+        out_dec = max(out_dec, _SEPT_HALF_RAMP_ACCEL_COEFF * v / float(a_dec))
+    if j_max is not None and float(j_max) > 0.0:
+        t_j = math.sqrt(_SEPT_HALF_RAMP_JERK_COEFF * v / float(j_max))
+        out_acc = max(out_acc, t_j)
+        out_dec = max(out_dec, t_j)
+    return out_acc, out_dec
+
 def _compute_time_profile(length: float, target_v: float, t_acc: float, t_dec: float):
     """
     根据弧长和目标匀速计算总时间与匀速时间.
@@ -1164,6 +1200,10 @@ def sample_global_curve_iter(
         and curve.type != "TRAVEL"
         and float(curve.delta_e) > 0.0
     )
+    if apply_corner_comp and slowdown_config is not None:
+        t_acc, t_dec = _enforce_ramp_kinematic_lower_bounds(
+            t_acc, t_dec, target_velocity, slowdown_config
+        )
 
     ctrl = [curve.start_pos] + curve.control_points
     degree = 3
@@ -2255,6 +2295,10 @@ def sample_global_curve_columns(
         and curve.type != "TRAVEL"
         and float(curve.delta_e) > 0.0
     )
+    if apply_corner_comp and slowdown_config is not None:
+        t_acc, t_dec = _enforce_ramp_kinematic_lower_bounds(
+            t_acc, t_dec, target_velocity, slowdown_config
+        )
     ctrl = [curve.start_pos] + curve.control_points
     degree = 3
     n_ctrl = len(ctrl)

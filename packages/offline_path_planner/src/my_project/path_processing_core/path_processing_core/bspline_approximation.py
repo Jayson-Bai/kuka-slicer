@@ -694,6 +694,122 @@ def _project_point_onto_polyline_window(
     return float(fit_s[seg_idx] + float(t[best]) * (fit_s[seg_idx + 1] - fit_s[seg_idx]))
 
 
+@dataclass(frozen=True)
+class _ExplicitSkeletonProjectionResult:
+    profile: Optional[Tuple[List[float], List[float]]]
+    max_anchor_dev_mm: float
+    max_mid_chord_dev_mm: float
+    max_edge_len_rel_diff: float
+    arc_len_rel_diff: float
+    worst_edge_index: int
+    collapsed_redundant_points: int
+
+
+def _point_to_segment_distances_3d(
+    pts: np.ndarray,
+    seg_a: np.ndarray,
+    seg_b: np.ndarray,
+) -> np.ndarray:
+    """Vectorized 3D Euclidean distance from each point ``pts[i]`` to segment ``[seg_a[i], seg_b[i]]``."""
+    ab = seg_b - seg_a
+    ab2 = np.sum(ab * ab, axis=1)
+    ap = pts - seg_a
+    safe = ab2 > 1e-18
+    t = np.where(safe, np.sum(ap * ab, axis=1) / np.where(safe, ab2, 1.0), 0.0)
+    t = np.clip(t, 0.0, 1.0)
+    proj = seg_a + t[:, None] * ab
+    return np.linalg.norm(pts - proj, axis=1)
+
+
+def _collapse_collinear_constant_rate_interior_points(
+    src_xyz: np.ndarray,
+    abs_e: np.ndarray,
+    idx0: int,
+    idx1: int,
+    *,
+    collinear_tol_mm: float = 1e-3,
+    rate_rel_tol: float = 1e-4,
+    rate_abs_tol: float = 1e-6,
+) -> Tuple[List[int], int]:
+    """Collapse redundant 3D-collinear constant-dE/ds interior breakpoints inside one skeleton edge.
+
+    Real process breakpoints (zero-E transitions, extrusion-rate steps/ramps,
+    or surface-reprojected micro-arches deviating > ``collinear_tol_mm`` from
+    the chord) are strictly preserved.
+    """
+    if idx1 <= idx0 + 1:
+        return [idx0, idx1], 0
+
+    seg_vecs = src_xyz[idx0 + 1 : idx1 + 1] - src_xyz[idx0:idx1]
+    seg_lens = np.linalg.norm(seg_vecs, axis=1)
+    seg_des = abs_e[idx0 + 1 : idx1 + 1] - abs_e[idx0:idx1]
+    seg_is_zero = np.abs(seg_des) <= 1e-12
+    seg_rates = np.where(
+        seg_lens > 1e-12,
+        seg_des / np.where(seg_lens > 1e-12, seg_lens, 1.0),
+        0.0,
+    )
+
+    kept: List[int] = [idx0]
+    run_start = idx0
+    run_end = idx0 + 1
+    while run_end < idx1:
+        first_seg = run_start - idx0
+        cand_seg = run_end - idx0  # segment (run_end -> run_end + 1)
+        prev_seg = cand_seg - 1
+        cand_end = run_end + 1
+
+        can_merge = True
+        if bool(seg_is_zero[cand_seg]) != bool(seg_is_zero[first_seg]):
+            can_merge = False
+        elif not bool(seg_is_zero[first_seg]):
+            r0 = float(seg_rates[first_seg])
+            rp = float(seg_rates[prev_seg])
+            rc = float(seg_rates[cand_seg])
+            tol0 = max(rate_abs_tol, rate_rel_tol * max(abs(r0), abs(rc)))
+            tolp = max(rate_abs_tol, rate_rel_tol * max(abs(rp), abs(rc)))
+            if abs(rc - r0) > tol0 or abs(rc - rp) > tolp:
+                can_merge = False
+
+        if can_merge:
+            p_start = src_xyz[run_start]
+            p_end = src_xyz[cand_end]
+            chord = p_end - p_start
+            chord_len2 = float(np.dot(chord, chord))
+            if chord_len2 <= 1e-18:
+                can_merge = False
+            else:
+                step_vec = src_xyz[cand_end] - src_xyz[run_end]
+                if float(np.dot(step_vec, chord)) <= 0.0:
+                    can_merge = False
+                else:
+                    interior = src_xyz[run_start + 1 : cand_end]
+                    rel = interior - p_start[None, :]
+                    proj_t = (rel @ chord) / chord_len2
+                    if np.any(proj_t < -1e-6) or np.any(proj_t > 1.0 + 1e-6):
+                        can_merge = False
+                    else:
+                        proj_pts = (
+                            p_start[None, :]
+                            + np.clip(proj_t, 0.0, 1.0)[:, None] * chord[None, :]
+                        )
+                        max_dev = float(np.max(np.linalg.norm(interior - proj_pts, axis=1)))
+                        if max_dev > collinear_tol_mm:
+                            can_merge = False
+
+        if can_merge:
+            run_end = cand_end
+        else:
+            kept.append(run_end)
+            run_start = run_end
+            run_end = run_start + 1
+
+    if kept[-1] != idx1:
+        kept.append(idx1)
+    collapsed = (idx1 - idx0 + 1) - len(kept)
+    return kept, max(0, collapsed)
+
+
 def _project_source_e_breakpoints_by_edge(
     unique_samples: List[_FitSample],
     geom_indices: List[int],
@@ -704,14 +820,18 @@ def _project_source_e_breakpoints_by_edge(
     *,
     start_e: float,
     final_e: float,
-) -> Tuple[Optional[Tuple[List[float], List[float]]], float, float]:
-    """Map every source E sample onto the fitted B-spline physical arc-length axis [0, 1].
+) -> _ExplicitSkeletonProjectionResult:
+    """Map real source E breakpoints onto the fitted B-spline physical arc-length axis [0, 1].
 
     Each original geometry edge locks its search window to the corresponding
-    monotonic sub-span on the fitted curve, preventing parallel U-turn cross-jump
-    and preserving zero-E boundaries and short extrusion pulses.
-
-    Returns ``(validated_profile_or_None, max_anchor_dev_mm, arc_len_rel_diff)``.
+    monotonic sub-span on the fitted curve, collapses redundant 3D-collinear
+    constant-dE/ds interior points for representation invariance, preserves
+    zero-E boundaries and real extrusion steps/pulses, and evaluates four
+    geometry/E fidelity guards:
+    - ``max_anchor_dev_mm``: worst skeleton-vertex deviation;
+    - ``max_mid_chord_dev_mm``: worst curve-interior distance to its skeleton edge;
+    - ``max_edge_len_rel_diff``: worst per-edge / per-process-interval length change;
+    - ``arc_len_rel_diff``: global fitted vs source arc-length change.
     """
     n_ctrl = int(ctrl_xyz.shape[0])
     n_base_samples = min(60000, max(1600, n_ctrl * 24))
@@ -725,13 +845,26 @@ def _project_source_e_breakpoints_by_edge(
     fit_s[1:] = np.cumsum(seg_ds)
     total_fit_len = float(fit_s[-1])
     if not math.isfinite(total_fit_len) or total_fit_len <= 1e-9:
-        return None, float("inf"), float("inf")
+        return _ExplicitSkeletonProjectionResult(
+            profile=None,
+            max_anchor_dev_mm=float("inf"),
+            max_mid_chord_dev_mm=float("inf"),
+            max_edge_len_rel_diff=float("inf"),
+            arc_len_rel_diff=float("inf"),
+            worst_edge_index=-1,
+            collapsed_redundant_points=0,
+        )
 
     src_xyz = np.array(
         [[s.position.x, s.position.y, s.position.z] for s in unique_samples],
         dtype=np.float64,
     )
-    total_src_len = float(np.sum(np.linalg.norm(np.diff(src_xyz, axis=0), axis=1)))
+    src_abs_e = np.array([float(s.absolute_e) for s in unique_samples], dtype=np.float64)
+    src_seg_ds = np.linalg.norm(np.diff(src_xyz, axis=0), axis=1)
+    src_cum_s = np.empty(src_xyz.shape[0], dtype=np.float64)
+    src_cum_s[0] = 0.0
+    src_cum_s[1:] = np.cumsum(src_seg_ds)
+    total_src_len = float(src_cum_s[-1])
     arc_len_rel_diff = abs(total_fit_len - total_src_len) / max(total_src_len, 1e-9)
 
     geom_xyz = src_xyz[geom_indices]
@@ -763,15 +896,45 @@ def _project_source_e_breakpoints_by_edge(
         )
         s_anchors[g] = min(total_fit_len, max(float(s_anchors[g - 1]), s_val))
 
-    # Project interior source E breakpoints strictly inside their parent geometry edge window.
+    # Mid-edge chord deviation guard across the full sampled B-spline curve.
+    edge_of_grid = np.clip(
+        np.searchsorted(s_anchors[1:], fit_s, side="right"),
+        0,
+        max(0, n_geom - 2),
+    )
+    mid_chord_devs = _point_to_segment_distances_3d(
+        fit_xyz,
+        geom_xyz[edge_of_grid],
+        geom_xyz[edge_of_grid + 1],
+    )
+    max_mid_chord_dev = float(np.max(mid_chord_devs)) if mid_chord_devs.size > 0 else 0.0
+
+    # Project retained real process E breakpoints strictly inside their parent geometry edge window.
     raw_params: List[float] = [0.0]
     raw_values: List[float] = [float(start_e)]
     prev_s = 0.0
+    max_edge_len_rel_diff = 0.0
+    worst_edge_index = -1
+    total_collapsed = 0
+
     for g in range(n_geom - 1):
         idx0 = geom_indices[g]
         idx1 = geom_indices[g + 1]
         s_lo = float(s_anchors[g])
         s_hi = float(s_anchors[g + 1])
+        src_edge_len = float(src_cum_s[idx1] - src_cum_s[idx0])
+        fit_edge_len = max(0.0, s_hi - s_lo)
+        if src_edge_len > 1e-9:
+            edge_rel = abs(fit_edge_len - src_edge_len) / max(src_edge_len, 0.25)
+            if edge_rel > max_edge_len_rel_diff:
+                max_edge_len_rel_diff = edge_rel
+                worst_edge_index = g
+
+        kept_indices, n_collapsed = _collapse_collinear_constant_rate_interior_points(
+            src_xyz, src_abs_e, idx0, idx1
+        )
+        total_collapsed += n_collapsed
+
         grid_lo = max(0, int(np.searchsorted(fit_s, s_lo, side="right")) - 1)
         grid_hi = min(n_grid_last, int(np.searchsorted(fit_s, s_hi, side="left")))
         if grid_hi <= grid_lo:
@@ -779,19 +942,45 @@ def _project_source_e_breakpoints_by_edge(
             if grid_hi <= grid_lo and grid_lo > 0:
                 grid_lo -= 1
 
-        for k in range(idx0 + 1, idx1):
+        prev_k = idx0
+        prev_interval_s = max(prev_s, s_lo)
+        for k in kept_indices[1:-1]:
             s_proj = _project_point_onto_polyline_window(
                 src_xyz[k], fit_xyz, fit_s, grid_lo, grid_hi
             )
             s_proj = min(s_hi, max(prev_s, s_proj))
+            src_int_len = float(src_cum_s[k] - src_cum_s[prev_k])
+            fit_int_len = max(0.0, s_proj - prev_interval_s)
+            int_de = float(src_abs_e[k] - src_abs_e[prev_k])
+            if src_int_len > 1e-9 and int_de > 1e-9:
+                int_rel = abs(fit_int_len - src_int_len) / max(src_int_len, 0.25)
+                if fit_int_len <= 1e-9 and src_int_len > 0.05:
+                    int_rel = float("inf")
+                if int_rel > max_edge_len_rel_diff:
+                    max_edge_len_rel_diff = int_rel
+                    worst_edge_index = g
             raw_params.append(s_proj / total_fit_len)
-            raw_values.append(float(unique_samples[k].absolute_e))
+            raw_values.append(float(src_abs_e[k]))
             prev_s = s_proj
+            prev_interval_s = s_proj
+            prev_k = k
 
         end_s = max(prev_s, s_hi)
+        if prev_k != idx0:
+            src_tail_len = float(src_cum_s[idx1] - src_cum_s[prev_k])
+            fit_tail_len = max(0.0, end_s - prev_interval_s)
+            tail_de = float(src_abs_e[idx1] - src_abs_e[prev_k])
+            if src_tail_len > 1e-9 and tail_de > 1e-9:
+                tail_rel = abs(fit_tail_len - src_tail_len) / max(src_tail_len, 0.25)
+                if fit_tail_len <= 1e-9 and src_tail_len > 0.05:
+                    tail_rel = float("inf")
+                if tail_rel > max_edge_len_rel_diff:
+                    max_edge_len_rel_diff = tail_rel
+                    worst_edge_index = g
+
         raw_params.append(1.0 if g == n_geom - 2 else (end_s / total_fit_len))
         raw_values.append(
-            float(final_e if g == n_geom - 2 else unique_samples[idx1].absolute_e)
+            float(final_e if g == n_geom - 2 else src_abs_e[idx1])
         )
         prev_s = end_s
 
@@ -821,7 +1010,15 @@ def _project_source_e_breakpoints_by_edge(
         start_e=float(start_e),
         end_e=float(final_e),
     )
-    return validated, max_anchor_dev, arc_len_rel_diff
+    return _ExplicitSkeletonProjectionResult(
+        profile=validated,
+        max_anchor_dev_mm=max_anchor_dev,
+        max_mid_chord_dev_mm=max_mid_chord_dev,
+        max_edge_len_rel_diff=max_edge_len_rel_diff,
+        arc_len_rel_diff=arc_len_rel_diff,
+        worst_edge_index=worst_edge_index,
+        collapsed_redundant_points=total_collapsed,
+    )
 
 
 class GlobalSplinePlanner:
@@ -844,6 +1041,15 @@ class GlobalSplinePlanner:
             "fit_lsq_solve_s": 0.0,
             "fit_lsq_total_s": 0.0,
             "fit_orientation_s": 0.0,
+            "explicit_skeleton_mode": False,
+            "explicit_skeleton_retries": 0,
+            "explicit_skeleton_fallback_reason": "",
+            "explicit_skeleton_max_anchor_dev_mm": 0.0,
+            "explicit_skeleton_max_mid_chord_dev_mm": 0.0,
+            "explicit_skeleton_max_edge_len_rel_diff": 0.0,
+            "explicit_skeleton_arc_len_rel_diff": 0.0,
+            "explicit_skeleton_worst_edge_index": -1,
+            "explicit_skeleton_collapsed_redundant_points": 0,
         }
 
     def fit_global_curve(
@@ -855,6 +1061,7 @@ class GlobalSplinePlanner:
         degree: int = 3,  # B 样条阶次
         max_fit_points: int = 20000,  # 单段拟合点数上限，防止密度放大拖垮内存/CPU
         preserve_source_e: bool = False,
+        explicit_geometry_skeleton: bool = False,
     ) -> Optional[GlobalCurveCommand]:
         """
         - 对给定的同类型 MoveCommand 序列进行处理.
@@ -862,10 +1069,12 @@ class GlobalSplinePlanner:
         - 生成拟合数据点（包含回退点和加密点）。
         - 使用 BSpline 库进行 Centripetal 参数化和 Averaging Knots 生成。
         - 执行最小二乘逼近。
-        - 当 ``preserve_source_e=True`` 且上游显式标记了仅用于 E 断点的控制点
-          （``MoveCommand.end_is_e_breakpoint_only``）时，仅使用原始几何骨架拟合
-          B 样条，配合几何拟合守卫与边锁定连续单调空间投影将所有源 E 断点精确
-          映射到拟合曲线物理弧长轴（``fit_arc_fraction``）。
+        - 当 ``preserve_source_e=True`` 且显式启用骨架契约
+          （``explicit_geometry_skeleton=True``、``MoveCommand.has_explicit_geometry_skeleton``
+          或存在 ``MoveCommand.end_is_e_breakpoint_only`` 点）时，无论路径是否
+          额外插入 E 断点，均仅使用原始几何骨架拟合 B 样条，在边内等价化三维共线
+          等斜率冗余 E 断点，并配合四重几何/局部 E 守卫与边锁定连续单调空间投影将
+          真实工艺断点映射到拟合曲线物理弧长轴（``fit_arc_fraction``）。
         """
         self.last_fit_profile = self._new_fit_profile()
         profile = self.last_fit_profile
@@ -882,16 +1091,21 @@ class GlobalSplinePlanner:
         t0 = time.perf_counter()
         unique_source_samples: Optional[List[_FitSample]] = None
         geom_indices: Optional[List[int]] = None
-        has_explicit_e_breakpoints = False
+        use_explicit_skeleton = False
         base_samples: Optional[List[_FitSample]] = None
         base_tracked_indices: Optional[List[int]] = None
 
         if preserve_source_e:
             unique_source_samples, geom_indices = _extract_source_samples_and_skeleton(moves)
-            has_explicit_e_breakpoints = (
-                len(geom_indices) >= 2 and len(geom_indices) < len(unique_source_samples)
+            has_explicit_skeleton_flag = bool(explicit_geometry_skeleton) or any(
+                bool(getattr(m, "has_explicit_geometry_skeleton", False)) for m in moves
             )
-            if has_explicit_e_breakpoints:
+            use_explicit_skeleton = len(geom_indices) >= 2 and (
+                has_explicit_skeleton_flag
+                or len(geom_indices) < len(unique_source_samples)
+            )
+            profile["explicit_skeleton_mode"] = bool(use_explicit_skeleton)
+            if use_explicit_skeleton:
                 geom_positions = [unique_source_samples[i].position for i in geom_indices]
                 base_points, base_tracked_indices = _generate_fitting_points_from_positions(
                     positions=geom_positions,
@@ -1073,11 +1287,11 @@ class GlobalSplinePlanner:
             source_e_profile = None
             source_e_parameter_mode = "curve_u"
 
-            if has_explicit_e_breakpoints:
+            if use_explicit_skeleton:
                 assert unique_source_samples is not None and geom_indices is not None
-                max_anchor_dev = float("inf")
-                arc_len_rel_diff = float("inf")
+                proj_res: Optional[_ExplicitSkeletonProjectionResult] = None
                 for retry_i in range(3):
+                    profile["explicit_skeleton_retries"] = retry_i
                     attempt_result = _run_bspline_attempt(eff_density)
                     if attempt_result is None:
                         if (
@@ -1087,6 +1301,7 @@ class GlobalSplinePlanner:
                         ):
                             eff_density = min(6, max(eff_density + 2, 3))
                             continue
+                        profile["explicit_skeleton_fallback_reason"] = "bspline_attempt_none"
                         return None
                     (
                         fit_points,
@@ -1103,22 +1318,30 @@ class GlobalSplinePlanner:
                         dtype=np.float64,
                     )
                     geom_u_params = [float(param[idx]) for idx in tracked]
-                    source_e_profile, max_anchor_dev, arc_len_rel_diff = (
-                        _project_source_e_breakpoints_by_edge(
-                            unique_source_samples,
-                            geom_indices,
-                            ctrl_xyz,
-                            np.asarray(knot, dtype=np.float64),
-                            degree,
-                            geom_u_params,
-                            start_e=start_e,
-                            final_e=final_e,
-                        )
+                    proj_res = _project_source_e_breakpoints_by_edge(
+                        unique_source_samples,
+                        geom_indices,
+                        ctrl_xyz,
+                        np.asarray(knot, dtype=np.float64),
+                        degree,
+                        geom_u_params,
+                        start_e=start_e,
+                        final_e=final_e,
                     )
+                    source_e_profile = proj_res.profile
+                    profile["explicit_skeleton_max_anchor_dev_mm"] = proj_res.max_anchor_dev_mm
+                    profile["explicit_skeleton_max_mid_chord_dev_mm"] = proj_res.max_mid_chord_dev_mm
+                    profile["explicit_skeleton_max_edge_len_rel_diff"] = proj_res.max_edge_len_rel_diff
+                    profile["explicit_skeleton_arc_len_rel_diff"] = proj_res.arc_len_rel_diff
+                    profile["explicit_skeleton_worst_edge_index"] = proj_res.worst_edge_index
+                    profile["explicit_skeleton_collapsed_redundant_points"] = proj_res.collapsed_redundant_points
+
                     if (
-                        source_e_profile is not None
-                        and max_anchor_dev <= 0.15
-                        and arc_len_rel_diff <= 0.012
+                        proj_res.profile is not None
+                        and proj_res.max_anchor_dev_mm <= 0.15
+                        and proj_res.max_mid_chord_dev_mm <= 0.15
+                        and proj_res.max_edge_len_rel_diff <= 0.012
+                        and proj_res.arc_len_rel_diff <= 0.012
                     ):
                         break
                     if (
@@ -1130,14 +1353,23 @@ class GlobalSplinePlanner:
                         continue
                     break
 
-                # Hard geometry guard: fall back cleanly to exact polyline instead of shrinking E.
-                if (
-                    attempt_result is None
-                    or source_e_profile is None
-                    or max_anchor_dev > 0.25
-                    or arc_len_rel_diff > 0.025
-                ):
+                # Hard geometry & local-E guard: fall back cleanly to exact polyline instead of shrinking E.
+                fallback_reasons: List[str] = []
+                if attempt_result is None or proj_res is None or proj_res.profile is None:
+                    fallback_reasons.append("projection_none")
+                else:
+                    if proj_res.max_anchor_dev_mm > 0.25:
+                        fallback_reasons.append(f"anchor_dev={proj_res.max_anchor_dev_mm:.4f}mm")
+                    if proj_res.max_mid_chord_dev_mm > 0.25:
+                        fallback_reasons.append(f"mid_chord_dev={proj_res.max_mid_chord_dev_mm:.4f}mm")
+                    if proj_res.max_edge_len_rel_diff > 0.02:
+                        fallback_reasons.append(f"edge_len_rel={proj_res.max_edge_len_rel_diff:.4f}")
+                    if proj_res.arc_len_rel_diff > 0.025:
+                        fallback_reasons.append(f"arc_len_rel={proj_res.arc_len_rel_diff:.4f}")
+                if fallback_reasons:
+                    profile["explicit_skeleton_fallback_reason"] = ";".join(fallback_reasons)
                     return None
+                profile["explicit_skeleton_fallback_reason"] = "ok"
                 source_e_parameter_mode = "fit_arc_fraction"
             else:
                 attempt_result = _run_bspline_attempt(eff_density)

@@ -283,6 +283,54 @@ def compute_geodesic_window_curvature(
     return np.where(valid, angle / np.where(valid, denom, 1.0), 0.0)
 
 
+def _eval_three_point_spatial_curvature(
+    s_u: np.ndarray,
+    pts_u: np.ndarray,
+    s_a: np.ndarray,
+    s_b: np.ndarray,
+    s_c: np.ndarray,
+    seg_ds: np.ndarray,
+) -> np.ndarray:
+    """Evaluate 3D turning-angle spatial curvature at ordered arc triplets ``(s_a, s_b, s_c)``."""
+    left_span = s_b - s_a
+    right_span = s_c - s_b
+    denom = 0.5 * (s_c - s_a)
+
+    p_a = np.column_stack((
+        np.interp(s_a, s_u, pts_u[:, 0]),
+        np.interp(s_a, s_u, pts_u[:, 1]),
+        np.interp(s_a, s_u, pts_u[:, 2]),
+    ))
+    p_b = np.column_stack((
+        np.interp(s_b, s_u, pts_u[:, 0]),
+        np.interp(s_b, s_u, pts_u[:, 1]),
+        np.interp(s_b, s_u, pts_u[:, 2]),
+    ))
+    p_c = np.column_stack((
+        np.interp(s_c, s_u, pts_u[:, 0]),
+        np.interp(s_c, s_u, pts_u[:, 1]),
+        np.interp(s_c, s_u, pts_u[:, 2]),
+    ))
+
+    v_prev = p_b - p_a
+    v_next = p_c - p_b
+    norm_prev = np.linalg.norm(v_prev, axis=1)
+    norm_next = np.linalg.norm(v_next, axis=1)
+    sin_mag = np.linalg.norm(np.cross(v_prev, v_next), axis=1)
+    cos_val = np.sum(v_prev * v_next, axis=1)
+
+    valid = (
+        (seg_ds > _EPS)
+        & (left_span > 1e-9)
+        & (right_span > 1e-9)
+        & (denom > 1e-9)
+        & (norm_prev > _EPS)
+        & (norm_next > _EPS)
+    )
+    angle = np.where(valid, np.arctan2(sin_mag, cos_val), 0.0)
+    return np.where(valid, angle / np.where(valid, denom, 1.0), 0.0)
+
+
 def compute_spatial_window_curvature(
     points_xyz: np.ndarray,
     arc_s: np.ndarray,
@@ -293,6 +341,13 @@ def compute_spatial_window_curvature(
     Unlike ``compute_geodesic_window_curvature``, this keeps the out-of-plane
     surface normal bending component so ``kappa_3d = sqrt(kappa_g^2 + kappa_n^2)``
     accurately bounds 3D centripetal acceleration ``v^2 * kappa_3d <= a_n_max``.
+
+    To prevent line-to-arc tangent dilution (where a wide symmetric window
+    straddles the tangent point and reports ``~0.5 / R`` right after arc entry),
+    smoothly curved segments also evaluate chord-matched local symmetric,
+    inward-forward, and inward-backward 3-point windows whose half-span never
+    drops below the local true polyline chord length or ``0.05 mm`` (preventing
+    artificial vertex spikes on coarse polylines or sharp corners).
     """
     pts = np.asarray(points_xyz, dtype=np.float64)
     s_arr = np.asarray(arc_s, dtype=np.float64)
@@ -315,45 +370,94 @@ def compute_spatial_window_curvature(
     half_win = 0.5 * float(window_length_mm)
     seg_ds = np.diff(s_arr)
     sm = 0.5 * (s_arr[:-1] + s_arr[1:])
+
+    # 1. Baseline symmetric window curvature (matches window_length_mm).
     s_left = np.maximum(0.0, sm - half_win)
     s_right = np.minimum(total_len, sm + half_win)
-    left_span = sm - s_left
-    right_span = s_right - sm
-    denom = 0.5 * (s_right - s_left)
+    kappa = _eval_three_point_spatial_curvature(s_u, pts_u, s_left, sm, s_right, seg_ds)
 
-    p_left = np.column_stack((
-        np.interp(s_left, s_u, pts_u[:, 0]),
-        np.interp(s_left, s_u, pts_u[:, 1]),
-        np.interp(s_left, s_u, pts_u[:, 2]),
-    ))
-    p_mid = np.column_stack((
-        np.interp(sm, s_u, pts_u[:, 0]),
-        np.interp(sm, s_u, pts_u[:, 1]),
-        np.interp(sm, s_u, pts_u[:, 2]),
-    ))
-    p_right = np.column_stack((
-        np.interp(s_right, s_u, pts_u[:, 0]),
-        np.interp(s_right, s_u, pts_u[:, 1]),
-        np.interp(s_right, s_u, pts_u[:, 2]),
-    ))
+    # 2. Identify true non-collinear geometric chords along the deduplicated curve.
+    du_xyz = np.diff(pts_u, axis=0)
+    du_len = np.linalg.norm(du_xyz, axis=1)
+    t_u = du_xyz / np.where(du_len[:, None] > _EPS, du_len[:, None], 1.0)
+    n_u = s_u.shape[0]
+    is_bend = np.zeros(n_u, dtype=bool)
+    is_bend[0] = True
+    is_bend[-1] = True
+    if n_u > 2:
+        cos_turn = np.sum(t_u[:-1] * t_u[1:], axis=1)
+        is_bend[1:-1] = cos_turn < (1.0 - 1e-8)
+    bend_s = s_u[is_bend]
+    if bend_s.shape[0] >= 3 and half_win > 0.05:
+        chord_lens = np.diff(bend_s)
+        n_chords = chord_lens.shape[0]
+        chord_idx = np.clip(
+            np.searchsorted(bend_s[1:], sm, side="right"),
+            0,
+            n_chords - 1,
+        )
+        c_curr = chord_lens[chord_idx]
+        c_prev = np.where(chord_idx > 0, chord_lens[np.maximum(0, chord_idx - 1)], half_win * 2.0)
+        c_next = np.where(
+            chord_idx + 1 < n_chords,
+            chord_lens[np.minimum(n_chords - 1, chord_idx + 1)],
+            half_win * 2.0,
+        )
+        short_thresh = 0.8 * half_win
+        min_local_h = 0.05
 
-    v_prev = p_mid - p_left
-    v_next = p_right - p_mid
-    norm_prev = np.linalg.norm(v_prev, axis=1)
-    norm_next = np.linalg.norm(v_next, axis=1)
-    sin_mag = np.linalg.norm(np.cross(v_prev, v_next), axis=1)
-    cos_val = np.sum(v_prev * v_next, axis=1)
+        # Local chord-matched symmetric window (active only on multi-chord curved arcs).
+        c_sym_neighbor = np.minimum(c_prev, c_next)
+        h_sym = np.minimum(half_win, np.maximum(min_local_h, np.maximum(c_curr, c_sym_neighbor)))
+        use_sym = (c_curr < short_thresh) & (c_sym_neighbor < short_thresh) & (h_sym < half_win - 1e-9)
+        if np.any(use_sym):
+            k_sym = _eval_three_point_spatial_curvature(
+                s_u,
+                pts_u,
+                np.maximum(0.0, sm - h_sym),
+                sm,
+                np.minimum(total_len, sm + h_sym),
+                seg_ds,
+            )
+            kappa = np.where(use_sym, np.maximum(kappa, k_sym), kappa)
 
-    valid = (
-        (seg_ds > _EPS)
-        & (left_span > 1e-9)
-        & (right_span > 1e-9)
-        & (denom > 1e-9)
-        & (norm_prev > _EPS)
-        & (norm_next > _EPS)
-    )
-    angle = np.where(valid, np.arctan2(sin_mag, cos_val), 0.0)
-    return np.where(valid, angle / np.where(valid, denom, 1.0), 0.0)
+        # Inward-forward window [sm, sm + h, sm + 2h] eliminates entry-tangent dilution.
+        h_fwd = np.minimum(half_win, np.maximum(min_local_h, np.maximum(c_curr, c_next)))
+        use_fwd = (
+            (c_curr < short_thresh)
+            & (c_next < short_thresh)
+            & (sm + 2.0 * h_fwd <= total_len + 1e-9)
+        )
+        if np.any(use_fwd):
+            k_fwd = _eval_three_point_spatial_curvature(
+                s_u,
+                pts_u,
+                sm,
+                np.minimum(total_len, sm + h_fwd),
+                np.minimum(total_len, sm + 2.0 * h_fwd),
+                seg_ds,
+            )
+            kappa = np.where(use_fwd, np.maximum(kappa, k_fwd), kappa)
+
+        # Inward-backward window [sm - 2h, sm - h, sm] eliminates exit-tangent dilution.
+        h_bwd = np.minimum(half_win, np.maximum(min_local_h, np.maximum(c_curr, c_prev)))
+        use_bwd = (
+            (c_curr < short_thresh)
+            & (c_prev < short_thresh)
+            & (sm - 2.0 * h_bwd >= -1e-9)
+        )
+        if np.any(use_bwd):
+            k_bwd = _eval_three_point_spatial_curvature(
+                s_u,
+                pts_u,
+                np.maximum(0.0, sm - 2.0 * h_bwd),
+                np.maximum(0.0, sm - h_bwd),
+                sm,
+                seg_ds,
+            )
+            kappa = np.where(use_bwd, np.maximum(kappa, k_bwd), kappa)
+
+    return kappa
 
 
 def compute_corner_extrusion_multipliers(
@@ -809,18 +913,64 @@ def compute_continuous_speed_timing_profile(
     a_acc = 0.95 * a_acc_raw
     a_dec = 0.95 * a_dec_raw
 
+    j_env = (
+        0.48 * float(max_jerk_mm_s3)
+        if (max_jerk_mm_s3 is not None and float(max_jerk_mm_s3) > 0.0)
+        else 0.0
+    )
+
     def _apply_accel_passes(v_in: np.ndarray) -> np.ndarray:
         v_out = v_in.copy()
         if a_dec > 0.0:
+            dec_cur = 0.0
             for k in range(n - 1, -1, -1):
-                reach = math.sqrt(v_out[k + 1] * v_out[k + 1] + 2.0 * a_dec * float(ds[k]))
-                if reach < v_out[k]:
+                ds_k = float(ds[k])
+                if ds_k <= _EPS:
+                    continue
+                v_next = float(v_out[k + 1])
+                v_curr = float(v_out[k])
+                if v_curr <= v_next + 1e-12:
+                    dec_cur = 0.0
+                    continue
+                if j_env > 0.0:
+                    dt_est = ds_k / max(v_next, min_v_floor)
+                    dec_next = min(a_dec, dec_cur + j_env * dt_est)
+                    dec_mid = 0.5 * (dec_cur + dec_next)
+                else:
+                    dec_next = a_dec
+                    dec_mid = a_dec
+                reach = math.sqrt(v_next * v_next + 2.0 * dec_mid * ds_k)
+                if reach < v_curr:
                     v_out[k] = reach
+                    dec_cur = dec_next
+                else:
+                    dec_act = (v_curr * v_curr - v_next * v_next) / (2.0 * ds_k)
+                    dec_cur = min(dec_next, max(0.0, dec_act))
         if a_acc > 0.0:
+            acc_cur = 0.0
             for k in range(n):
-                reach = math.sqrt(v_out[k] * v_out[k] + 2.0 * a_acc * float(ds[k]))
-                if reach < v_out[k + 1]:
+                ds_k = float(ds[k])
+                if ds_k <= _EPS:
+                    continue
+                v_prev = float(v_out[k])
+                v_curr = float(v_out[k + 1])
+                if v_curr <= v_prev + 1e-12:
+                    acc_cur = 0.0
+                    continue
+                if j_env > 0.0:
+                    dt_est = ds_k / max(v_prev, min_v_floor)
+                    acc_next = min(a_acc, acc_cur + j_env * dt_est)
+                    acc_mid = 0.5 * (acc_cur + acc_next)
+                else:
+                    acc_next = a_acc
+                    acc_mid = a_acc
+                reach = math.sqrt(v_prev * v_prev + 2.0 * acc_mid * ds_k)
+                if reach < v_curr:
                     v_out[k + 1] = reach
+                    acc_cur = acc_next
+                else:
+                    acc_act = (v_curr * v_curr - v_prev * v_prev) / (2.0 * ds_k)
+                    acc_cur = min(acc_next, max(0.0, acc_act))
         return np.maximum(v_out, min_v_floor)
 
     v_nodes = _apply_accel_passes(v_cap)
@@ -842,6 +992,13 @@ def compute_continuous_speed_timing_profile(
             v_next[1:-1] = np.minimum(v_cap[1:-1], 0.5 * v_cur[1:-1] + 0.5 * v_lin)
             return v_next
 
+        def _nonuniform_concave_only_smooth_step(v_cur: np.ndarray) -> np.ndarray:
+            """Downward-only Laplacian smoothing: rounds convex speed peaks without lifting concave S-curve troughs."""
+            v_lin = w_l * v_cur[:-2] + w_r * v_cur[2:]
+            v_next = v_cur.copy()
+            v_next[1:-1] = np.minimum(v_cur[1:-1], 0.5 * v_cur[1:-1] + 0.5 * v_lin)
+            return v_next
+
         if max_jerk_mm_s3 is not None and float(max_jerk_mm_s3) > 0.0:
             j_lim = float(max_jerk_mm_s3)
             for _ in range(360):
@@ -857,14 +1014,11 @@ def compute_continuous_speed_timing_profile(
                     np.abs(a_seg_chk[1:] - a_seg_chk[:-1]) / np.where(dt_mid > _EPS, dt_mid, 1.0),
                     0.0,
                 )
-                if float(np.max(j_arr)) <= 0.40 * j_lim:
+                if float(np.max(j_arr)) <= 0.50 * j_lim:
                     break
-                v_nodes = _apply_accel_passes(_nonuniform_smooth_step(v_nodes))
-            for _ in range(4):
-                v_nodes = _nonuniform_smooth_step(v_nodes)
-            v_nodes = _apply_accel_passes(v_nodes)
-            for _ in range(4):
-                v_nodes = _nonuniform_smooth_step(v_nodes)
+                v_nodes = _nonuniform_concave_only_smooth_step(v_nodes)
+            for _ in range(6):
+                v_nodes = _nonuniform_concave_only_smooth_step(v_nodes)
         else:
             n_passes = max(8, min(48, int(round(2.0 * (0.90 / max(med_ds, 0.15)) ** 2))))
             for _ in range(n_passes):

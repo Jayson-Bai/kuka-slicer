@@ -37,6 +37,11 @@ class MoveCommand:
     # adaptive E breakpoint inserted on a curved/straight edge rather than an
     # original geometry skeleton vertex.
     end_is_e_breakpoint_only: bool = False
+    # Explicit upstream provenance marker: True when this move belongs to a
+    # path carrying an explicit geometry-skeleton contract so Core must use
+    # fit_arc_fraction projection and geometry guards even when all vertices
+    # are original skeleton vertices (zero inserted E breakpoints).
+    has_explicit_geometry_skeleton: bool = False
 
 
 @dataclass

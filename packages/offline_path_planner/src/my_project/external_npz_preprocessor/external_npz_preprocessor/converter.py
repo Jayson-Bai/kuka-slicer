@@ -48,6 +48,7 @@ _EPS = 1e-9
 _PRIMELINE_ORDER = -1000000
 _RESIN_LAYER_END_WIPE_MM = 5.0
 _RESIN_LAYER_END_WIPE_RAW = "external_npz_resin_layer_end_wipe"
+_SUPPORTED_GEOMETRY_SKELETON_SCHEMA = "explicit_skeleton_v1"
 
 
 def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> ParsedCommandList:
@@ -55,6 +56,7 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
     if not math.isfinite(travel_feed_mm_s) or travel_feed_mm_s <= 0.0:
         raise ValueError("travel_feed_mm_s must be finite and > 0")
     _validate_logical_layer_sequence(job)
+    _validate_job_geometry_skeleton_contract(job)
 
     # Brim continuity is decided before the source job reaches Core.  When the
     # optional Prusa adapter pass cannot form one safe deposited chain, retain
@@ -601,12 +603,16 @@ def source_job_to_parsed_commands(job: SourceJob, params: ProcessParams) -> Pars
                     current_e += wait.delta_e
                     line += 1
 
-            geom_skeleton_indices = _source_path_geometry_skeleton_indices(
-                job,
-                material_path.material,
-                layer.index,
-                int(material_path.order),
-                len(source_positions),
+            geom_skeleton_indices = (
+                _source_path_geometry_skeleton_indices(
+                    job,
+                    material_path.material,
+                    layer.index,
+                    int(material_path.order),
+                    len(source_positions),
+                )
+                if is_resin_source_path
+                else None
             )
             print_moves, current_e = _print_moves_from_positions(
                 source_positions=source_positions,
@@ -1116,6 +1122,73 @@ def _make_extrude_wait(
     )
 
 
+def _job_requires_explicit_geometry_skeleton(job: SourceJob) -> bool:
+    """Return True when job.meta explicitly declares the v1 explicit-skeleton contract."""
+
+    core_proc = job.meta.get("core_processing")
+    declares_v1_cap = False
+    if isinstance(core_proc, dict):
+        caps = core_proc.get("required_core_capabilities")
+        if isinstance(caps, (list, tuple, set)):
+            declares_v1_cap = "explicit_skeleton_arc_e_v1" in caps
+    has_schema = "dynamic_resin_geometry_skeleton_schema" in job.meta
+    return declares_v1_cap or has_schema
+
+
+def _validate_job_geometry_skeleton_contract(job: SourceJob) -> None:
+    """Enforce three-state explicit geometry-skeleton contract at converter entry.
+
+    State 1 (declared v1 capability or schema):
+        - schema (if present) must equal ``"explicit_skeleton_v1"``;
+        - ``dynamic_resin_geometry_skeleton_masks`` must exist, be a non-null dict,
+          and provide exact path-count lists for every layer with non-primeline resin paths.
+    State 2 (legacy transitional bundle without capability/schema, e.g. b37c695):
+        - non-null ``dynamic_resin_geometry_skeleton_masks`` is still validated and used.
+    State 3 (legacy/Prusa bundle without capability, schema, or masks):
+        - allowed; resin paths fall back to legacy semantics.
+    """
+
+    if "dynamic_resin_geometry_skeleton_schema" in job.meta:
+        schema = job.meta.get("dynamic_resin_geometry_skeleton_schema")
+        if schema != _SUPPORTED_GEOMETRY_SKELETON_SCHEMA:
+            raise ValueError(
+                f"unsupported dynamic_resin_geometry_skeleton_schema: {schema!r} "
+                f"(expected {_SUPPORTED_GEOMETRY_SKELETON_SCHEMA!r})"
+            )
+
+    requires_explicit = _job_requires_explicit_geometry_skeleton(job)
+    has_masks_key = "dynamic_resin_geometry_skeleton_masks" in job.meta
+    masks_root = job.meta.get("dynamic_resin_geometry_skeleton_masks") if has_masks_key else None
+
+    if requires_explicit:
+        if not has_masks_key or masks_root is None:
+            raise ValueError(
+                "dynamic_resin_geometry_skeleton_masks is required (non-null dict) when "
+                "explicit_skeleton_arc_e_v1 or dynamic_resin_geometry_skeleton_schema is declared"
+            )
+    elif masks_root is None:
+        return
+
+    if not isinstance(masks_root, dict):
+        raise ValueError(
+            "dynamic_resin_geometry_skeleton_masks must be a dict mapping layer_index -> list[list[int]]"
+        )
+    for layer in job.layers:
+        real_resin_paths = [p for p in layer.resin_paths if not _is_primeline_path(p)]
+        if not real_resin_paths:
+            continue
+        layer_masks = masks_root.get(str(layer.index))
+        if not isinstance(layer_masks, list):
+            raise ValueError(
+                f"dynamic_resin_geometry_skeleton_masks is missing valid list entry for resin layer {layer.index}"
+            )
+        if len(layer_masks) != len(real_resin_paths):
+            raise ValueError(
+                f"dynamic_resin_geometry_skeleton_masks path count mismatch for resin layer {layer.index}: "
+                f"expected {len(real_resin_paths)}, got {len(layer_masks)}"
+            )
+
+
 def _source_path_geometry_skeleton_indices(
     job: SourceJob,
     material: str,
@@ -1123,23 +1196,79 @@ def _source_path_geometry_skeleton_indices(
     order: int,
     point_count: int,
 ) -> set[int] | None:
-    """Return explicit original geometry-vertex indices for a dynamically subdivided resin path."""
+    """Return explicit original geometry-vertex indices for a dynamically subdivided resin path.
+
+    Enforces three-state contract:
+    1. If ``explicit_skeleton_arc_e_v1`` capability or ``dynamic_resin_geometry_skeleton_schema``
+       is declared, missing/null masks or unsupported schema fail closed with ``ValueError``.
+    2. If neither is declared but non-null ``dynamic_resin_geometry_skeleton_masks`` exists
+       (transitional bundles), masks are validated and applied.
+    3. If none are declared, returns ``None`` for legacy compatibility.
+    """
 
     if material != "R" or point_count < 2:
         return None
+    if "dynamic_resin_geometry_skeleton_schema" in job.meta:
+        schema = job.meta.get("dynamic_resin_geometry_skeleton_schema")
+        if schema != _SUPPORTED_GEOMETRY_SKELETON_SCHEMA:
+            raise ValueError(
+                f"unsupported dynamic_resin_geometry_skeleton_schema: {schema!r} "
+                f"(expected {_SUPPORTED_GEOMETRY_SKELETON_SCHEMA!r})"
+            )
+    requires_explicit = _job_requires_explicit_geometry_skeleton(job)
     masks_root = job.meta.get("dynamic_resin_geometry_skeleton_masks")
+    if masks_root is None:
+        if requires_explicit:
+            raise ValueError(
+                "dynamic_resin_geometry_skeleton_masks is required (non-null dict) when "
+                "explicit_skeleton_arc_e_v1 or dynamic_resin_geometry_skeleton_schema is declared"
+            )
+        return None
     if not isinstance(masks_root, dict):
-        return None
+        raise ValueError(
+            "dynamic_resin_geometry_skeleton_masks must be a dict mapping layer_index -> list[list[int]]"
+        )
     layer_masks = masks_root.get(str(layer_index))
-    if not isinstance(layer_masks, list) or order < 0 or order >= len(layer_masks):
-        return None
+    if not isinstance(layer_masks, list):
+        raise ValueError(
+            f"dynamic_resin_geometry_skeleton_masks is missing valid list entry for resin layer {layer_index}"
+        )
+    if order < 0 or order >= len(layer_masks):
+        raise ValueError(
+            f"dynamic_resin_geometry_skeleton_masks order {order} out of range for resin layer {layer_index} "
+            f"(count={len(layer_masks)})"
+        )
     raw_indices = layer_masks[order]
     if not isinstance(raw_indices, (list, tuple)) or len(raw_indices) < 2:
-        return None
-    indices = {int(v) for v in raw_indices if 0 <= int(v) < point_count}
-    if 0 not in indices or (point_count - 1) not in indices:
-        return None
-    return indices
+        raise ValueError(
+            f"invalid geometry skeleton mask for layer={layer_index}, path={order}: "
+            f"expected sequence of >=2 indices"
+        )
+    parsed: list[int] = []
+    prev_val = -1
+    for raw_v in raw_indices:
+        if isinstance(raw_v, bool) or not isinstance(raw_v, (int, np.integer)):
+            raise ValueError(
+                f"invalid non-integer skeleton index {raw_v!r} for layer={layer_index}, path={order}"
+            )
+        idx = int(raw_v)
+        if idx < 0 or idx >= point_count:
+            raise ValueError(
+                f"geometry skeleton index {idx} out of range [0, {point_count - 1}] "
+                f"for layer={layer_index}, path={order}"
+            )
+        if idx <= prev_val:
+            raise ValueError(
+                f"geometry skeleton indices must be strictly increasing for layer={layer_index}, path={order}"
+            )
+        parsed.append(idx)
+        prev_val = idx
+    if parsed[0] != 0 or parsed[-1] != point_count - 1:
+        raise ValueError(
+            f"geometry skeleton mask for layer={layer_index}, path={order} must start at 0 "
+            f"and end at {point_count - 1} (got [{parsed[0]}..{parsed[-1]}])"
+        )
+    return set(parsed)
 
 
 def _print_moves_from_positions(
@@ -1198,6 +1327,7 @@ def _print_moves_from_positions(
                 raw="external_npz_print_source",
                 source_path_id=source_path_id,
                 end_is_e_breakpoint_only=end_is_bp_only,
+                has_explicit_geometry_skeleton=(geometry_skeleton_indices is not None),
             )
         )
         previous = next_pos
