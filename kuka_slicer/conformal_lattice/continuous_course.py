@@ -663,6 +663,7 @@ def resolve_fiber_corner_smoothing_params(
     spec: ConformalLatticeSpec,
     *,
     fiber_deposited_width_mm: float | None = None,
+    fiber_pair_clearance_mm: float | None = None,
 ) -> dict[str, object]:
     """Single source of truth for resolving separated Plan A v2 fiber smoothing parameters."""
 
@@ -690,7 +691,11 @@ def resolve_fiber_corner_smoothing_params(
         if fiber_deposited_width_mm is not None
         else float(lat.get("fiber_deposited_width_mm", DEFAULT_FIBER_DEPOSITED_WIDTH_MM))
     )
-    pair_clr = float(lat.get("fiber_pair_clearance_mm", DEFAULT_FIBER_PAIR_CLEARANCE_MM))
+    pair_clr = (
+        float(fiber_pair_clearance_mm)
+        if fiber_pair_clearance_mm is not None
+        else float(lat.get("fiber_pair_clearance_mm", DEFAULT_FIBER_PAIR_CLEARANCE_MM))
+    )
     nominal_tow_width = float(spec.manufacturing.get("nominal_bead_width_mm", _TOW_WIDTH_MM))
     stagger_enabled = bool(lat.get("resin_staggered_seam_enabled", False))
     stagger_offset = float(lat.get("resin_staggered_seam_offset_mm", DEFAULT_RESIN_STAGGERED_SEAM_OFFSET_MM))
@@ -1618,6 +1623,7 @@ def embed_fiber_smoothed_course_plan(
     *,
     max_segment_length_mm: float | None = DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM,
     fiber_deposited_width_mm: float | None = None,
+    fiber_pair_clearance_mm: float | None = None,
     fiber_layer_height_mm: float = 0.0,
 ) -> tuple[
     FiberSmoothedCoursePlan,
@@ -1628,6 +1634,7 @@ def embed_fiber_smoothed_course_plan(
     resolved = resolve_fiber_corner_smoothing_params(
         spec,
         fiber_deposited_width_mm=fiber_deposited_width_mm,
+        fiber_pair_clearance_mm=fiber_pair_clearance_mm,
     )
     smoothed = build_fiber_smoothed_course_plan(
         plan,

@@ -56,6 +56,7 @@ def prepare_material_source(spec, core_params, params=None, *, progress=None, ph
         validate_fill_ratio=False,
         fiber_layer_height_mm=fiber_layer_height_mm,
         fiber_deposited_width_mm=fiber_line_width_mm,
+        fiber_pair_clearance_mm=resolved_fiber.fiber_pair_clearance_mm,
         # Plan resin layers independently of fiber. Fiber interfaces are
         # selected on that grid and get a local Z lift afterward.
         plan_for_continuous_fiber=conformal_fiber_enabled,

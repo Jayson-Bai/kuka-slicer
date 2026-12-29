@@ -168,6 +168,7 @@ def run_conformal_lattice_pipeline(
     physical_layer_height_mm: float | None = None,
     fiber_layer_height_mm: float | None = None,
     fiber_deposited_width_mm: float | None = None,
+    fiber_pair_clearance_mm: float | None = None,
     plan_for_continuous_fiber: bool = False,
     include_fiber_courses: bool = True,
     resin_only_reference_height_mm: float | None = None,
@@ -316,6 +317,7 @@ def run_conformal_lattice_pipeline(
                 spec,
                 layer_embedding,
                 fiber_deposited_width_mm=fiber_deposited_width_mm,
+                fiber_pair_clearance_mm=fiber_pair_clearance_mm,
                 fiber_layer_height_mm=float(fiber_layer_height_mm or 0.0),
             )
         )

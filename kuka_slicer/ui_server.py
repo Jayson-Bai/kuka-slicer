@@ -2363,11 +2363,13 @@ def _build_conformal_design_preview_payload(
     fiber_h_mm = float(resolved_fiber.fiber_layer_height_mm) if fiber_enabled else 0.0
     fiber_dep_w_mm = float(resolved_fiber.fiber_deposited_width_mm)
     fiber_diam_mm = float(resolved_fiber.fiber_filament_diameter_mm)
+    fiber_clr_mm = float(resolved_fiber.fiber_pair_clearance_mm)
     smoothed_fiber_plan = None
     if fiber_enabled and fiber_indices and fiber_corner_smoothing:
         resolved_sm = resolve_fiber_corner_smoothing_params(
             spec,
             fiber_deposited_width_mm=fiber_dep_w_mm,
+            fiber_pair_clearance_mm=fiber_clr_mm,
         )
         smoothed_fiber_plan = build_fiber_smoothed_course_plan(
             plan,
@@ -2550,6 +2552,8 @@ def _build_conformal_design_preview_payload(
         core_params=core,
         fiber_line_width_mm=fiber_dep_w_mm,
         fiber_filament_diameter_mm=fiber_diam_mm,
+        fiber_layer_height_mm=float(resolved_fiber.fiber_layer_height_mm),
+        fiber_pair_clearance_mm=fiber_clr_mm,
     )
     material_usage = {
         "source": "estimate",
@@ -2676,29 +2680,19 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
                 from .conformal_lattice.material_estimate import estimate_material
                 from .surface_preview.server import _query_bool, conformal_lattice_config_payload
 
-                params = parse_qs(parsed.query)
+                params = _parse_query_preserving_optional_blanks(parsed.query)
                 config = conformal_lattice_config_payload(params)
                 parsed_core = None
                 if any(k.startswith("core_") for k in params):
                     _ensure_offline_planner_import_paths()
                     process_params_mod = importlib.import_module("external_npz_preprocessor.process_params")
                     parsed_core = _parse_core_process_params(params, process_params_mod)
-                fiber_line_width_mm = (
-                    _optional_float_param(params, "conformal_fiber_line_width_mm")
-                    if "conformal_fiber_line_width_mm" in params
-                    else None
-                )
-                fiber_filament_diameter_mm = (
-                    _optional_float_param(params, "conformal_fiber_filament_diameter_mm")
-                    if "conformal_fiber_filament_diameter_mm" in params
-                    else None
-                )
+                runtime_fiber_overrides = _extract_runtime_conformal_fiber_overrides(params)
                 result = estimate_material(
                     config,
                     fiber_enabled=_query_bool(params, "material_fiber_enabled", True),
                     core_params=parsed_core,
-                    fiber_line_width_mm=fiber_line_width_mm,
-                    fiber_filament_diameter_mm=fiber_filament_diameter_mm,
+                    **runtime_fiber_overrides,
                 )
             except (ValueError, TypeError, RuntimeError, OSError) as exc:
                 self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
@@ -4455,7 +4449,7 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
         if content_type.startswith("multipart/form-data"):
             return _parse_multipart_form(content_type, body)
 
-        params = parse_qs(query)
+        params = _parse_query_preserving_optional_blanks(query)
         filename = params.get("filename", ["input.stl"])[0]
         return params, {"stl_file": (filename, body)}
 
@@ -4579,6 +4573,66 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+
+_OPTIONAL_BLANKABLE_QUERY_KEYS = frozenset(
+    {
+        "core_resin_layer_start_prime",
+        "core_resin_layer_end_retract",
+        "core_resin_e_override",
+        "core_fiber_corner_max_tangential_accel",
+        "core_fiber_corner_max_tangential_decel",
+        "core_fiber_corner_max_normal_accel",
+        "core_fiber_corner_max_jerk",
+        "conformal_fiber_line_width_mm",
+        "conformal_fiber_filament_diameter_mm",
+        "conformal_fiber_layer_height_mm",
+        "conformal_fiber_pair_clearance_mm",
+    }
+)
+
+
+def _parse_query_preserving_optional_blanks(query: str) -> dict[str, list[str]]:
+    """Parse URL query preserving explicit blank values for clearable optional overrides."""
+
+    raw = parse_qs(query, keep_blank_values=True)
+    out: dict[str, list[str]] = {}
+    for key, vals in raw.items():
+        non_empty = [v for v in vals if v != ""]
+        if non_empty:
+            out[key] = non_empty
+        elif key in _OPTIONAL_BLANKABLE_QUERY_KEYS:
+            out[key] = [""]
+    return out
+
+
+def _extract_runtime_conformal_fiber_overrides(
+    params: dict[str, list[str]],
+) -> dict[str, float | None]:
+    """Extract explicit runtime conformal fiber overrides shared by estimate and preview."""
+
+    return {
+        "fiber_line_width_mm": (
+            _optional_float_param(params, "conformal_fiber_line_width_mm")
+            if "conformal_fiber_line_width_mm" in params
+            else None
+        ),
+        "fiber_filament_diameter_mm": (
+            _optional_float_param(params, "conformal_fiber_filament_diameter_mm")
+            if "conformal_fiber_filament_diameter_mm" in params
+            else None
+        ),
+        "fiber_layer_height_mm": (
+            _optional_float_param(params, "conformal_fiber_layer_height_mm")
+            if "conformal_fiber_layer_height_mm" in params
+            else None
+        ),
+        "fiber_pair_clearance_mm": (
+            _optional_float_param(params, "conformal_fiber_pair_clearance_mm")
+            if "conformal_fiber_pair_clearance_mm" in params
+            else None
+        ),
+    }
 
 
 def _float_param(params: dict[str, list[str]], name: str, default: float) -> float:
@@ -4866,6 +4920,26 @@ def _parse_core_process_params(
             params,
             "core_fiber_corner_min_speed_ratio",
             fiber_defaults.corner_min_speed_ratio,
+        ),
+        corner_max_tangential_accel_mm_s2=(
+            _optional_float_param(params, "core_fiber_corner_max_tangential_accel")
+            if "core_fiber_corner_max_tangential_accel" in params
+            else getattr(fiber_defaults, "corner_max_tangential_accel_mm_s2", None)
+        ),
+        corner_max_tangential_decel_mm_s2=(
+            _optional_float_param(params, "core_fiber_corner_max_tangential_decel")
+            if "core_fiber_corner_max_tangential_decel" in params
+            else getattr(fiber_defaults, "corner_max_tangential_decel_mm_s2", None)
+        ),
+        corner_max_normal_accel_mm_s2=(
+            _optional_float_param(params, "core_fiber_corner_max_normal_accel")
+            if "core_fiber_corner_max_normal_accel" in params
+            else getattr(fiber_defaults, "corner_max_normal_accel_mm_s2", None)
+        ),
+        corner_max_jerk_mm_s3=(
+            _optional_float_param(params, "core_fiber_corner_max_jerk")
+            if "core_fiber_corner_max_jerk" in params
+            else getattr(fiber_defaults, "corner_max_jerk_mm_s3", None)
         ),
         lead_in_enabled=_bool_param(
             params,

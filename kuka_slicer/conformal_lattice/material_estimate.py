@@ -148,6 +148,8 @@ def _compute_fast_estimate(
     core_explicit,
     fiber_line_width_mm: float | None = None,
     fiber_filament_diameter_mm: float | None = None,
+    fiber_layer_height_mm: float | None = None,
+    fiber_pair_clearance_mm: float | None = None,
 ):
     from ..ui_server import _core_print_params_path
     from .contracts import load_conformal_lattice_spec
@@ -187,10 +189,13 @@ def _compute_fast_estimate(
         core_params=core,
         fiber_deposited_width_mm=fiber_line_width_mm,
         fiber_filament_diameter_mm=fiber_filament_diameter_mm,
+        fiber_layer_height_mm=fiber_layer_height_mm,
+        fiber_pair_clearance_mm=fiber_pair_clearance_mm,
     )
     fiber_h = float(resolved_fiber.fiber_layer_height_mm) if fiber_enabled else 0.0
     fiber_w = float(resolved_fiber.fiber_deposited_width_mm)
     fiber_d = float(resolved_fiber.fiber_filament_diameter_mm)
+    fiber_clr = float(resolved_fiber.fiber_pair_clearance_mm)
     coast_distance_mm = max(0.0, float(getattr(resin, "coast_distance_mm", 0.0)))
     layer_last_coast_distance_mm = _resolve_layer_last_coast_distance_mm(core)
     dyn_config = DynamicResinExtrusionConfig(
@@ -221,6 +226,7 @@ def _compute_fast_estimate(
         resolved_smooth = resolve_fiber_corner_smoothing_params(
             spec,
             fiber_deposited_width_mm=fiber_w,
+            fiber_pair_clearance_mm=fiber_clr,
         )
         smoothed_fiber_plan = build_fiber_smoothed_course_plan(
             plan,
@@ -371,9 +377,10 @@ def _compute_fast_estimate(
         "resin_e_per_mm": float(resin.e_per_mm()),
         "fiber_e_per_mm": float(fiber.e_per_mm()),
         "resin_layer_height_mm": float(resin.layer_height_mm),
-        "fiber_layer_height_mm": float(fiber.layer_height_mm),
+        "fiber_layer_height_mm": float(resolved_fiber.fiber_layer_height_mm),
         "fiber_filament_diameter_mm": fiber_d,
         "fiber_line_width_mm": fiber_w,
+        "fiber_pair_clearance_mm": fiber_clr,
         "resolved_fiber_process_params": resolved_fiber.to_report_dict(),
         "resin_extrusion_scale": float(resin.extrusion_scale),
         "resin_coast_distance_mm": coast_distance_mm,
@@ -411,6 +418,8 @@ def estimate_material(
     exact=False,
     fiber_line_width_mm: float | None = None,
     fiber_filament_diameter_mm: float | None = None,
+    fiber_layer_height_mm: float | None = None,
+    fiber_pair_clearance_mm: float | None = None,
 ):
     from ..ui_server import _load_core_print_params, _load_prusa_params
     core_explicit = core_params is not None
@@ -435,6 +444,8 @@ def estimate_material(
         brim_key,
         None if fiber_line_width_mm is None else float(fiber_line_width_mm),
         None if fiber_filament_diameter_mm is None else float(fiber_filament_diameter_mm),
+        None if fiber_layer_height_mm is None else float(fiber_layer_height_mm),
+        None if fiber_pair_clearance_mm is None else float(fiber_pair_clearance_mm),
     )
     with _estimate_cache_lock:
         cached = _estimate_cache.get(cache_key)
@@ -451,6 +462,8 @@ def estimate_material(
             include_auxiliary=include_auxiliary,
             fiber_line_width_mm=fiber_line_width_mm,
             fiber_filament_diameter_mm=fiber_filament_diameter_mm,
+            fiber_layer_height_mm=fiber_layer_height_mm,
+            fiber_pair_clearance_mm=fiber_pair_clearance_mm,
         )
     else:
         result = _compute_fast_estimate(
@@ -460,6 +473,8 @@ def estimate_material(
             core_explicit=core_explicit,
             fiber_line_width_mm=fiber_line_width_mm,
             fiber_filament_diameter_mm=fiber_filament_diameter_mm,
+            fiber_layer_height_mm=fiber_layer_height_mm,
+            fiber_pair_clearance_mm=fiber_pair_clearance_mm,
         )
     with _estimate_cache_lock:
         if len(_estimate_cache) >= _ESTIMATE_CACHE_LIMIT:
@@ -478,6 +493,8 @@ def _compute_exact_estimate(
     include_auxiliary,
     fiber_line_width_mm: float | None = None,
     fiber_filament_diameter_mm: float | None = None,
+    fiber_layer_height_mm: float | None = None,
+    fiber_pair_clearance_mm: float | None = None,
 ):
     """Authoritative-source estimate with course ordering and Core fitting.
 
@@ -496,12 +513,18 @@ def _compute_exact_estimate(
         core_params=core,
         fiber_deposited_width_mm=fiber_line_width_mm,
         fiber_filament_diameter_mm=fiber_filament_diameter_mm,
+        fiber_layer_height_mm=fiber_layer_height_mm,
+        fiber_pair_clearance_mm=fiber_pair_clearance_mm,
     )
     source_params: dict[str, list[str]] = {"conformal_fiber_enabled": [str(fiber_enabled).lower()]}
     if fiber_line_width_mm is not None:
         source_params["conformal_fiber_line_width_mm"] = [str(float(fiber_line_width_mm))]
     if fiber_filament_diameter_mm is not None:
         source_params["conformal_fiber_filament_diameter_mm"] = [str(float(fiber_filament_diameter_mm))]
+    if fiber_layer_height_mm is not None:
+        source_params["conformal_fiber_layer_height_mm"] = [str(float(fiber_layer_height_mm))]
+    if fiber_pair_clearance_mm is not None:
+        source_params["conformal_fiber_pair_clearance_mm"] = [str(float(fiber_pair_clearance_mm))]
     job, run, _, _ = prepare_material_source(spec, core, source_params)
     coast_distance_mm = max(0.0, float(getattr(core.resin, "coast_distance_mm", 0.0)))
     layer_last_coast_distance_mm = _resolve_layer_last_coast_distance_mm(core)
@@ -541,6 +564,8 @@ def _compute_exact_estimate(
         fiber_e_per_mm=core.fiber.e_per_mm(),
         fiber_line_width_mm=float(resolved_fiber.fiber_deposited_width_mm),
         fiber_filament_diameter_mm=float(resolved_fiber.fiber_filament_diameter_mm),
+        fiber_layer_height_mm=float(resolved_fiber.fiber_layer_height_mm),
+        fiber_pair_clearance_mm=float(resolved_fiber.fiber_pair_clearance_mm),
         resolved_fiber_process_params=resolved_fiber.to_report_dict(),
         resin_coast_distance_mm=coast_distance_mm,
         resin_layer_last_coast_distance_mm=layer_last_coast_distance_mm,

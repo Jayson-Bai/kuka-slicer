@@ -868,6 +868,14 @@ def _rectangular_lattice_config_payload(
         config["lattice"]["fiber_pair_clearance_mm"] = _query_float(  # type: ignore[index]
             params, "fiber_pair_clearance_mm", 0.10, positive=False
         )
+    if "fiber_filament_diameter_mm" in params:
+        config["lattice"]["fiber_filament_diameter_mm"] = _query_float(  # type: ignore[index]
+            params, "fiber_filament_diameter_mm", 0.60, positive=True
+        )
+    if "fiber_layer_height_mm" in params:
+        config["lattice"]["fiber_layer_height_mm"] = _query_float(  # type: ignore[index]
+            params, "fiber_layer_height_mm", 0.10, positive=False
+        )
     if "bending_span_mm" in params:
         config["part"]["bending_fixture"] = {  # type: ignore[index]
             "mode": "symmetric_three_point_y_lines",

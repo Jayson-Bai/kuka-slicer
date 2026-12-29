@@ -212,6 +212,14 @@ def load_conformal_lattice_spec(data: bytes | str | Mapping[str, object]) -> Con
         pair_clr = _finite(lattice["fiber_pair_clearance_mm"], "lattice.fiber_pair_clearance_mm")
         if pair_clr < 0.0 or pair_clr > 2.0:
             raise ValueError("lattice.fiber_pair_clearance_mm must be in [0, 2.0]")
+    if "fiber_filament_diameter_mm" in lattice:
+        fib_diam = _finite(lattice["fiber_filament_diameter_mm"], "lattice.fiber_filament_diameter_mm")
+        if fib_diam <= 0.05 or fib_diam > 3.0:
+            raise ValueError("lattice.fiber_filament_diameter_mm must be in (0.05, 3.0]")
+    if "fiber_layer_height_mm" in lattice:
+        fib_h = _finite(lattice["fiber_layer_height_mm"], "lattice.fiber_layer_height_mm")
+        if fib_h < 0.0 or fib_h > 2.0:
+            raise ValueError("lattice.fiber_layer_height_mm must be in [0, 2.0]")
     min_bend_r_val = 1.0
     if "fiber_corner_min_radius_mm" in lattice:
         min_bend_r_val = _finite(lattice["fiber_corner_min_radius_mm"], "lattice.fiber_corner_min_radius_mm")
