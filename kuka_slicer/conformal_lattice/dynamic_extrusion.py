@@ -37,6 +37,7 @@ path in the part coordinate frame (before build-plate XY translation) using:
 
 from __future__ import annotations
 
+import bisect
 from collections import deque
 from dataclasses import dataclass
 import math
@@ -676,29 +677,55 @@ def _build_protected_breakpoint_grid(
                 interval_ids = np.clip(
                     np.searchsorted(base, cand, side="right") - 1, 0, base.size - 2
                 )
-                # Process each populated interval independently (preserves t -> 1 - t symmetry).
-                iv_splits = np.flatnonzero(np.diff(interval_ids) > 0) + 1
-                iv_starts = np.r_[0, iv_splits]
-                iv_ends = np.r_[iv_splits, cand.size]
-                for a_i, b_i in zip(iv_starts.tolist(), iv_ends.tolist()):
-                    sub = cand[a_i:b_i]
-                    c_splits = np.flatnonzero(np.diff(sub) >= min_dt) + 1
-                    c_starts = np.r_[0, c_splits]
-                    c_ends = np.r_[c_splits, sub.size]
-                    for cs, ce in zip(c_starts.tolist(), c_ends.tolist()):
-                        cl = sub[cs:ce]
-                        span = float(cl[-1] - cl[0])
-                        if span <= 2.0 * min_dt + 1e-12:
-                            kept_extra.append(float(np.mean(cl)))
+                cand_list = cand.tolist()
+                iv_list = interval_ids.tolist()
+                n_cand = len(cand_list)
+                two_min_dt = 2.0 * min_dt + 1e-12
+                min_dt_safe = max(min_dt, 1e-12)
+                pos = 0
+                while pos < n_cand:
+                    cur_iv = iv_list[pos]
+                    end_iv = pos + 1
+                    while end_iv < n_cand and iv_list[end_iv] == cur_iv:
+                        end_iv += 1
+                    # Cluster candidates inside this base interval symmetrically.
+                    c_start = pos
+                    c_sum = cand_list[pos]
+                    c_prev = c_sum
+                    c_cnt = 1
+                    for j in range(pos + 1, end_iv):
+                        v = cand_list[j]
+                        if v - c_prev >= min_dt:
+                            span = c_prev - cand_list[c_start]
+                            if span <= two_min_dt:
+                                kept_extra.append(c_sum / c_cnt)
+                            else:
+                                n_bins = max(2, int(math.floor(span / min_dt_safe)))
+                                if span / float(n_bins) < min_dt:
+                                    n_bins = max(1, n_bins - 1)
+                                lo_v = cand_list[c_start]
+                                inv_nb = 1.0 / float(n_bins)
+                                for b_k in range(n_bins + 1):
+                                    kept_extra.append(lo_v + span * (b_k * inv_nb))
+                            c_start = j
+                            c_sum = v
+                            c_cnt = 1
                         else:
-                            # Bounded-span symmetric subdivision across dense chains.
-                            n_bins = max(2, int(math.floor(span / max(min_dt, 1e-12))))
-                            # Distribute n_bins + 1 interior reps symmetrically in [cl[0], cl[-1]].
-                            step = span / float(n_bins)
-                            if step < min_dt:
-                                n_bins = max(1, n_bins - 1)
-                            reps = np.linspace(float(cl[0]), float(cl[-1]), n_bins + 1, dtype=np.float64)
-                            kept_extra.extend(reps.tolist())
+                            c_sum += v
+                            c_cnt += 1
+                        c_prev = v
+                    span = c_prev - cand_list[c_start]
+                    if span <= two_min_dt:
+                        kept_extra.append(c_sum / c_cnt)
+                    else:
+                        n_bins = max(2, int(math.floor(span / min_dt_safe)))
+                        if span / float(n_bins) < min_dt:
+                            n_bins = max(1, n_bins - 1)
+                        lo_v = cand_list[c_start]
+                        inv_nb = 1.0 / float(n_bins)
+                        for b_k in range(n_bins + 1):
+                            kept_extra.append(lo_v + span * (b_k * inv_nb))
+                    pos = end_iv
                 if kept_extra:
                     out = np.sort(np.concatenate((base, np.asarray(kept_extra, dtype=np.float64))))
                 else:
@@ -733,11 +760,22 @@ def _merge_sorted_t_symmetric(raw_t: np.ndarray, min_dt: float) -> np.ndarray:
     interior = vals[(vals > min_dt) & (vals < 1.0 - min_dt)]
     if interior.size == 0:
         return np.array([0.0, 1.0], dtype=np.float64)
-    splits = np.flatnonzero(np.diff(interior) >= min_dt) + 1
-    starts = np.r_[0, splits]
-    ends = np.r_[splits, interior.size]
-    centers = [float(np.mean(interior[s:e])) for s, e in zip(starts.tolist(), ends.tolist())]
-    return np.asarray([0.0, *centers, 1.0], dtype=np.float64)
+    in_list = interior.tolist()
+    centers: list[float] = [0.0]
+    c_sum = c_prev = in_list[0]
+    c_cnt = 1
+    for v in in_list[1:]:
+        if v - c_prev >= min_dt:
+            centers.append(c_sum / c_cnt)
+            c_sum = v
+            c_cnt = 1
+        else:
+            c_sum += v
+            c_cnt += 1
+        c_prev = v
+    centers.append(c_sum / c_cnt)
+    centers.append(1.0)
+    return np.asarray(centers, dtype=np.float64)
 
 
 def _merge_1d_intervals_union(intervals: list[tuple[float, float]]) -> list[tuple[float, float]]:
@@ -791,9 +829,12 @@ def _build_segment_breakpoints(
     p_max_xy = np.max(pts_xy, axis=0)
     max_w_i = float(np.max(target_widths)) if len(target_widths) else 2.0
 
-    # Pre-filter candidate neighbor resin and fiber segments against whole-path AABB.
-    r_cand_a = r_cand_b = r_cand_bmin = r_cand_bmax = r_cand_uxy = None
+    # Pre-filter candidate neighbor resin and fiber segments against whole-path AABB,
+    # sorted by bmin_x for exact O(log N) zero-copy slice culling via max_dx.
+    r_ax = r_ay = r_bx = r_by = r_bmin_x = r_bmin_y = r_bmax_x = r_bmax_y = r_ux = r_uy = None
     r_cand_pid = r_cand_lidx = None
+    r_bmin_x_list: list[float] | None = None
+    r_max_dx = 0.0
     r_pad = 0.0
     if same_layer_resin_table is not None:
         max_w_j = float(np.max(same_layer_resin_table.seg_width))
@@ -806,6 +847,8 @@ def _build_segment_breakpoints(
         )
         r_idx = np.flatnonzero(rmask)
         if r_idx.size > 0:
+            r_order = np.argsort(same_layer_resin_table.bbox_min_xy[r_idx, 0], kind="mergesort")
+            r_idx = r_idx[r_order]
             r_cand_a = same_layer_resin_table.seg_a[r_idx, :2]
             r_cand_b = same_layer_resin_table.seg_b[r_idx, :2]
             r_cand_bmin = same_layer_resin_table.bbox_min_xy[r_idx]
@@ -813,10 +856,24 @@ def _build_segment_breakpoints(
             r_u = same_layer_resin_table.seg_unit[r_idx, :2]
             r_un = np.linalg.norm(r_u, axis=1, keepdims=True)
             r_cand_uxy = np.where(r_un > 1e-12, r_u / np.maximum(r_un, 1e-12), np.array([1.0, 0.0]))
+            r_ax = np.ascontiguousarray(r_cand_a[:, 0])
+            r_ay = np.ascontiguousarray(r_cand_a[:, 1])
+            r_bx = np.ascontiguousarray(r_cand_b[:, 0])
+            r_by = np.ascontiguousarray(r_cand_b[:, 1])
+            r_bmin_x = np.ascontiguousarray(r_cand_bmin[:, 0])
+            r_bmin_y = np.ascontiguousarray(r_cand_bmin[:, 1])
+            r_bmax_x = np.ascontiguousarray(r_cand_bmax[:, 0])
+            r_bmax_y = np.ascontiguousarray(r_cand_bmax[:, 1])
+            r_ux = np.ascontiguousarray(r_cand_uxy[:, 0])
+            r_uy = np.ascontiguousarray(r_cand_uxy[:, 1])
             r_cand_pid = same_layer_resin_table.seg_path_id[r_idx]
             r_cand_lidx = same_layer_resin_table.seg_local_idx[r_idx]
+            r_max_dx = float(np.max(r_bmax_x - r_bmin_x))
+            r_bmin_x_list = r_bmin_x.tolist()
 
-    f_cand_a = f_cand_b = f_cand_bmin = f_cand_bmax = f_cand_uxy = None
+    f_ax = f_ay = f_bx = f_by = f_bmin_x = f_bmin_y = f_bmax_x = f_bmax_y = f_ux = f_uy = None
+    f_bmin_x_list: list[float] | None = None
+    f_max_dx = 0.0
     f_pad = 0.0
     if prev_fiber_table is not None and fiber_width_mm > 0.0:
         f_pad = 0.5 * max_w_i + 0.5 * float(fiber_width_mm) + 0.35
@@ -828,6 +885,8 @@ def _build_segment_breakpoints(
         )
         f_idx = np.flatnonzero(fmask)
         if f_idx.size > 0:
+            f_order = np.argsort(prev_fiber_table.bbox_min_xy[f_idx, 0], kind="mergesort")
+            f_idx = f_idx[f_order]
             f_cand_a = prev_fiber_table.seg_a[f_idx, :2]
             f_cand_b = prev_fiber_table.seg_b[f_idx, :2]
             f_cand_bmin = prev_fiber_table.bbox_min_xy[f_idx]
@@ -835,115 +894,163 @@ def _build_segment_breakpoints(
             f_u = prev_fiber_table.seg_unit[f_idx, :2]
             f_un = np.linalg.norm(f_u, axis=1, keepdims=True)
             f_cand_uxy = np.where(f_un > 1e-12, f_u / np.maximum(f_un, 1e-12), np.array([1.0, 0.0]))
+            f_ax = np.ascontiguousarray(f_cand_a[:, 0])
+            f_ay = np.ascontiguousarray(f_cand_a[:, 1])
+            f_bx = np.ascontiguousarray(f_cand_b[:, 0])
+            f_by = np.ascontiguousarray(f_cand_b[:, 1])
+            f_bmin_x = np.ascontiguousarray(f_cand_bmin[:, 0])
+            f_bmin_y = np.ascontiguousarray(f_cand_bmin[:, 1])
+            f_bmax_x = np.ascontiguousarray(f_cand_bmax[:, 0])
+            f_bmax_y = np.ascontiguousarray(f_cand_bmax[:, 1])
+            f_ux = np.ascontiguousarray(f_cand_uxy[:, 0])
+            f_uy = np.ascontiguousarray(f_cand_uxy[:, 1])
+            f_max_dx = float(np.max(f_bmax_x - f_bmin_x))
+            f_bmin_x_list = f_bmin_x.tolist()
 
     owner_parts: list[np.ndarray] = []
     ts_parts: list[np.ndarray] = []
     te_parts: list[np.ndarray] = []
     sub_counts = np.ones(seg_count, dtype=np.int64)
+    dep_list = depositing.tolist()
+    ds_list = ds_xy.tolist()
+    tw_list = target_widths.tolist()
+    px_list = pts_xy[:, 0].tolist()
+    py_list = pts_xy[:, 1].tolist()
+    base_grid_cache: dict[int, np.ndarray] = {}
+    arr_0 = np.asarray([0.0], dtype=np.float64)
+    arr_1 = np.asarray([1.0], dtype=np.float64)
 
     for s in range(seg_count):
-        seg_len_xy = float(ds_xy[s])
-        if (not bool(depositing[s])) or seg_len_xy <= 0.02:
+        seg_len_xy = ds_list[s]
+        if (not dep_list[s]) or seg_len_xy <= 0.02:
             owner_parts.append(np.asarray([s], dtype=np.int64))
-            ts_parts.append(np.asarray([0.0], dtype=np.float64))
-            te_parts.append(np.asarray([1.0], dtype=np.float64))
+            ts_parts.append(arr_0)
+            te_parts.append(arr_1)
             sub_counts[s] = 1
             continue
 
         n_u = max(1, int(math.ceil(seg_len_xy / _MAX_INTEGRATION_STEP_MM)))
-        p0 = pts_xy[s]
-        p1 = pts_xy[s + 1]
-        d_xy = p1 - p0
-        u_xy = d_xy / seg_len_xy
+        p0x = px_list[s]
+        p0y = py_list[s]
+        p1x = px_list[s + 1]
+        p1y = py_list[s + 1]
         inv_len = 1.0 / seg_len_xy
-        s_min_x = min(float(p0[0]), float(p1[0]))
-        s_max_x = max(float(p0[0]), float(p1[0]))
-        s_min_y = min(float(p0[1]), float(p1[1]))
-        s_max_y = max(float(p0[1]), float(p1[1]))
+        ux = (p1x - p0x) * inv_len
+        uy = (p1y - p0y) * inv_len
+        s_min_x = p0x if p0x <= p1x else p1x
+        s_max_x = p1x if p0x <= p1x else p0x
+        s_min_y = p0y if p0y <= p1y else p1y
+        s_max_y = p1y if p0y <= p1y else p0y
 
         extra_t: list[np.ndarray] = []
 
         has_oblique_fiber_near = False
-        if f_cand_a is not None:
-            near_f = (
-                (f_cand_bmax[:, 0] >= s_min_x - f_pad)
-                & (f_cand_bmin[:, 0] <= s_max_x + f_pad)
-                & (f_cand_bmax[:, 1] >= s_min_y - f_pad)
-                & (f_cand_bmin[:, 1] <= s_max_y + f_pad)
-            )
-            if np.any(near_f):
-                idx_f = np.flatnonzero(near_f)
-                abs_cos_f = np.abs(f_cand_uxy[idx_f, 0] * u_xy[0] + f_cand_uxy[idx_f, 1] * u_xy[1])
+        if f_ax is not None:
+            assert f_bmin_x_list is not None
+            qx0 = s_min_x - f_pad
+            qx1 = s_max_x + f_pad
+            flo = bisect.bisect_left(f_bmin_x_list, qx0 - f_max_dx)
+            fhi = bisect.bisect_right(f_bmin_x_list, qx1)
+            if fhi > flo:
+                near_f = (
+                    (f_bmax_x[flo:fhi] >= qx0)
+                    & (f_bmax_y[flo:fhi] >= s_min_y - f_pad)
+                    & (f_bmin_y[flo:fhi] <= s_max_y + f_pad)
+                )
+                idx_f = (flo + np.flatnonzero(near_f)) if near_f.any() else None
+            else:
+                idx_f = None
+            if idx_f is not None:
+                abs_cos_f = np.abs(f_ux[idx_f] * ux + f_uy[idx_f] * uy)
                 par_mask = abs_cos_f >= _FIBER_PARALLEL_COS
                 # Project endpoints of ALL nearby fiber segments (parallel and oblique/curved
                 # arcs alike) so resin micro-segments resolve curved fiber entry/exit boundaries.
-                endpts = np.vstack((f_cand_a[idx_f], f_cand_b[idx_f]))
-                rel = endpts - p0[None, :]
-                t_proj = (rel[:, 0] * u_xy[0] + rel[:, 1] * u_xy[1]) * inv_len
-                d_lat = np.abs(rel[:, 0] * (-u_xy[1]) + rel[:, 1] * u_xy[0])
-                keep = (t_proj > 1e-4) & (t_proj < 1.0 - 1e-4) & (d_lat <= f_pad)
-                if np.any(keep):
-                    extra_t.append(t_proj[keep])
-                if np.any(~par_mask):
-                    obl_idx = idx_f[~par_mask]
-                    # Also project oblique fiber segment intersections with the resin centerline
-                    # and +/- half-width bounds onto the resin segment axis.
-                    fa_o = f_cand_a[obl_idx]
-                    fb_o = f_cand_b[obl_idx]
-                    fab_o = fb_o - fa_o
-                    rel_a = fa_o - p0[None, :]
-                    rel_b = fb_o - p0[None, :]
-                    lat_a = rel_a[:, 0] * (-u_xy[1]) + rel_a[:, 1] * u_xy[0]
-                    lat_b = rel_b[:, 0] * (-u_xy[1]) + rel_b[:, 1] * u_xy[0]
-                    ax_a = (rel_a[:, 0] * u_xy[0] + rel_a[:, 1] * u_xy[1]) * inv_len
-                    ax_b = (rel_b[:, 0] * u_xy[0] + rel_b[:, 1] * u_xy[1]) * inv_len
-                    half_r_s = 0.5 * float(target_widths[s])
+                ra_x = f_ax[idx_f] - p0x
+                ra_y = f_ay[idx_f] - p0y
+                rb_x = f_bx[idx_f] - p0x
+                rb_y = f_by[idx_f] - p0y
+                ax_a_all = (ra_x * ux + ra_y * uy) * inv_len
+                ax_b_all = (rb_x * ux + rb_y * uy) * inv_len
+                lat_a_all = ra_x * (-uy) + ra_y * ux
+                lat_b_all = rb_x * (-uy) + rb_y * ux
+                keep_a = (ax_a_all > 1e-4) & (ax_a_all < 1.0 - 1e-4) & (np.abs(lat_a_all) <= f_pad)
+                if keep_a.any():
+                    extra_t.append(ax_a_all[keep_a])
+                keep_b = (ax_b_all > 1e-4) & (ax_b_all < 1.0 - 1e-4) & (np.abs(lat_b_all) <= f_pad)
+                if keep_b.any():
+                    extra_t.append(ax_b_all[keep_b])
+                if not par_mask.all():
+                    obl_sel = ~par_mask
+                    lat_a = lat_a_all[obl_sel]
+                    lat_b = lat_b_all[obl_sel]
+                    ax_a = ax_a_all[obl_sel]
+                    ax_b = ax_b_all[obl_sel]
+                    half_r_s = 0.5 * tw_list[s]
                     dlat_ab = lat_b - lat_a
                     non_const_lat = np.abs(dlat_ab) > 1e-9
-                    if np.any(non_const_lat):
+                    if non_const_lat.any():
+                        la_nc = lat_a[non_const_lat]
+                        dlat_nc = dlat_ab[non_const_lat]
+                        axa_nc = ax_a[non_const_lat]
+                        dax_nc = ax_b[non_const_lat] - axa_nc
                         for lat_lvl in (-half_r_s, 0.0, half_r_s):
-                            alpha_c = (lat_lvl - lat_a[non_const_lat]) / dlat_ab[non_const_lat]
+                            alpha_c = (lat_lvl - la_nc) / dlat_nc
                             in_f = (alpha_c >= 0.0) & (alpha_c <= 1.0)
-                            if np.any(in_f):
-                                t_cross = ax_a[non_const_lat][in_f] + alpha_c[in_f] * (
-                                    ax_b[non_const_lat][in_f] - ax_a[non_const_lat][in_f]
-                                )
+                            if in_f.any():
+                                t_cross = axa_nc[in_f] + alpha_c[in_f] * dax_nc[in_f]
                                 ok_c = (t_cross > 1e-4) & (t_cross < 1.0 - 1e-4)
-                                if np.any(ok_c):
+                                if ok_c.any():
                                     extra_t.append(t_cross[ok_c])
                                     has_oblique_fiber_near = True
                     # Refine step size where an oblique/curved fiber passes close to this resin edge.
-                    if np.any((np.minimum(np.abs(lat_a), np.abs(lat_b)) <= f_pad) & (np.maximum(ax_a, ax_b) > 0.0) & (np.minimum(ax_a, ax_b) < 1.0)):
+                    if ((np.minimum(np.abs(lat_a), np.abs(lat_b)) <= f_pad) & (np.maximum(ax_a, ax_b) > 0.0) & (np.minimum(ax_a, ax_b) < 1.0)).any():
                         has_oblique_fiber_near = True
 
-        if r_cand_a is not None:
-            near_r = (
-                (r_cand_bmax[:, 0] >= s_min_x - r_pad)
-                & (r_cand_bmin[:, 0] <= s_max_x + r_pad)
-                & (r_cand_bmax[:, 1] >= s_min_y - r_pad)
-                & (r_cand_bmin[:, 1] <= s_max_y + r_pad)
-            )
-            if np.any(near_r):
-                idx_r = np.flatnonzero(near_r)
+        if r_ax is not None:
+            assert r_bmin_x_list is not None
+            rqx0 = s_min_x - r_pad
+            rqx1 = s_max_x + r_pad
+            rlo = bisect.bisect_left(r_bmin_x_list, rqx0 - r_max_dx)
+            rhi = bisect.bisect_right(r_bmin_x_list, rqx1)
+            if rhi > rlo:
+                near_r = (
+                    (r_bmax_x[rlo:rhi] >= rqx0)
+                    & (r_bmax_y[rlo:rhi] >= s_min_y - r_pad)
+                    & (r_bmin_y[rlo:rhi] <= s_max_y + r_pad)
+                )
+                idx_r = (rlo + np.flatnonzero(near_r)) if near_r.any() else None
+            else:
+                idx_r = None
+            if idx_r is not None:
                 if self_path_id is not None:
                     not_adj = (r_cand_pid[idx_r] != self_path_id) | (np.abs(r_cand_lidx[idx_r] - s) > 1)
                     idx_r = idx_r[not_adj]
                 if idx_r.size > 0:
-                    par_r = np.abs(r_cand_uxy[idx_r, 0] * u_xy[0] + r_cand_uxy[idx_r, 1] * u_xy[1]) >= _RESIN_PARALLEL_COS
-                    if np.any(par_r):
+                    par_r = np.abs(r_ux[idx_r] * ux + r_uy[idx_r] * uy) >= _RESIN_PARALLEL_COS
+                    if par_r.any():
                         idx_r = idx_r[par_r]
-                        endpts = np.vstack((r_cand_a[idx_r], r_cand_b[idx_r]))
-                        rel = endpts - p0[None, :]
-                        t_proj = (rel[:, 0] * u_xy[0] + rel[:, 1] * u_xy[1]) * inv_len
-                        d_lat = np.abs(rel[:, 0] * (-u_xy[1]) + rel[:, 1] * u_xy[0])
-                        keep = (t_proj > 1e-4) & (t_proj < 1.0 - 1e-4) & (d_lat > 0.05) & (d_lat <= r_pad)
-                        if np.any(keep):
-                            extra_t.append(t_proj[keep])
+                        ra_x = r_ax[idx_r] - p0x
+                        ra_y = r_ay[idx_r] - p0y
+                        rb_x = r_bx[idx_r] - p0x
+                        rb_y = r_by[idx_r] - p0y
+                        ta = (ra_x * ux + ra_y * uy) * inv_len
+                        da = np.abs(ra_x * (-uy) + ra_y * ux)
+                        keep_ra = (ta > 1e-4) & (ta < 1.0 - 1e-4) & (da > 0.05) & (da <= r_pad)
+                        if keep_ra.any():
+                            extra_t.append(ta[keep_ra])
+                        tb = (rb_x * ux + rb_y * uy) * inv_len
+                        db = np.abs(rb_x * (-uy) + rb_y * ux)
+                        keep_rb = (tb > 1e-4) & (tb < 1.0 - 1e-4) & (db > 0.05) & (db <= r_pad)
+                        if keep_rb.any():
+                            extra_t.append(tb[keep_rb])
 
         if has_oblique_fiber_near:
             n_u = max(n_u, int(math.ceil(seg_len_xy / min(_MAX_INTEGRATION_STEP_MM, 0.5))))
 
-        base_grid = np.linspace(0.0, 1.0, n_u + 1, dtype=np.float64)
+        base_grid = base_grid_cache.get(n_u)
+        if base_grid is None:
+            base_grid = np.linspace(0.0, 1.0, n_u + 1, dtype=np.float64)
+            base_grid_cache[n_u] = base_grid
         max_dt = 1.0 / float(max(1, n_u))
         if not extra_t:
             grid = base_grid
@@ -1806,8 +1913,8 @@ def _clip_linear_interval_vec(
     v_hi: np.ndarray,
     x0: np.ndarray,
     c: np.ndarray,
-    bound_lo: np.ndarray,
-    bound_hi: np.ndarray,
+    bound_lo: float | np.ndarray,
+    bound_hi: float | np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Analytically clip [v_lo, v_hi] against bound_lo <= x0 + c * v <= bound_hi."""
     eps = 1e-12
@@ -1902,11 +2009,16 @@ def _clip_tangent_disk_interval_vec(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Analytically intersect f_xyz + v*f_b (|v| <= half_wf) with disk in resin tangent plane (r_t, r_b)."""
 
-    dc = f_xyz - center_xyz
-    x0 = np.sum(dc * r_t, axis=1)
-    y0 = np.sum(dc * r_b, axis=1)
-    cx = np.sum(f_b * r_t, axis=1)
-    cy = np.sum(f_b * r_b, axis=1)
+    dc0 = f_xyz[:, 0] - center_xyz[:, 0]
+    dc1 = f_xyz[:, 1] - center_xyz[:, 1]
+    dc2 = f_xyz[:, 2] - center_xyz[:, 2]
+    rt0, rt1, rt2 = r_t[:, 0], r_t[:, 1], r_t[:, 2]
+    rb0, rb1, rb2 = r_b[:, 0], r_b[:, 1], r_b[:, 2]
+    fb0, fb1, fb2 = f_b[:, 0], f_b[:, 1], f_b[:, 2]
+    x0 = dc0 * rt0 + dc1 * rt1 + dc2 * rt2
+    y0 = dc0 * rb0 + dc1 * rb1 + dc2 * rb2
+    cx = fb0 * rt0 + fb1 * rt1 + fb2 * rt2
+    cy = fb0 * rb0 + fb1 * rb1 + fb2 * rb2
 
     a_q = cx * cx + cy * cy
     b_q = x0 * cx + y0 * cy
@@ -1946,46 +2058,60 @@ def _build_fiber_spans_aligned_to_resin(
         return empty3, empty3, empty3, empty1, empty1
 
     has_re = len(resin_endpoints_xy) > 0
+    re_x = np.ascontiguousarray(resin_endpoints_xy[:, 0]) if has_re else None
+    re_y = np.ascontiguousarray(resin_endpoints_xy[:, 1]) if has_re else None
     fa_parts: list[np.ndarray] = []
     fb_parts: list[np.ndarray] = []
     fu_parts: list[np.ndarray] = []
     fl_parts: list[np.ndarray] = []
+    seg_lens = prev_fiber_table.seg_len.tolist()
+    bmin_x_all = prev_fiber_table.bbox_min_xy[:, 0].tolist()
+    bmin_y_all = prev_fiber_table.bbox_min_xy[:, 1].tolist()
+    bmax_x_all = prev_fiber_table.bbox_max_xy[:, 0].tolist()
+    bmax_y_all = prev_fiber_table.bbox_max_xy[:, 1].tolist()
+    inv_max_step = 1.0 / float(max_step_mm)
+    lin_cache: dict[int, np.ndarray] = {}
 
     for s in range(n_seg):
-        seg_len = float(prev_fiber_table.seg_len[s])
+        seg_len = seg_lens[s]
         if seg_len <= _LENGTH_EPSILON_MM:
             continue
         p0 = prev_fiber_table.seg_a[s]
         ab = prev_fiber_table.seg_ab[s]
         u3 = prev_fiber_table.seg_unit[s]
-        n_u = max(1, int(math.ceil(seg_len / float(max_step_mm))))
+        n_u = max(1, int(math.ceil(seg_len * inv_max_step)))
         extra_t: list[np.ndarray] = []
         if has_re:
-            ab_xy = ab[:2]
-            l_xy = float(math.hypot(float(ab_xy[0]), float(ab_xy[1])))
+            abx = float(ab[0])
+            aby = float(ab[1])
+            l_xy = math.hypot(abx, aby)
             if l_xy > 1e-9:
-                ux, uy = float(ab_xy[0]) / l_xy, float(ab_xy[1]) / l_xy
-                bmin = prev_fiber_table.bbox_min_xy[s] - pad_mm
-                bmax = prev_fiber_table.bbox_max_xy[s] + pad_mm
+                inv_lxy = 1.0 / l_xy
+                ux, uy = abx * inv_lxy, aby * inv_lxy
                 near = (
-                    (resin_endpoints_xy[:, 0] >= bmin[0])
-                    & (resin_endpoints_xy[:, 0] <= bmax[0])
-                    & (resin_endpoints_xy[:, 1] >= bmin[1])
-                    & (resin_endpoints_xy[:, 1] <= bmax[1])
+                    (re_x >= bmin_x_all[s] - pad_mm)
+                    & (re_x <= bmax_x_all[s] + pad_mm)
+                    & (re_y >= bmin_y_all[s] - pad_mm)
+                    & (re_y <= bmax_y_all[s] + pad_mm)
                 )
                 if np.any(near):
-                    rel = resin_endpoints_xy[near] - p0[:2][None, :]
-                    t_proj = (rel[:, 0] * ux + rel[:, 1] * uy) / l_xy
-                    d_lat = np.abs(rel[:, 0] * (-uy) + rel[:, 1] * ux)
+                    rx = re_x[near] - float(p0[0])
+                    ry = re_y[near] - float(p0[1])
+                    t_proj = (rx * ux + ry * uy) * inv_lxy
+                    d_lat = np.abs(rx * (-uy) + ry * ux)
                     keep = (t_proj > 1e-5) & (t_proj < 1.0 - 1e-5) & (d_lat <= pad_mm)
                     if np.any(keep):
                         extra_t.append(t_proj[keep])
+        base_g = lin_cache.get(n_u)
+        if base_g is None:
+            base_g = np.linspace(0.0, 1.0, n_u + 1, dtype=np.float64)
+            lin_cache[n_u] = base_g
         if extra_t:
-            raw_t = np.concatenate([np.linspace(0.0, 1.0, n_u + 1, dtype=np.float64), *extra_t])
+            raw_t = np.concatenate([base_g, *extra_t])
             min_dt = min(1e-4, 1e-3 / max(seg_len, 1.0))
             grid = _merge_sorted_t_symmetric(raw_t, min_dt)
         else:
-            grid = np.linspace(0.0, 1.0, n_u + 1, dtype=np.float64)
+            grid = base_g
         pts_g = p0[None, :] + grid[:, None] * ab[None, :]
         fa_parts.append(pts_g[:-1])
         fb_parts.append(pts_g[1:])
@@ -2305,6 +2431,80 @@ def _allocate_fiber_volumes_by_elementary_intervals(
     shared_bucket_xyz: dict[frozenset[int], np.ndarray] = {}
     uncovered_total = 0.0
 
+    # Pre-split contiguous 1-D arrays so hot-path clipping avoids strided slicing
+    # and repeatedly filtering zero-length micro-segments.
+    valid_r_all = r_len2 > 1e-18
+    r_bmin_x = np.ascontiguousarray(r_bmin_xy[:, 0])
+    r_bmin_y = np.ascontiguousarray(r_bmin_xy[:, 1])
+    r_bmax_x = np.ascontiguousarray(np.where(valid_r_all, r_bmax_xy[:, 0], -np.inf))
+    r_bmax_y = np.ascontiguousarray(r_bmax_xy[:, 1])
+    r_ax = np.ascontiguousarray(r_a[:, 0])
+    r_ay = np.ascontiguousarray(r_a[:, 1])
+    r_az = np.ascontiguousarray(r_a[:, 2])
+    r_tx = np.ascontiguousarray(r_t[:, 0])
+    r_ty = np.ascontiguousarray(r_t[:, 1])
+    r_tz = np.ascontiguousarray(r_t[:, 2])
+    r_bux = np.ascontiguousarray(r_bu[:, 0])
+    r_buy = np.ascontiguousarray(r_bu[:, 1])
+    r_buz = np.ascontiguousarray(r_bu[:, 2])
+    r_len_hi = r_len + 1e-12
+    r_umin_lo = r_umin - 1e-12
+    r_umax_hi = r_umax + 1e-12
+
+    if n_corners > 0:
+        c_cx = np.ascontiguousarray(c_center[:, 0])
+        c_cy = np.ascontiguousarray(c_center[:, 1])
+        c_xmin = c_cx - c_rad_arr
+        c_xmax = c_cx + c_rad_arr
+        c_ymin = c_cy - c_rad_arr
+        c_ymax = c_cy + c_rad_arr
+        c_pad_r = c_rad_arr + half_wf + 0.1
+    else:
+        c_cx = c_cy = c_xmin = c_xmax = c_ymin = c_ymax = c_pad_r = None
+
+    # Sort valid resin micro-segments and corners by min-X for exact O(log N)
+    # zero-copy slice culling via max_dx, while preserving original entity IDs.
+    r_valid_ids = np.flatnonzero(valid_r_all)
+    if r_valid_ids.size > 0:
+        r_x_order = r_valid_ids[np.argsort(r_bmin_x[r_valid_ids], kind="mergesort")]
+        rs_orig_id = r_x_order
+        rs_bmin_x = np.ascontiguousarray(r_bmin_x[r_x_order])
+        rs_bmax_x = np.ascontiguousarray(r_bmax_x[r_x_order])
+        rs_bmin_y = np.ascontiguousarray(r_bmin_y[r_x_order])
+        rs_bmax_y = np.ascontiguousarray(r_bmax_y[r_x_order])
+        rs_bmin_x_pad = rs_bmin_x - pad
+        rs_bmax_x_pad = rs_bmax_x + pad
+        rs_bmin_y_pad = rs_bmin_y - pad
+        rs_bmax_y_pad = rs_bmax_y + pad
+        rs_max_dx = float(np.max(rs_bmax_x - rs_bmin_x))
+        rs_bmin_x_list = rs_bmin_x.tolist()
+    else:
+        rs_orig_id = rs_bmin_x = rs_bmax_x = rs_bmin_y = rs_bmax_y = None
+        rs_bmin_x_pad = rs_bmax_x_pad = rs_bmin_y_pad = rs_bmax_y_pad = None
+        rs_max_dx = 0.0
+        rs_bmin_x_list = None
+
+    if n_corners > 0:
+        c_x_order = np.argsort(c_xmin, kind="mergesort")
+        cs_orig_id = c_x_order
+        cs_xmin = np.ascontiguousarray(c_xmin[c_x_order])
+        cs_xmax = np.ascontiguousarray(c_xmax[c_x_order])
+        cs_ymin = np.ascontiguousarray(c_ymin[c_x_order])
+        cs_ymax = np.ascontiguousarray(c_ymax[c_x_order])
+        cs_cx = np.ascontiguousarray(c_cx[c_x_order])
+        cs_cy = np.ascontiguousarray(c_cy[c_x_order])
+        cs_pad_r = np.ascontiguousarray(c_pad_r[c_x_order])
+        cs_max_dx = float(np.max(cs_xmax - cs_xmin))
+        cs_xmin_list = cs_xmin.tolist()
+    else:
+        cs_orig_id = cs_xmin = cs_xmax = cs_ymin = cs_ymax = cs_cx = cs_cy = cs_pad_r = None
+        cs_max_dx = 0.0
+        cs_xmin_list = None
+
+    inv_fiber_w = 1.0 / fiber_w
+    lo_interior_cut = -half_wf + 1e-10
+    hi_interior_cut = half_wf - 1e-10
+
     def _eval_sample_points_batch(
         pts_xyz: np.ndarray,
         unit_t: np.ndarray,
@@ -2319,117 +2519,134 @@ def _allocate_fiber_volumes_by_elementary_intervals(
         if m == 0:
             return out_hits
         f_bvec = _fiber_tangent_lateral_vectors(pts_xyz, unit_t, surface=surface, alpha_prev=alpha_prev)
-        c_min = np.min(pts_xyz[:, :2], axis=0) - pad
-        c_max = np.max(pts_xyz[:, :2], axis=0) + pad
+        px = pts_xyz[:, 0]
+        py = pts_xyz[:, 1]
+        c_min_x = float(px.min()) - pad
+        c_max_x = float(px.max()) + pad
+        c_min_y = float(py.min()) - pad
+        c_max_y = float(py.max()) + pad
 
         # 1) Exact tangent-plane oriented rectangle clipping against resin micro-segments.
-        cand = np.flatnonzero(
-            (r_bmax_xy[:, 0] >= c_min[0])
-            & (r_bmin_xy[:, 0] <= c_max[0])
-            & (r_bmax_xy[:, 1] >= c_min[1])
-            & (r_bmin_xy[:, 1] <= c_max[1])
-        )
-        if cand.size > 0:
-            cbmin = r_bmin_xy[cand]
-            cbmax = r_bmax_xy[cand]
-            near = (
-                (pts_xyz[:, 0:1] >= cbmin[None, :, 0] - pad)
-                & (pts_xyz[:, 0:1] <= cbmax[None, :, 0] + pad)
-                & (pts_xyz[:, 1:2] >= cbmin[None, :, 1] - pad)
-                & (pts_xyz[:, 1:2] <= cbmax[None, :, 1] + pad)
-            )
-            fi, cj = np.nonzero(near)
-            if fi.size > 0:
-                ri = cand[cj]
-                valid_r = r_len2[ri] > 1e-18
-                if np.any(valid_r):
-                    fi = fi[valid_r]
-                    ri = ri[valid_r]
-                    n_pairs = len(fi)
-                    d0 = pts_xyz[fi] - r_a[ri]
-                    s0 = np.sum(d0 * r_t[ri], axis=1)
-                    cs = np.sum(f_bvec[fi] * r_t[ri], axis=1)
-                    u0 = np.sum(d0 * r_bu[ri], axis=1)
-                    cu = np.sum(f_bvec[fi] * r_bu[ri], axis=1)
+        if rs_bmin_x_list is not None:
+            rlo = bisect.bisect_left(rs_bmin_x_list, c_min_x - rs_max_dx)
+            rhi = bisect.bisect_right(rs_bmin_x_list, c_max_x)
+            if rhi > rlo:
+                sub_mask = (
+                    (rs_bmax_x[rlo:rhi] >= c_min_x)
+                    & (rs_bmax_y[rlo:rhi] >= c_min_y)
+                    & (rs_bmin_y[rlo:rhi] <= c_max_y)
+                )
+                if sub_mask.any():
+                    cand_s = rlo + np.flatnonzero(sub_mask)
+                    near = (
+                        (px[:, None] >= rs_bmin_x_pad[cand_s][None, :])
+                        & (px[:, None] <= rs_bmax_x_pad[cand_s][None, :])
+                        & (py[:, None] >= rs_bmin_y_pad[cand_s][None, :])
+                        & (py[:, None] <= rs_bmax_y_pad[cand_s][None, :])
+                    )
+                    fi, cj = np.nonzero(near)
+                    if fi.size > 0:
+                        ri = rs_orig_id[cand_s[cj]]
+                        n_pairs = fi.size
+                        dx = px[fi] - r_ax[ri]
+                        dy = py[fi] - r_ay[ri]
+                        dz = pts_xyz[fi, 2] - r_az[ri]
+                        fbx = f_bvec[fi, 0]
+                        fby = f_bvec[fi, 1]
+                        fbz = f_bvec[fi, 2]
+                        rtx_i = r_tx[ri]
+                        rty_i = r_ty[ri]
+                        rtz_i = r_tz[ri]
+                        rbux_i = r_bux[ri]
+                        rbuy_i = r_buy[ri]
+                        rbuz_i = r_buz[ri]
+                        s0 = dx * rtx_i + dy * rty_i + dz * rtz_i
+                        cs = fbx * rtx_i + fby * rty_i + fbz * rtz_i
+                        u0 = dx * rbux_i + dy * rbuy_i + dz * rbuz_i
+                        cu = fbx * rbux_i + fby * rbuy_i + fbz * rbuz_i
 
-                    v_lo = np.full(n_pairs, -half_wf, dtype=np.float64)
-                    v_hi = np.full(n_pairs, half_wf, dtype=np.float64)
-                    v_lo, v_hi = _clip_linear_interval_vec(
-                        v_lo, v_hi, s0, cs, np.full(n_pairs, -1e-12), r_len[ri] + 1e-12
-                    )
-                    v_lo, v_hi = _clip_linear_interval_vec(
-                        v_lo, v_hi, u0, cu, r_umin[ri] - 1e-12, r_umax[ri] + 1e-12
-                    )
-                    rect_ok = v_hi > v_lo + 1e-10
-                    if np.any(rect_ok):
-                        for sl_i, r_i, lo_v, hi_v in zip(
-                            fi[rect_ok].tolist(),
-                            ri[rect_ok].tolist(),
-                            v_lo[rect_ok].tolist(),
-                            v_hi[rect_ok].tolist(),
-                        ):
-                            iv = (float(lo_v), float(hi_v))
-                            prev_ivs = out_hits[sl_i].get(r_i)
-                            if prev_ivs is None:
-                                out_hits[sl_i][r_i] = [iv]
-                            else:
-                                out_hits[sl_i][r_i] = _merge_1d_intervals_union(prev_ivs + [iv])
+                        v_lo = np.full(n_pairs, -half_wf, dtype=np.float64)
+                        v_hi = np.full(n_pairs, half_wf, dtype=np.float64)
+                        v_lo, v_hi = _clip_linear_interval_vec(
+                            v_lo, v_hi, s0, cs, -1e-12, r_len_hi[ri]
+                        )
+                        v_lo, v_hi = _clip_linear_interval_vec(
+                            v_lo, v_hi, u0, cu, r_umin_lo[ri], r_umax_hi[ri]
+                        )
+                        rect_ok = v_hi > v_lo + 1e-10
+                        if rect_ok.any():
+                            for sl_i, r_i, lo_v, hi_v in zip(
+                                fi[rect_ok].tolist(),
+                                ri[rect_ok].tolist(),
+                                v_lo[rect_ok].tolist(),
+                                v_hi[rect_ok].tolist(),
+                            ):
+                                slot = out_hits[sl_i]
+                                prev_ivs = slot.get(r_i)
+                                if prev_ivs is None:
+                                    slot[r_i] = [(lo_v, hi_v)]
+                                else:
+                                    slot[r_i] = _merge_1d_intervals_union(prev_ivs + [(lo_v, hi_v)])
 
         # 2) Exact tangent-plane physical-corner joint disk clipping (independent entities).
-        if n_corners > 0:
-            c_cand = np.flatnonzero(
-                (c_center[:, 0] >= c_min[0] - c_rad_arr)
-                & (c_center[:, 0] <= c_max[0] + c_rad_arr)
-                & (c_center[:, 1] >= c_min[1] - c_rad_arr)
-                & (c_center[:, 1] <= c_max[1] + c_rad_arr)
-            )
-            if c_cand.size > 0:
-                cxy = c_center[c_cand, :2]
-                cr = c_rad_arr[c_cand] + half_wf + 0.1
-                near_c = (
-                    (np.abs(pts_xyz[:, 0:1] - cxy[None, :, 0]) <= cr[None, :])
-                    & (np.abs(pts_xyz[:, 1:2] - cxy[None, :, 1]) <= cr[None, :])
+        if cs_xmin_list is not None:
+            clo = bisect.bisect_left(cs_xmin_list, c_min_x - cs_max_dx)
+            chi = bisect.bisect_right(cs_xmin_list, c_max_x)
+            if chi > clo:
+                c_mask = (
+                    (cs_xmax[clo:chi] >= c_min_x)
+                    & (cs_ymax[clo:chi] >= c_min_y)
+                    & (cs_ymin[clo:chi] <= c_max_y)
                 )
-                fi_c, cj_c = np.nonzero(near_c)
-                if fi_c.size > 0:
-                    ci = c_cand[cj_c]
-                    d_lo, d_hi = _clip_tangent_disk_interval_vec(
-                        half_wf,
-                        pts_xyz[fi_c],
-                        f_bvec[fi_c],
-                        c_center[ci],
-                        c_t_arr[ci],
-                        c_b_arr[ci],
-                        c_rad_arr[ci],
-                        c_en_all[ci],
+                if c_mask.any():
+                    c_cand_s = clo + np.flatnonzero(c_mask)
+                    cr = cs_pad_r[c_cand_s]
+                    near_c = (
+                        (np.abs(px[:, None] - cs_cx[c_cand_s][None, :]) <= cr[None, :])
+                        & (np.abs(py[:, None] - cs_cy[c_cand_s][None, :]) <= cr[None, :])
                     )
-                    c_ok = d_hi > d_lo + 1e-10
-                    if np.any(c_ok):
-                        for sl_i, c_i, lo_v, hi_v in zip(
-                            fi_c[c_ok].tolist(),
-                            ci[c_ok].tolist(),
-                            d_lo[c_ok].tolist(),
-                            d_hi[c_ok].tolist(),
-                        ):
-                            lo_f, hi_f = float(lo_v), float(hi_v)
-                            clips = corner_free_clips[c_i]
-                            if clips:
-                                f0 = pts_xyz[sl_i]
-                                fb = f_bvec[sl_i]
-                                for orig_p, in_dir in clips:
-                                    x0_c = float(np.dot(f0 - orig_p, in_dir))
-                                    c_c = float(np.dot(fb, in_dir))
-                                    if abs(c_c) <= 1e-12:
-                                        if x0_c < -1e-7:
-                                            lo_f, hi_f = 1.0, -1.0
-                                            break
-                                    elif c_c > 0.0:
-                                        lo_f = max(lo_f, (-1e-12 - x0_c) / c_c)
-                                    else:
-                                        hi_f = min(hi_f, (-1e-12 - x0_c) / c_c)
-                            if hi_f > lo_f + 1e-10:
-                                ent_id = n_resin + c_i
-                                out_hits[sl_i][ent_id] = [(lo_f, hi_f)]
+                    fi_c, cj_c = np.nonzero(near_c)
+                    if fi_c.size > 0:
+                        ci = cs_orig_id[c_cand_s[cj_c]]
+                        d_lo, d_hi = _clip_tangent_disk_interval_vec(
+                            half_wf,
+                            pts_xyz[fi_c],
+                            f_bvec[fi_c],
+                            c_center[ci],
+                            c_t_arr[ci],
+                            c_b_arr[ci],
+                            c_rad_arr[ci],
+                            c_en_all[ci],
+                        )
+                        c_ok = d_hi > d_lo + 1e-10
+                        if c_ok.any():
+                            for sl_i, c_i, lo_f, hi_f in zip(
+                                fi_c[c_ok].tolist(),
+                                ci[c_ok].tolist(),
+                                d_lo[c_ok].tolist(),
+                                d_hi[c_ok].tolist(),
+                            ):
+                                clips = corner_free_clips[c_i]
+                                if clips:
+                                    f0 = pts_xyz[sl_i]
+                                    fb = f_bvec[sl_i]
+                                    for orig_p, in_dir in clips:
+                                        x0_c = float(
+                                            (f0[0] - orig_p[0]) * in_dir[0]
+                                            + (f0[1] - orig_p[1]) * in_dir[1]
+                                            + (f0[2] - orig_p[2]) * in_dir[2]
+                                        )
+                                        c_c = float(fb[0] * in_dir[0] + fb[1] * in_dir[1] + fb[2] * in_dir[2])
+                                        if abs(c_c) <= 1e-12:
+                                            if x0_c < -1e-7:
+                                                lo_f, hi_f = 1.0, -1.0
+                                                break
+                                        elif c_c > 0.0:
+                                            lo_f = max(lo_f, (-1e-12 - x0_c) / c_c)
+                                        else:
+                                            hi_f = min(hi_f, (-1e-12 - x0_c) / c_c)
+                                if hi_f > lo_f + 1e-10:
+                                    out_hits[sl_i][n_resin + c_i] = [(lo_f, hi_f)]
         return out_hits
 
     def _accumulate_point_partition(
@@ -2441,13 +2658,18 @@ def _allocate_fiber_volumes_by_elementary_intervals(
         nonlocal uncovered_total
         if vol_weight <= 0.0:
             return 0.0
-        if not hit_map:
+        n_hit = len(hit_map)
+        if n_hit == 0:
             uncovered_total += vol_weight
             return 0.0
-        if len(hit_map) == 1:
+        if n_hit == 1:
             ent_only, ivs = next(iter(hit_map.items()))
-            w_cov = sum(hi - lo for lo, hi in ivs)
-            eta = min(1.0, max(0.0, w_cov / fiber_w))
+            w_cov = (ivs[0][1] - ivs[0][0]) if len(ivs) == 1 else sum(hi - lo for lo, hi in ivs)
+            eta = w_cov * inv_fiber_w
+            if eta > 1.0:
+                eta = 1.0
+            elif eta < 0.0:
+                eta = 0.0
             cov_v = eta * vol_weight
             uncovered_total += (1.0 - eta) * vol_weight
             if ent_only < n_resin:
@@ -2463,39 +2685,101 @@ def _allocate_fiber_volumes_by_elementary_intervals(
                         shared_bucket_xyz[key] = pt_xyz.copy()
             return eta
 
-        raw_coords: list[float] = [-half_wf, half_wf]
+        # Collect only interior endpoints strictly inside (-half_wf + 1e-10, half_wf - 1e-10)
+        # using pure Python scalars (avoids millions of tiny NumPy array allocations).
+        interior_pts: list[float] = []
         for ivs in hit_map.values():
             for lo, hi in ivs:
-                raw_coords.append(lo)
-                raw_coords.append(hi)
-        arr_c = np.sort(np.asarray(raw_coords, dtype=np.float64))
-        interior = arr_c[(arr_c > -half_wf + 1e-10) & (arr_c < half_wf - 1e-10)]
-        if interior.size == 0:
-            coords = [-half_wf, half_wf]
-        else:
-            sp = np.flatnonzero(np.diff(interior) >= 1e-10) + 1
-            st = np.r_[0, sp]
-            en = np.r_[sp, interior.size]
-            coords = [-half_wf, *(float(np.mean(interior[a:b])) for a, b in zip(st.tolist(), en.tolist())), half_wf]
+                if lo_interior_cut < lo < hi_interior_cut:
+                    interior_pts.append(lo)
+                if lo_interior_cut < hi < hi_interior_cut:
+                    interior_pts.append(hi)
 
-        items = list(hit_map.items())
-        cov_w_sum = 0.0
-        for c0, c1 in zip(coords[:-1], coords[1:]):
-            dw = c1 - c0
-            if dw <= 1e-11:
-                continue
-            mid = 0.5 * (c0 + c1)
+        if not interior_pts:
+            # Fast path: single elementary span [-half_wf, +half_wf] with midpoint 0.0.
             rect_owners: list[int] = []
             corner_owners: list[int] = []
-            for ent_i, ivs in items:
+            for ent_i, ivs in hit_map.items():
                 for lo, hi in ivs:
-                    if lo - 1e-11 <= mid <= hi + 1e-11:
+                    if lo - 1e-11 <= 0.0 <= hi + 1e-11:
                         if ent_i < n_resin:
                             rect_owners.append(ent_i)
                         else:
                             corner_owners.append(ent_i - n_resin)
                         break
-            sub_v = vol_weight * (dw / fiber_w)
+            if rect_owners:
+                if len(rect_owners) == 1:
+                    excl_vol[rect_owners[0]] += vol_weight
+                else:
+                    key = frozenset(rect_owners)
+                    shared_buckets[key] = shared_buckets.get(key, 0.0) + vol_weight
+                    if key not in shared_bucket_xyz:
+                        shared_bucket_xyz[key] = pt_xyz.copy()
+                return 1.0
+            if corner_owners:
+                expanded: set[int] = set()
+                for c_idx in corner_owners:
+                    expanded.update(corner_members_list[c_idx])
+                if len(expanded) == 1:
+                    excl_vol[next(iter(expanded))] += vol_weight
+                else:
+                    key = frozenset(expanded)
+                    shared_buckets[key] = shared_buckets.get(key, 0.0) + vol_weight
+                    if key not in shared_bucket_xyz:
+                        shared_bucket_xyz[key] = pt_xyz.copy()
+                return 1.0
+            uncovered_total += vol_weight
+            return 0.0
+
+        if len(interior_pts) == 1:
+            coords = [-half_wf, interior_pts[0], half_wf]
+        else:
+            interior_pts.sort()
+            coords = [-half_wf]
+            c_sum = c_prev = interior_pts[0]
+            c_cnt = 1
+            for val in interior_pts[1:]:
+                if val - c_prev >= 1e-10:
+                    coords.append(c_sum / c_cnt)
+                    c_sum = val
+                    c_cnt = 1
+                else:
+                    c_sum += val
+                    c_cnt += 1
+                c_prev = val
+            coords.append(c_sum / c_cnt)
+            coords.append(half_wf)
+
+        items = list(hit_map.items())
+        cov_w_sum = 0.0
+        vol_per_w = vol_weight * inv_fiber_w
+        n_coords = len(coords) - 1
+        for k_c in range(n_coords):
+            c0 = coords[k_c]
+            c1 = coords[k_c + 1]
+            dw = c1 - c0
+            if dw <= 1e-11:
+                continue
+            mid = 0.5 * (c0 + c1)
+            rect_owners = []
+            corner_owners = []
+            for ent_i, ivs in items:
+                if len(ivs) == 1:
+                    lo, hi = ivs[0]
+                    if lo - 1e-11 <= mid <= hi + 1e-11:
+                        if ent_i < n_resin:
+                            rect_owners.append(ent_i)
+                        else:
+                            corner_owners.append(ent_i - n_resin)
+                else:
+                    for lo, hi in ivs:
+                        if lo - 1e-11 <= mid <= hi + 1e-11:
+                            if ent_i < n_resin:
+                                rect_owners.append(ent_i)
+                            else:
+                                corner_owners.append(ent_i - n_resin)
+                            break
+            sub_v = vol_per_w * dw
             if rect_owners:
                 cov_w_sum += dw
                 if len(rect_owners) == 1:
@@ -2507,7 +2791,7 @@ def _allocate_fiber_volumes_by_elementary_intervals(
                         shared_bucket_xyz[key] = pt_xyz.copy()
             elif corner_owners:
                 cov_w_sum += dw
-                expanded: set[int] = set()
+                expanded = set()
                 for c_idx in corner_owners:
                     expanded.update(corner_members_list[c_idx])
                 if len(expanded) == 1:
@@ -2519,16 +2803,29 @@ def _allocate_fiber_volumes_by_elementary_intervals(
                         shared_bucket_xyz[key] = pt_xyz.copy()
             else:
                 uncovered_total += sub_v
-        return min(1.0, max(0.0, cov_w_sum / fiber_w))
+        eta_out = cov_w_sum * inv_fiber_w
+        if eta_out > 1.0:
+            return 1.0
+        if eta_out < 0.0:
+            return 0.0
+        return eta_out
 
     def _eta_of_hit_map(hit_map: dict[int, list[tuple[float, float]]]) -> float:
-        if not hit_map:
+        n_hit = len(hit_map)
+        if n_hit == 0:
             return 0.0
-        if len(hit_map) == 1:
+        if n_hit == 1:
             ivs = next(iter(hit_map.values()))
-            return min(1.0, max(0.0, sum(hi - lo for lo, hi in ivs) / fiber_w))
+            w_cov = (ivs[0][1] - ivs[0][0]) if len(ivs) == 1 else sum(hi - lo for lo, hi in ivs)
+            eta = w_cov * inv_fiber_w
+            return 1.0 if eta > 1.0 else (0.0 if eta < 0.0 else eta)
         all_ivs = [iv for ivs in hit_map.values() for iv in ivs]
-        return min(1.0, max(0.0, _union_1d_interval_length(all_ivs) / fiber_w))
+        eta = _union_1d_interval_length(all_ivs) * inv_fiber_w
+        return 1.0 if eta > 1.0 else (0.0 if eta < 0.0 else eta)
+
+    gl3_w0 = float(_GL3_W[0])
+    gl3_w1 = float(_GL3_W[1])
+    gl3_w2 = float(_GL3_W[2])
 
     def _refine_transition_spans(
         fa_sub: np.ndarray,
@@ -2539,6 +2836,7 @@ def _allocate_fiber_volumes_by_elementary_intervals(
         depth: int,
     ) -> None:
         """Symmetrically bisect fiber spans where coverage or hit resin set varies across GL-3 nodes."""
+        nonlocal uncovered_total
         m_sub = len(flen_sub)
         if m_sub == 0:
             return
@@ -2548,54 +2846,105 @@ def _allocate_fiber_volumes_by_elementary_intervals(
         flat_u = np.repeat(fu_sub, 3, axis=0)
         hits_3 = _eval_sample_points_batch(flat_pts, flat_u)
 
-        next_fa: list[np.ndarray] = []
-        next_fb: list[np.ndarray] = []
-        next_fu: list[np.ndarray] = []
-        next_fl: list[float] = []
-        next_fv: list[float] = []
+        flen_list = flen_sub.tolist()
+        fvol_list = fvol_sub.tolist()
+        can_depth = depth < 3
+        split_indices: list[int] = []
 
         for s_i in range(m_sub):
-            h0, h1, h2 = hits_3[3 * s_i], hits_3[3 * s_i + 1], hits_3[3 * s_i + 2]
+            base_i = 3 * s_i
+            h0 = hits_3[base_i]
+            h1 = hits_3[base_i + 1]
+            h2 = hits_3[base_i + 2]
             need_split = False
-            if depth < 3 and float(flen_sub[s_i]) > 0.08:
-                k0, k1, k2 = h0.keys(), h1.keys(), h2.keys()
-                if k0 != k2 or k0 != k1:
+            if can_depth and flen_list[s_i] > 0.08:
+                k0 = h0.keys()
+                if k0 != h2.keys() or k0 != h1.keys():
                     need_split = True
                 else:
-                    e0, e1, e2 = _eta_of_hit_map(h0), _eta_of_hit_map(h1), _eta_of_hit_map(h2)
-                    if max(e0, e1, e2) - min(e0, e1, e2) > 0.01:
+                    e0 = _eta_of_hit_map(h0)
+                    e1 = _eta_of_hit_map(h1)
+                    e2 = _eta_of_hit_map(h2)
+                    emax = e0 if e0 >= e1 else e1
+                    if e2 > emax:
+                        emax = e2
+                    emin = e0 if e0 <= e1 else e1
+                    if e2 < emin:
+                        emin = e2
+                    if emax - emin > 0.01:
                         need_split = True
             if need_split:
-                mid_p = 0.5 * (fa_sub[s_i] + fb_sub[s_i])
-                hl = 0.5 * float(flen_sub[s_i])
-                hv = 0.5 * float(fvol_sub[s_i])
-                next_fa.append(fa_sub[s_i])
-                next_fb.append(mid_p)
-                next_fu.append(fu_sub[s_i])
-                next_fl.append(hl)
-                next_fv.append(hv)
-                next_fa.append(mid_p)
-                next_fb.append(fb_sub[s_i])
-                next_fu.append(fu_sub[s_i])
-                next_fl.append(hl)
-                next_fv.append(hv)
+                split_indices.append(s_i)
             else:
-                vv = float(fvol_sub[s_i])
-                for q_i, h_q in enumerate((h0, h1, h2)):
-                    _accumulate_point_partition(h_q, vv * float(_GL3_W[q_i]), pts_3[s_i, q_i])
+                vv = fvol_list[s_i]
+                n0 = len(h0)
+                if n0 == 0 and not h1 and not h2:
+                    uncovered_total += vv
+                elif n0 == 1 and len(h1) == 1 and len(h2) == 1:
+                    e0_id, iv0 = next(iter(h0.items()))
+                    e1_id, iv1 = next(iter(h1.items()))
+                    e2_id, iv2 = next(iter(h2.items()))
+                    if (
+                        e0_id == e1_id == e2_id
+                        and e0_id < n_resin
+                        and len(iv0) == 1
+                        and len(iv1) == 1
+                        and len(iv2) == 1
+                    ):
+                        eta0 = (iv0[0][1] - iv0[0][0]) * inv_fiber_w
+                        eta1 = (iv1[0][1] - iv1[0][0]) * inv_fiber_w
+                        eta2 = (iv2[0][1] - iv2[0][0]) * inv_fiber_w
+                        if eta0 > 1.0:
+                            eta0 = 1.0
+                        elif eta0 < 0.0:
+                            eta0 = 0.0
+                        if eta1 > 1.0:
+                            eta1 = 1.0
+                        elif eta1 < 0.0:
+                            eta1 = 0.0
+                        if eta2 > 1.0:
+                            eta2 = 1.0
+                        elif eta2 < 0.0:
+                            eta2 = 0.0
+                        eta_avg = eta0 * gl3_w0 + eta1 * gl3_w1 + eta2 * gl3_w2
+                        excl_vol[e0_id] += eta_avg * vv
+                        if eta_avg < 1.0:
+                            uncovered_total += (1.0 - eta_avg) * vv
+                    else:
+                        _accumulate_point_partition(h0, vv * gl3_w0, pts_3[s_i, 0])
+                        _accumulate_point_partition(h1, vv * gl3_w1, pts_3[s_i, 1])
+                        _accumulate_point_partition(h2, vv * gl3_w2, pts_3[s_i, 2])
+                else:
+                    _accumulate_point_partition(h0, vv * gl3_w0, pts_3[s_i, 0])
+                    _accumulate_point_partition(h1, vv * gl3_w1, pts_3[s_i, 1])
+                    _accumulate_point_partition(h2, vv * gl3_w2, pts_3[s_i, 2])
 
-        if next_fa:
+        if split_indices:
+            si = np.asarray(split_indices, dtype=np.int64)
+            fa_s = fa_sub[si]
+            fb_s = fb_sub[si]
+            mid_s = 0.5 * (fa_s + fb_s)
+            n_sp = si.size
+            next_fa = np.empty((n_sp * 2, 3), dtype=np.float64)
+            next_fb = np.empty((n_sp * 2, 3), dtype=np.float64)
+            next_fa[0::2] = fa_s
+            next_fa[1::2] = mid_s
+            next_fb[0::2] = mid_s
+            next_fb[1::2] = fb_s
+            next_fu = np.repeat(fu_sub[si], 2, axis=0)
+            next_fl = np.repeat(0.5 * flen_sub[si], 2)
+            next_fv = np.repeat(0.5 * fvol_sub[si], 2)
             _refine_transition_spans(
-                np.vstack(next_fa),
-                np.vstack(next_fb),
-                np.vstack(next_fu),
-                np.asarray(next_fl, dtype=np.float64),
-                np.asarray(next_fv, dtype=np.float64),
+                next_fa,
+                next_fb,
+                next_fu,
+                next_fl,
+                next_fv,
                 depth + 1,
             )
 
-    # 2. Process all fiber spans in vectorized chunks.
-    chunk_size = 96
+    # 2. Process all fiber spans in spatially tight vectorized chunks.
+    chunk_size = 48
     for offset in range(0, n_spans, chunk_size):
         sl = slice(offset, min(n_spans, offset + chunk_size))
         _refine_transition_spans(
