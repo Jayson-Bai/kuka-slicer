@@ -1919,3 +1919,136 @@ def test_v8_tilted_surface_fiber_cut_lifts_strictly_along_world_plus_z(tmp_path:
         assert abs(float(cb[-1])) < 1e-3
         assert abs(float(cc[-1])) < 1e-3
 
+
+def test_material_estimate_cache_normalizes_fiber_defaults_and_coalesces_inflight(monkeypatch):
+    """Cache key normalizes omitted vs explicit default fiber dimensions and coalesces
+    concurrent identical calls via single-flight without recomputing dynamic extrusion."""
+    import threading
+    import time
+    import kuka_slicer.conformal_lattice.material_estimate as me
+
+    with me._estimate_cache_lock:
+        me._estimate_cache.clear()
+
+    config = conformal_lattice_config_payload(
+        {
+            "part_length_mm": ["24"],
+            "part_width_mm": ["18"],
+            "part_height_mm": ["2"],
+            "layer_height_mm": ["0.5"],
+            "amplitude_mm": ["0.15"],
+            "wall_width_mm": ["2"],
+            "base_cell_size_mm": ["6"],
+            "surface_start_layer": ["0"],
+            "samples_x": ["10"],
+            "samples_y": ["8"],
+        }
+    )
+    call_count = 0
+    orig_compute = me._compute_fast_estimate
+
+    def _counting_compute(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        time.sleep(0.08)
+        return orig_compute(*args, **kwargs)
+
+    monkeypatch.setattr(me, "_compute_fast_estimate", _counting_compute)
+
+    # Concurrent calls: one omits fiber dims (None), the other supplies explicit defaults.
+    results: list[dict | None] = [None, None]
+    errors: list[BaseException] = []
+
+    def _worker_a():
+        try:
+            results[0] = me.estimate_material(config, fiber_enabled=True)
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    def _worker_b():
+        try:
+            results[1] = me.estimate_material(
+                config,
+                fiber_enabled=True,
+                fiber_line_width_mm=1.5,
+                fiber_filament_diameter_mm=0.6,
+                fiber_layer_height_mm=0.1,
+                fiber_pair_clearance_mm=0.1,
+            )
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_worker_a)
+    t2 = threading.Thread(target=_worker_b)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    assert not errors
+    assert call_count == 1
+    assert results[0] == results[1]
+    assert me.get_cached_material_estimate(config, fiber_enabled=True) == results[0]
+
+
+def test_conformal_design_preview_defer_estimate_returns_geometry_without_blocking(monkeypatch):
+    """defer_estimate=True skips cold dynamic extrusion, hydrates immediately when warm,
+    and still renders 3D preview geometry on extreme overcapacity parameters."""
+    import kuka_slicer.conformal_lattice.material_estimate as me
+    from kuka_slicer.ui_server import _build_conformal_design_preview_payload
+
+    with me._estimate_cache_lock:
+        me._estimate_cache.clear()
+
+    params = {
+        "part_length_mm": ["24"],
+        "part_width_mm": ["18"],
+        "part_height_mm": ["2"],
+        "layer_height_mm": ["0.5"],
+        "amplitude_mm": ["0.15"],
+        "wall_width_mm": ["2"],
+        "base_cell_size_mm": ["6"],
+        "surface_start_layer": ["0"],
+        "samples_x": ["10"],
+        "samples_y": ["8"],
+    }
+
+    def _forbid_cold_estimate(*args, **kwargs):
+        raise AssertionError("defer_estimate=True must not block on cold estimate_material")
+
+    monkeypatch.setattr(me, "estimate_material", _forbid_cold_estimate)
+    cold_preview = _build_conformal_design_preview_payload(
+        params, fiber_enabled=True, defer_estimate=True
+    )
+    assert cold_preview["material_estimate_deferred"] is True
+    assert cold_preview["material_estimate"] is None
+    assert cold_preview["summary"]["design_kind"] == "conformal"
+    assert cold_preview["summary"]["final_height_mm"] == pytest.approx(2.0)
+    assert len(cold_preview["preview"]["layers"]) > 0
+
+    # Once warm in cache, defer_estimate=True returns the cached estimate immediately.
+    monkeypatch.undo()
+    config = conformal_lattice_config_payload(params)
+    warm_est = me.estimate_material(config, fiber_enabled=True)
+    monkeypatch.setattr(me, "estimate_material", _forbid_cold_estimate)
+    warm_preview = _build_conformal_design_preview_payload(
+        params, fiber_enabled=True, defer_estimate=True
+    )
+    assert warm_preview["material_estimate_deferred"] is False
+    assert warm_preview["material_estimate"] == warm_est
+
+    # Extreme thin/steep parameters that would raise overcapacity during dynamic extrusion
+    # still render 3D preview cleanly when defer_estimate=True.
+    overcap_params = {
+        **params,
+        "layer_height_mm": ["0.25"],
+        "amplitude_mm": ["0.45"],
+        "wall_width_mm": ["2"],
+    }
+    overcap_preview = _build_conformal_design_preview_payload(
+        overcap_params, fiber_enabled=True, defer_estimate=True
+    )
+    assert overcap_preview["material_estimate_deferred"] is True
+    assert len(overcap_preview["preview"]["layers"]) > 0
+
+
