@@ -281,15 +281,26 @@ def _rosy6_to_vectors(field: np.ndarray, first_basis: np.ndarray, second_basis: 
 
 def _transport_rosy6(value: complex, source: int, target: int, first_basis: np.ndarray, second_basis: np.ndarray) -> complex:
     angle = math.atan2(value.imag, value.real) / 6.0
-    direction = math.cos(angle) * first_basis[source] + math.sin(angle) * second_basis[source]
-    target_direction = direction - np.dot(direction, np.cross(first_basis[target], second_basis[target])) * np.cross(first_basis[target], second_basis[target])
-    length = np.linalg.norm(target_direction)
-    if length <= 1e-14:
-        target_direction = first_basis[target]
+    ca = math.cos(angle)
+    sa = math.sin(angle)
+    s1 = first_basis[source]
+    s2 = second_basis[source]
+    dx = ca * float(s1[0]) + sa * float(s2[0])
+    dy = ca * float(s1[1]) + sa * float(s2[1])
+    dz = ca * float(s1[2]) + sa * float(s2[2])
+    # first_basis[target] and second_basis[target] form an orthonormal tangent basis
+    # orthogonal to normal = first_basis x second_basis, so projecting onto the
+    # tangent plane preserves dot products with both basis vectors exactly.
+    t1 = first_basis[target]
+    t2 = second_basis[target]
+    c1 = dx * float(t1[0]) + dy * float(t1[1]) + dz * float(t1[2])
+    c2 = dx * float(t2[0]) + dy * float(t2[1]) + dz * float(t2[2])
+    if c1 * c1 + c2 * c2 <= 1e-28:
+        target_angle = 0.0
     else:
-        target_direction /= length
-    target_angle = math.atan2(np.dot(target_direction, second_basis[target]), np.dot(target_direction, first_basis[target]))
-    return complex(np.exp(1j * 6.0 * target_angle))
+        target_angle = math.atan2(c2, c1)
+    phi = 6.0 * target_angle
+    return complex(math.cos(phi), math.sin(phi))
 
 
 def _vertex_neighbors(domain: SurfaceMeshDomain) -> list[np.ndarray]:

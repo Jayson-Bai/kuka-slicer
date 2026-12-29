@@ -165,14 +165,41 @@ def nonadjacent_triangle_overlap_pairs(coordinates: np.ndarray, faces: np.ndarra
 
 
 def _overlap_pairs_2d(uv: np.ndarray, faces: np.ndarray) -> list[tuple[int, int]]:
+    candidates = _overlap_candidate_pairs(uv, faces)
+    if not candidates:
+        return []
+    cand_arr = np.asarray(candidates, dtype=np.int64)
+    left_ids = cand_arr[:, 0]
+    right_ids = cand_arr[:, 1]
+    f_left = faces[left_ids]
+    f_right = faces[right_ids]
+    # Vectorized disjoint-vertex filter (eliminates all edge/vertex-sharing pairs).
+    disjoint = ~(
+        (f_left[:, 0:1] == f_right).any(axis=1)
+        | (f_left[:, 1:2] == f_right).any(axis=1)
+        | (f_left[:, 2:3] == f_right).any(axis=1)
+    )
+    if not disjoint.any():
+        return []
+    left_ids = left_ids[disjoint]
+    right_ids = right_ids[disjoint]
+
+    # Exact triangle AABB filter (tolerance 1e-11 safely exceeds 1e-12 exact test).
+    tris = uv[faces]
+    t_min = np.min(tris, axis=1)
+    t_max = np.max(tris, axis=1)
+    tol_box = 1e-11
+    box_hit = (
+        (t_max[left_ids, 0] >= t_min[right_ids, 0] - tol_box)
+        & (t_max[right_ids, 0] >= t_min[left_ids, 0] - tol_box)
+        & (t_max[left_ids, 1] >= t_min[right_ids, 1] - tol_box)
+        & (t_max[right_ids, 1] >= t_min[left_ids, 1] - tol_box)
+    )
+    if not box_hit.any():
+        return []
     pairs: list[tuple[int, int]] = []
-    for left, right in _overlap_candidate_pairs(uv, faces):
-        face = faces[left]
-        if set(face).intersection(faces[right]):
-            continue
-        first = uv[face]
-        second = uv[faces[right]]
-        if _triangles_overlap_2d(first, second):
+    for left, right in zip(left_ids[box_hit].tolist(), right_ids[box_hit].tolist()):
+        if _triangles_overlap_2d(tris[left], tris[right]):
             pairs.append((left, right))
     return pairs
 

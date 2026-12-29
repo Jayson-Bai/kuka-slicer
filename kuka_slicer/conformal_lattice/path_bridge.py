@@ -454,6 +454,103 @@ def build_conformal_lattice_path_graph(
     )
 
 
+def build_analytic_base_path_graph(
+    extrusion: ExtrusionVolumeModel,
+    *,
+    layer_embedding: LayerEmbedding,
+    source_surface_sha256: str,
+    solver_seed: int,
+    wall_bead_count: int = 1,
+    nominal_bead_width_mm: float = 2.0,
+    config_metadata: Mapping[str, object] | None = None,
+    outer_boundary_paths_xyz: np.ndarray | None = None,
+    outer_boundary_tool_normals_xyz: np.ndarray | None = None,
+) -> ConformalLatticePathGraph:
+    """Lightweight analytic path graph for production continuous-course exports.
+
+    Builds the exact same perimeter geometry, surface normals, layer schedule,
+    and provenance metadata consumed by ``to_external_base_source_job`` without
+    solving legacy structural LSCM / RoSy-6 / phase / hex-mesh stages that are
+    immediately discarded by continuous-course replacement.
+    """
+    layer_count = int(len(layer_embedding.node_positions_xyz))
+    if layer_count < 1:
+        raise ValueError("analytic base path graph requires at least one layer")
+    if not isinstance(wall_bead_count, int) or isinstance(wall_bead_count, bool) or wall_bead_count < 1:
+        raise ValueError("wall_bead_count must be a positive integer")
+    if not np.isfinite(nominal_bead_width_mm) or nominal_bead_width_mm <= 0.0:
+        raise ValueError("nominal_bead_width_mm must be positive and finite")
+    outer_boundary = _outer_boundary_paths(outer_boundary_paths_xyz, layer_count=layer_count)
+    outer_boundary_tool_normals = _outer_boundary_tool_normals(
+        outer_boundary_tool_normals_xyz,
+        outer_boundary,
+        layer_count=layer_count,
+    )
+    layer_embedding_schedule: dict[str, object] | None = None
+    alpha_vals = layer_embedding.report.get("alpha_by_layer")
+    base_z_vals = layer_embedding.report.get("base_z_by_layer_mm")
+    if isinstance(alpha_vals, list) and isinstance(base_z_vals, list):
+        layer_embedding_schedule = {
+            "mode": layer_embedding.mode,
+            "transition": layer_embedding.report.get("transition"),
+            "alpha_by_layer": list(alpha_vals),
+            "base_z_by_layer_mm": list(base_z_vals),
+        }
+    config = {
+        "layer_embedding_mode": layer_embedding.mode,
+        "layer_embedding_schedule": layer_embedding_schedule,
+        "extrusion": extrusion.metadata(),
+        "additional": dict(config_metadata or {}),
+    }
+    metadata = {
+        "format": "conformal_lattice_path_graph_v1",
+        "source_surface_sha256": str(source_surface_sha256),
+        "geometry_format": "analytic_continuous_course_v1",
+        "geometry_config_sha256": canonical_json_sha256(config),
+        "random_seed": int(solver_seed),
+        "solver_seed": int(solver_seed),
+        "config": config,
+        "config_sha256": canonical_json_sha256(config),
+        "quality": {
+            "zero_length_edge_count": 0,
+            "all_structural_edges_are_two_points": True,
+            "edge_identity_unique": True,
+        },
+    }
+    report = {
+        "layer_count": layer_count,
+        "node_count": 0,
+        "edge_count_per_layer": 0,
+        "total_deposited_volume_mm3": 0.0,
+        "trail_partition_status": "skipped_for_continuous_course_network_v1",
+        "legacy_surface_mapper_used": False,
+        "legacy_honeycomb_pathing_used": False,
+    }
+    empty_i64 = _readonly(np.empty(0, dtype=np.int64))
+    empty_f64_2d = _readonly(np.empty((layer_count, 0), dtype=np.float64))
+    return ConformalLatticePathGraph(
+        node_ids=empty_i64,
+        edge_ids=_readonly(np.empty(0, dtype=np.uint64)),
+        edge_node_ids=_readonly(np.empty((0, 2), dtype=np.int64)),
+        edge_parent_id=empty_i64,
+        edge_segment_id=empty_i64,
+        edge_source_triangle_id=empty_i64,
+        layer_node_positions_xyz=_readonly(np.empty((layer_count, 0, 3), dtype=np.float64)),
+        edge_length_mm=empty_f64_2d,
+        deposited_volume_mm3=empty_f64_2d,
+        cumulative_extrusion_e=_readonly(np.empty((layer_count, 0, 2), dtype=np.float64)),
+        node_normals_xyz=_readonly(np.empty((0, 3), dtype=np.float64)),
+        wall_bead_count=wall_bead_count,
+        nominal_bead_width_mm=float(nominal_bead_width_mm),
+        report=report,
+        metadata=metadata,
+        outer_boundary_paths_xyz=outer_boundary,
+        layer_tool_normals_xyz=None,
+        outer_boundary_tool_normals_xyz=outer_boundary_tool_normals,
+        auxiliary_deposition_paths_by_layer=None,
+    )
+
+
 def write_conformal_lattice_external_npz(
     graph: ConformalLatticePathGraph,
     output_path: str | Path,

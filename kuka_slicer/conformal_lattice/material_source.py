@@ -61,6 +61,10 @@ def prepare_material_source(spec, core_params, params=None, *, progress=None, ph
         # selected on that grid and get a local Z lift afterward.
         plan_for_continuous_fiber=conformal_fiber_enabled,
         include_fiber_courses=conformal_fiber_enabled,
+        # Production continuous-course export replaces legacy hex mesh paths
+        # unconditionally; skip legacy LSCM/RoSy-6/phase solves unless debug
+        # geometry export is explicitly requested.
+        skip_legacy_mesh_solve=not _bool_param(params, "conformal_debug_export", False),
     )
     if run.path_graph is None:
         raise RuntimeError("共形蜂窝路径桥接未生成一笔画路径")

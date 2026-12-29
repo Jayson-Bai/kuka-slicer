@@ -23,7 +23,14 @@ from .continuous_course import (
 from .fill_ratio_validation import FillRatioValidation, validate_realized_fill_ratio
 from ..fiber_interlayers import plan_flat_resin_interlayers
 from .height_planning import nearest_resin_layer_count
-from .layer_embedding import LayerEmbedding, embed_lattice_layers
+from .layer_embedding import (
+    LayerEmbedding,
+    _base_z_by_layer,
+    _maximum_symmetric_transition_steps,
+    _symmetric_alphas,
+    _symmetric_alphas_at_physical_z,
+    embed_lattice_layers,
+)
 from .lattice_generator import (
     ConformalLatticeGeometry,
     choose_boundary_safe_phase_origin,
@@ -32,7 +39,13 @@ from .lattice_generator import (
 from .mesh_domain import SurfaceMeshDomain, build_double_sine_surface_domain, build_planar_surface_domain
 from .orientation_field import OrientationField, build_orientation_field
 from .parameterization import LSCMParameterization, parameterize_spec_lscm
-from .path_bridge import ConformalLatticePathGraph, ExtrusionVolumeModel, build_conformal_lattice_path_graph, write_conformal_lattice_external_npz
+from .path_bridge import (
+    ConformalLatticePathGraph,
+    ExtrusionVolumeModel,
+    build_analytic_base_path_graph,
+    build_conformal_lattice_path_graph,
+    write_conformal_lattice_external_npz,
+)
 from .phase_coordinates import PhaseCoordinates, solve_phase_coordinates
 from .preview import conformal_lattice_preview_payload
 from .scalar_fields import DesignFieldResult, compose_design_fields_from_spec
@@ -45,11 +58,11 @@ class ConformalLatticeRun:
 
     spec: ConformalLatticeSpec
     domain: SurfaceMeshDomain
-    parameterization: LSCMParameterization
-    design_fields: DesignFieldResult
-    orientation: OrientationField
-    phase: PhaseCoordinates
-    geometry: ConformalLatticeGeometry
+    parameterization: LSCMParameterization | None
+    design_fields: DesignFieldResult | None
+    orientation: OrientationField | None
+    phase: PhaseCoordinates | None
+    geometry: ConformalLatticeGeometry | None
     # Gate 6 is an expensive diagnostic.  It is intentionally absent from
     # normal production exports, where it must not delay path planning/Core.
     fill_validation: FillRatioValidation | None
@@ -97,7 +110,7 @@ class ConformalLatticeRun:
         return {
             "format": "conformal_lattice_run_v1",
             "source_surface_sha256": self.spec.source_sha256,
-            "geometry_npz_export_available": True,
+            "geometry_npz_export_available": self.geometry is not None,
             "path_npz_export_available": self.path_graph is not None,
             "path_npz_requirement": None
             if self.path_graph is not None
@@ -175,6 +188,7 @@ def run_conformal_lattice_pipeline(
     extrusion: ExtrusionVolumeModel | None = None,
     validate_fill_ratio: bool = False,
     fill_samples_per_triangle_side: int = 6,
+    skip_legacy_mesh_solve: bool = False,
 ) -> ConformalLatticeRun:
     """Run Gates 1--8 for generated curved or planar honeycomb designs.
 
@@ -213,6 +227,84 @@ def run_conformal_lattice_pipeline(
         raise ValueError("validate_fill_ratio must be a boolean")
 
     domain = _build_generated_surface_domain(spec)
+    use_analytic_fast_path = (
+        bool(skip_legacy_mesh_solve)
+        and bool(spec.part)
+        and (not validate_fill_ratio)
+        and extrusion is not None
+    )
+    if use_analytic_fast_path:
+        layer_embedding = _analytic_layer_embedding_for_spec(
+            spec,
+            logical_layer_count,
+            base_z_by_layer,
+            physical_stack_plan,
+        )
+        continuous_course_plan = build_continuous_course_plan(spec)
+        continuous_course_paths_by_layer = embed_continuous_course_plan(
+            continuous_course_plan, spec, layer_embedding
+        )
+        resin_staggered = bool(spec.lattice.get("resin_staggered_seam_enabled", False))
+        if resin_staggered:
+            resin_course_paths_by_layer, resin_course_segment_width_scales_by_layer = (
+                embed_resin_staggered_course_plan(continuous_course_plan, spec, layer_embedding)
+            )
+        else:
+            resin_course_paths_by_layer = ()
+            resin_course_segment_width_scales_by_layer = ()
+        fiber_corner_smoothing = bool(spec.lattice.get("fiber_corner_smoothing_enabled", False))
+        has_planned_fiber_layers = True
+        if plan_for_continuous_fiber and isinstance(physical_stack_plan, Mapping):
+            planned_idx = physical_stack_plan.get("fiber_layer_indices")
+            if isinstance(planned_idx, (list, tuple)) and len(planned_idx) == 0:
+                has_planned_fiber_layers = False
+        if include_fiber_courses and has_planned_fiber_layers and fiber_corner_smoothing:
+            fiber_smoothed_course_plan, fiber_course_paths_by_layer = (
+                embed_fiber_smoothed_course_plan(
+                    continuous_course_plan,
+                    spec,
+                    layer_embedding,
+                    fiber_deposited_width_mm=fiber_deposited_width_mm,
+                    fiber_pair_clearance_mm=fiber_pair_clearance_mm,
+                    fiber_layer_height_mm=float(fiber_layer_height_mm or 0.0),
+                )
+            )
+        else:
+            fiber_smoothed_course_plan = None
+            fiber_course_paths_by_layer = ()
+        outer_boundary, outer_boundary_tool_normals = _layered_outer_boundary_analytic(
+            domain, spec, layer_embedding
+        )
+        path_graph = build_analytic_base_path_graph(
+            extrusion,
+            layer_embedding=layer_embedding,
+            source_surface_sha256=spec.source_sha256,
+            solver_seed=spec.random_seed,
+            wall_bead_count=int(spec.lattice.get("wall_bead_count", 1)),
+            nominal_bead_width_mm=float(spec.manufacturing.get("nominal_bead_width_mm", 2.0)),
+            config_metadata=spec.metadata(),
+            outer_boundary_paths_xyz=outer_boundary,
+            outer_boundary_tool_normals_xyz=outer_boundary_tool_normals,
+        )
+        return ConformalLatticeRun(
+            spec=spec,
+            domain=domain,
+            parameterization=None,
+            design_fields=None,
+            orientation=None,
+            phase=None,
+            geometry=None,
+            fill_validation=None,
+            layer_embedding=layer_embedding,
+            path_graph=path_graph,
+            continuous_course_plan=continuous_course_plan,
+            continuous_course_paths_by_layer=continuous_course_paths_by_layer,
+            resin_course_paths_by_layer=resin_course_paths_by_layer,
+            resin_course_segment_width_scales_by_layer=resin_course_segment_width_scales_by_layer,
+            fiber_smoothed_course_plan=fiber_smoothed_course_plan,
+            fiber_course_paths_by_layer=fiber_course_paths_by_layer,
+        )
+
     parameterization = parameterize_spec_lscm(spec, domain)
     design_fields = compose_design_fields_from_spec(domain, spec)
     orientation = _orientation_from_spec(domain, spec)
@@ -665,6 +757,179 @@ def _lattice_node_normals(
             raise ValueError("conformal lattice node has an undefined surface normal")
         normals[index] = normal / length
     return normals
+
+
+def _analytic_layer_embedding_for_spec(
+    spec: ConformalLatticeSpec,
+    logical_layer_count: int,
+    base_z_by_layer: np.ndarray | None,
+    physical_stack_plan: Mapping[str, object] | None,
+) -> LayerEmbedding:
+    """Build the exact layer schedule and diagnostics without legacy hex-mesh nodes."""
+    embedding = spec.layer_embedding
+    empty_pos = np.empty((logical_layer_count, 0, 3), dtype=np.float64)
+    empty_pos.setflags(write=False)
+    empty_edges = np.empty((0, 2), dtype=np.int64)
+    empty_edges.setflags(write=False)
+    empty_tri = np.empty(0, dtype=np.int64)
+    empty_tri.setflags(write=False)
+    empty_bary = np.empty((0, 3), dtype=np.float64)
+    empty_bary.setflags(write=False)
+
+    if spec.source_provider == "planar":
+        if embedding.get("mode") != "planar_stack":
+            raise ValueError("planar lattice pipeline requires layer_embedding.mode=planar_stack")
+        if base_z_by_layer is None:
+            raise ValueError("planar lattice pipeline requires physical layer Z positions")
+        offsets = np.asarray(base_z_by_layer, dtype=np.float64)
+        offsets.setflags(write=False)
+        report: dict[str, object] = {
+            "mode": "planar_stack",
+            "strict_conformal_claim": "not_applicable; all layers are parallel to the print plane",
+            "topology_shared_across_layers": True,
+            "node_count_per_layer": 0,
+            "alpha_by_layer": np.zeros(len(offsets), dtype=np.float64).tolist(),
+            "base_z_by_layer_mm": offsets.tolist(),
+            "fiber_interface_policy": "all_resin_interfaces_except_top_cap",
+        }
+        if physical_stack_plan is not None:
+            report["physical_stack_plan"] = dict(physical_stack_plan)
+        return LayerEmbedding(
+            mode="planar_stack",
+            node_positions_xyz=empty_pos,
+            layer_offsets_mm=offsets,
+            lattice_edges=empty_edges,
+            source_triangle_id_per_node=empty_tri,
+            barycentric_weights_per_node=empty_bary,
+            report=report,
+        )
+
+    if embedding.get("mode") != "symmetric_shape_morphing" or embedding.get("transition") not in ("linear", "smoothstep"):
+        raise ValueError("UI pipeline supports symmetric_shape_morphing with transition=linear or smoothstep")
+    transition = str(embedding.get("transition", "linear"))
+    transition_steps = (
+        int(embedding["transition_step_count"])
+        if embedding.get("transition_step_policy", "auto_to_midplane") == "manual"
+        else None
+    )
+    surface_meta = spec.source_surface["double_sine"]
+    if not isinstance(surface_meta, Mapping):
+        raise ValueError("double-sine source metadata is malformed")
+    surface_start_layer = int(embedding["surface_start_layer"])
+    alphas = (
+        _symmetric_alphas(
+            logical_layer_count,
+            surface_start_layer=surface_start_layer,
+            transition_step_count=transition_steps,
+            transition=transition,  # type: ignore[arg-type]
+        )
+        if base_z_by_layer is None
+        else _symmetric_alphas_at_physical_z(
+            logical_layer_count,
+            surface_start_layer=surface_start_layer,
+            transition_step_count=transition_steps,
+            positions_mm=base_z_by_layer,
+            transition=transition,  # type: ignore[arg-type]
+        )
+    )
+    base_zs = _base_z_by_layer(base_z_by_layer, logical_layer_count)
+    final_layer = logical_layer_count - 1
+    return_layer = final_layer - surface_start_layer
+    maximum_steps = _maximum_symmetric_transition_steps(
+        logical_layer_count, surface_start_layer=surface_start_layer
+    )
+    max_delta_alpha = float(np.max(np.abs(np.diff(alphas)))) if len(alphas) > 1 else 0.0
+    report = {
+        "mode": "symmetric_shape_morphing",
+        "transition": transition,
+        "strict_conformal_claim": "not_claimed_for_intermediate_layers; this is a legacy-compatible morphology transition",
+        "topology_shared_across_layers": True,
+        "node_count_per_layer": 0,
+        "surface_start_layer": surface_start_layer,
+        "surface_return_layer": return_layer,
+        "transition_step_count": maximum_steps if transition_steps is None else transition_steps,
+        "maximum_transition_step_count": maximum_steps,
+        "max_delta_alpha": max_delta_alpha,
+        "peak_layer_indices": np.flatnonzero(np.isclose(alphas, 1.0)).tolist(),
+        "alpha_range": {"min": float(np.min(alphas)), "max": float(np.max(alphas))},
+        "alpha_by_layer": alphas.tolist(),
+        "base_z_by_layer_mm": base_zs.tolist(),
+        "surface_progress_basis": "physical_stack_z_mm" if base_z_by_layer is not None else "resin_layer_index",
+    }
+    if physical_stack_plan is not None:
+        report["physical_stack_plan"] = dict(physical_stack_plan)
+    amplitude_mm = abs(float(surface_meta["amplitude_mm"]))
+    if len(alphas) > 1:
+        delta_base = np.diff(base_zs)
+        delta_alpha = np.abs(np.diff(alphas))
+        min_dz = float(np.min(delta_base - delta_alpha * amplitude_mm))
+        max_dz = float(np.max(delta_base + delta_alpha * amplitude_mm))
+        fiber_h = float(physical_stack_plan.get("fiber_layer_height_mm", 0.0)) if (
+            physical_stack_plan is not None and physical_stack_plan.get("fiber_enabled")
+        ) else 0.0
+        fiber_indices = set(int(v) for v in (physical_stack_plan.get("fiber_layer_indices", []) if physical_stack_plan else []))
+        net_mins = [
+            float(delta_base[k - 1] - delta_alpha[k - 1] * amplitude_mm - (fiber_h if (k - 1) in fiber_indices else 0.0))
+            for k in range(1, len(alphas))
+        ]
+        report["local_layer_height_diagnostics"] = {
+            "transition": transition,
+            "amplitude_mm": amplitude_mm,
+            "max_delta_alpha": float(np.max(delta_alpha)),
+            "min_vertical_layer_height_mm": min_dz,
+            "max_vertical_layer_height_mm": max_dz,
+            "min_net_resin_height_after_fiber_mm": float(min(net_mins)),
+        }
+    offsets = np.asarray(alphas, dtype=np.float64)
+    offsets.setflags(write=False)
+    return LayerEmbedding(
+        mode="symmetric_shape_morphing",
+        node_positions_xyz=empty_pos,
+        layer_offsets_mm=offsets,
+        lattice_edges=empty_edges,
+        source_triangle_id_per_node=empty_tri,
+        barycentric_weights_per_node=empty_bary,
+        report=report,
+    )
+
+
+def _layered_outer_boundary_analytic(
+    domain: SurfaceMeshDomain,
+    spec: ConformalLatticeSpec,
+    layer_embedding: LayerEmbedding,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Embed the rectangular XY boundary directly from the analytical height field."""
+    if len(domain.boundary_loops) != 1:
+        raise ValueError("rectangular conformal production requires exactly one surface boundary loop")
+    surface = height_field_from_spec(spec)
+    alpha = np.asarray(layer_embedding.report.get("alpha_by_layer"), dtype=np.float64)
+    base_z = np.asarray(layer_embedding.report.get("base_z_by_layer_mm"), dtype=np.float64)
+    if alpha.shape != (len(layer_embedding.node_positions_xyz),) or base_z.shape != alpha.shape:
+        raise ValueError("symmetric layer embedding report is missing boundary-compatible layer data")
+    boundary_surface = np.asarray(domain.vertices[domain.boundary_loops[0]], dtype=np.float64)
+    if has_nonzero_surface_curvature(spec.source_surface):
+        closed_xy = np.vstack((boundary_surface[:, :2], boundary_surface[:1, :2]))
+        sampled_xy = subdivide_polyline_xy(closed_xy, DEFAULT_CURVED_SUBDIVISION_MAX_SEGMENT_MM)
+        heights = np.asarray(surface.height(sampled_xy[:, 0], sampled_xy[:, 1]), dtype=np.float64)
+        dz_dx, dz_dy = surface.gradient(sampled_xy[:, 0], sampled_xy[:, 1])
+        z_delta = heights - float(surface.z_reference_mm)
+        layer_paths = []
+        layer_normals = []
+        for layer_alpha, layer_base_z in zip(alpha, base_z):
+            xyz = np.column_stack((sampled_xy, layer_base_z + layer_alpha * z_delta))
+            norms = np.column_stack((-layer_alpha * dz_dx, -layer_alpha * dz_dy, np.ones(len(sampled_xy))))
+            norms /= np.linalg.norm(norms, axis=1, keepdims=True)
+            layer_paths.append(xyz)
+            layer_normals.append(norms)
+        return np.asarray(layer_paths, dtype=np.float64), np.asarray(layer_normals, dtype=np.float64)
+    boundary_flat = np.array(boundary_surface, copy=True)
+    boundary_flat[:, 2] = float(surface.z_reference_mm)
+    paths = boundary_flat[None, :, :] + alpha[:, None, None] * (boundary_surface[None, :, :] - boundary_flat[None, :, :])
+    paths[:, :, 2] += base_z[:, None]
+    closed_paths = np.concatenate((paths, paths[:, :1, :]), axis=1)
+    flat_normals = np.zeros_like(closed_paths)
+    flat_normals[:, :, 2] = 1.0
+    return closed_paths, flat_normals
 
 
 def _layered_outer_boundary(
