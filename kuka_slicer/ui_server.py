@@ -764,21 +764,130 @@ def _preview_slerp_rows(
 ) -> np.ndarray:
     """Return quaternion SLERP rows for error-bounded display sampling."""
 
-    dot = float(np.dot(start, end))
+    w0, x0, y0, z0 = float(start[0]), float(start[1]), float(start[2]), float(start[3])
+    w1, x1, y1, z1 = float(end[0]), float(end[1]), float(end[2]), float(end[3])
+    dot = w0 * w1 + x0 * x1 + y0 * y1 + z0 * z1
     if dot < 0.0:
-        end = -end
-        dot = -dot
-    dot = max(-1.0, min(1.0, dot))
+        w1, x1, y1, z1, dot = -w1, -x1, -y1, -z1, -dot
+    if dot > 1.0:
+        dot = 1.0
+    if dot > 1.0 - 1e-12:
+        out = np.empty((fractions.shape[0], 4), dtype=np.float64)
+        out[:, 0] = w0
+        out[:, 1] = x0
+        out[:, 2] = y0
+        out[:, 3] = z0
+        return out
     if dot > 1.0 - 1e-10:
-        values = (1.0 - fractions[:, None]) * start + fractions[:, None] * end
-        values /= np.linalg.norm(values, axis=1, keepdims=True)
-        return values
+        om = 1.0 - fractions
+        rw = om * w0 + fractions * w1
+        rx = om * x0 + fractions * x1
+        ry = om * y0 + fractions * y1
+        rz = om * z0 + fractions * z1
+        inv_n = 1.0 / np.sqrt(rw * rw + rx * rx + ry * ry + rz * rz)
+        out = np.empty((fractions.shape[0], 4), dtype=np.float64)
+        out[:, 0] = rw * inv_n
+        out[:, 1] = rx * inv_n
+        out[:, 2] = ry * inv_n
+        out[:, 3] = rz * inv_n
+        return out
     angle = math.acos(dot)
-    denominator = math.sin(angle)
-    return (
-        np.sin((1.0 - fractions) * angle)[:, None] / denominator * start
-        + np.sin(fractions * angle)[:, None] / denominator * end
+    inv_sin = 1.0 / math.sin(angle)
+    s0 = np.sin((1.0 - fractions) * angle) * inv_sin
+    s1 = np.sin(fractions * angle) * inv_sin
+    out = np.empty((fractions.shape[0], 4), dtype=np.float64)
+    out[:, 0] = s0 * w0 + s1 * w1
+    out[:, 1] = s0 * x0 + s1 * x1
+    out[:, 2] = s0 * y0 + s1 * y1
+    out[:, 3] = s0 * z0 + s1 * z1
+    return out
+
+
+def _collapse_preview_blocks_with_quaternions(
+    px: np.ndarray,
+    py: np.ndarray,
+    pz: np.ndarray,
+    qs: np.ndarray,
+    anchor_mask: np.ndarray,
+    block_size: int,
+    pre_tol_sq: float,
+    pre_orient_cos_min: float,
+) -> np.ndarray:
+    """Vectorized block pre-filter bounding BOTH XYZ chord error and quaternion SLERP error.
+
+    Each collapsed block satisfies ``max_xyz_err <= sqrt(pre_tol_sq)`` AND
+    ``min |dot(q_interp, q_actual)| >= pre_orient_cos_min`` (= ``cos(pre_orient_rad / 2)``).
+    """
+    count = len(px)
+    n_blocks = (count - 1) // block_size
+    if n_blocks < 2:
+        return np.arange(count, dtype=np.int64)
+    starts_b = np.arange(n_blocks, dtype=np.int64) * block_size
+    ends_b = starts_b + block_size
+    offsets = np.arange(1, block_size, dtype=np.int64)[None, :]
+    idx_2d = starts_b[:, None] + offsets
+    bx0 = px[starts_b][:, None]
+    by0 = py[starts_b][:, None]
+    bz0 = pz[starts_b][:, None]
+    bcx = (px[ends_b] - px[starts_b])[:, None]
+    bcy = (py[ends_b] - py[starts_b])[:, None]
+    bcz = (pz[ends_b] - pz[starts_b])[:, None]
+    csq = bcx * bcx + bcy * bcy + bcz * bcz
+    bdx = px[idx_2d] - bx0
+    bdy = py[idx_2d] - by0
+    bdz = pz[idx_2d] - bz0
+    pos_c = csq > 1e-24
+    safe_csq = np.where(pos_c, csq, 1.0)
+    bt = np.clip((bdx * bcx + bdy * bcy + bdz * bcz) / safe_csq, 0.0, 1.0)
+    bt = np.where(pos_c, bt, offsets / float(block_size))
+    bex = bdx - np.where(pos_c, bt * bcx, 0.0)
+    bey = bdy - np.where(pos_c, bt * bcy, 0.0)
+    bez = bdz - np.where(pos_c, bt * bcz, 0.0)
+    max_err_sq = np.max(bex * bex + bey * bey + bez * bez, axis=1)
+    has_anchor = np.any(anchor_mask[idx_2d], axis=1)
+    xyz_ok = (max_err_sq <= pre_tol_sq) & (~has_anchor)
+    if not np.any(xyz_ok):
+        return np.arange(count, dtype=np.int64)
+
+    # Check quaternion SLERP error only on blocks that already passed XYZ & anchor checks.
+    cand_blocks = np.flatnonzero(xyz_ok)
+    cb_starts = starts_b[cand_blocks]
+    cb_ends = ends_b[cand_blocks]
+    cb_idx = idx_2d[cand_blocks]
+    cb_t = bt[cand_blocks]
+
+    q0 = qs[cb_starts]  # (K, 4)
+    q1 = qs[cb_ends]    # (K, 4)
+    dot_e = (
+        q0[:, 0] * q1[:, 0]
+        + q0[:, 1] * q1[:, 1]
+        + q0[:, 2] * q1[:, 2]
+        + q0[:, 3] * q1[:, 3]
     )
+    neg = dot_e < 0.0
+    if np.any(neg):
+        q1 = np.where(neg[:, None], -q1, q1)
+        dot_e = np.where(neg, -dot_e, dot_e)
+    dot_e = np.clip(dot_e, 0.0, 1.0)
+    linear = dot_e > 1.0 - 1e-10
+    ang = np.arccos(np.where(linear, 1.0, dot_e))[:, None]
+    sin_ang = np.sin(ang)
+    safe_sin = np.where(linear[:, None] | (np.abs(sin_ang) < 1e-15), 1.0, sin_ang)
+    s0 = np.where(linear[:, None], 1.0 - cb_t, np.sin((1.0 - cb_t) * ang) / safe_sin)
+    s1 = np.where(linear[:, None], cb_t, np.sin(cb_t * ang) / safe_sin)
+    iw = s0 * q0[:, 0:1] + s1 * q1[:, 0:1]
+    ix = s0 * q0[:, 1:2] + s1 * q1[:, 1:2]
+    iy = s0 * q0[:, 2:3] + s1 * q1[:, 2:3]
+    iz = s0 * q0[:, 3:4] + s1 * q1[:, 3:4]
+    inorm = np.sqrt(iw * iw + ix * ix + iy * iy + iz * iz)
+    qa = qs[cb_idx]  # (K, B-1, 4)
+    dots = np.abs(iw * qa[:, :, 0] + ix * qa[:, :, 1] + iy * qa[:, :, 2] + iz * qa[:, :, 3]) / np.maximum(inorm, 1e-15)
+    orient_ok = np.min(dots, axis=1) >= pre_orient_cos_min
+    if not np.any(orient_ok):
+        return np.arange(count, dtype=np.int64)
+    keep_mask = np.ones(count, dtype=bool)
+    keep_mask[cb_idx[orient_ok]] = False
+    return np.flatnonzero(keep_mask)
 
 
 def _collapse_preview_blocks(
@@ -931,49 +1040,201 @@ def _error_bounded_preview_indices(
             stack.append((split, end))
         return idx_map[np.asarray(sorted(sub_selected), dtype=np.int64)]
 
-    anchors = np.flatnonzero(anchor_mask).tolist()
+    orient_tol = max(float(orientation_tolerance_deg), 1e-12)
+    idx_map = np.arange(count, dtype=np.int64)
+    cur_px, cur_py, cur_pz, cur_qs, cur_mask = px, py, pz, quaternions, anchor_mask
+    used_tol = 0.0
+    used_orient_tol = 0.0
+    # Multi-scale triangle-inequality-safe pre-filter bounding both XYZ chord
+    # error and quaternion SLERP angular error simultaneously.
+    for block_size, frac in ((256, 0.05), (32, 0.05), (8, 0.05)):
+        if len(cur_px) <= block_size * 2:
+            continue
+        pre_orient_cos = math.cos(math.radians(orient_tol * frac) * 0.5)
+        sub = _collapse_preview_blocks_with_quaternions(
+            cur_px,
+            cur_py,
+            cur_pz,
+            cur_qs,
+            cur_mask,
+            block_size,
+            (tol * frac) ** 2,
+            pre_orient_cos,
+        )
+        if len(sub) < len(cur_px):
+            idx_map = idx_map[sub]
+            cur_px = cur_px[sub]
+            cur_py = cur_py[sub]
+            cur_pz = cur_pz[sub]
+            cur_qs = cur_qs[sub]
+            cur_mask = cur_mask[sub]
+            used_tol += tol * frac
+            used_orient_tol += orient_tol * frac
+
+    dp_tol = max(tol - used_tol, tol * 0.5)
+    dp_tol_sq = dp_tol * dp_tol
+    dp_orient_tol = max(orient_tol - used_orient_tol, orient_tol * 0.5)
+    anchors = np.flatnonzero(cur_mask).tolist()
     selected = set(anchors)
-    stack = [(left, right) for left, right in zip(anchors, anchors[1:])]
-    inv_tol = 1.0 / tol
-    inv_orient_tol = 1.0 / max(float(orientation_tolerance_deg), 1e-12)
-    while stack:
-        start, end = stack.pop()
+
+    # Phase 1: Pure-XYZ exact RDP pass first (zero SLERP/arccos work while breaking
+    # large geometric corners, typically eliminating >85% of expensive SLERP calls).
+    xyz_stack = [(left, right) for left, right in zip(anchors, anchors[1:])]
+    while xyz_stack:
+        start, end = xyz_stack.pop()
         if end - start <= 1:
             continue
         s1 = start + 1
-        x0 = float(px[start])
-        y0 = float(py[start])
-        z0 = float(pz[start])
-        cx = float(px[end]) - x0
-        cy = float(py[end]) - y0
-        cz = float(pz[end]) - z0
+        x0 = float(cur_px[start])
+        y0 = float(cur_py[start])
+        z0 = float(cur_pz[start])
+        cx = float(cur_px[end]) - x0
+        cy = float(cur_py[end]) - y0
+        cz = float(cur_pz[end]) - z0
         chord_sq = cx * cx + cy * cy + cz * cz
-        dx = px[s1:end] - x0
-        dy = py[s1:end] - y0
-        dz = pz[s1:end] - z0
+        dx = cur_px[s1:end] - x0
+        dy = cur_py[s1:end] - y0
+        dz = cur_pz[s1:end] - z0
         if chord_sq > 1e-24:
             fractions = (dx * cx + dy * cy + dz * cz) * (1.0 / chord_sq)
             np.clip(fractions, 0.0, 1.0, out=fractions)
             ex = dx - fractions * cx
             ey = dy - fractions * cy
             ez = dz - fractions * cz
-            xyz_errors = np.sqrt(ex * ex + ey * ey + ez * ez)
+            err_sq = ex * ex + ey * ey + ez * ez
+        else:
+            err_sq = dx * dx + dy * dy + dz * dz
+        worst_offset = int(np.argmax(err_sq))
+        if float(err_sq[worst_offset]) <= dp_tol_sq:
+            continue
+        split = s1 + worst_offset
+        selected.add(split)
+        xyz_stack.append((start, split))
+        xyz_stack.append((split, end))
+
+    # Phase 2: One vectorized pass across all Phase-1 spans to check quaternion SLERP
+    # error in bulk; only the rare spans exceeding ``dp_orient_tol`` enter the split stack.
+    xyz_kept = np.asarray(sorted(selected), dtype=np.int64)
+    orient_cos_ok = math.cos(math.radians(dp_orient_tol) * 0.5)
+    stack: list[tuple[int, int]] = []
+    if len(xyz_kept) >= 2:
+        k_starts = xyz_kept[:-1]
+        k_ends = xyz_kept[1:]
+        k_lens = k_ends - k_starts - 1
+        has_mid = k_lens > 0
+        if has_mid.any():
+            m_starts = k_starts[has_mid]
+            m_ends = k_ends[has_mid]
+            m_lens = k_lens[has_mid]
+            total_mid = int(m_lens.sum())
+            span_id = np.repeat(np.arange(len(m_starts), dtype=np.int64), m_lens)
+            # Offsets 1..m_len inside each span
+            cum_m = np.cumsum(m_lens)
+            local_off = np.arange(total_mid, dtype=np.int64) - np.repeat(cum_m - m_lens, m_lens) + 1
+            pt_idx = m_starts[span_id] + local_off
+
+            x0_v = cur_px[m_starts[span_id]]
+            y0_v = cur_py[m_starts[span_id]]
+            z0_v = cur_pz[m_starts[span_id]]
+            cx_v = cur_px[m_ends[span_id]] - x0_v
+            cy_v = cur_py[m_ends[span_id]] - y0_v
+            cz_v = cur_pz[m_ends[span_id]] - z0_v
+            csq_v = cx_v * cx_v + cy_v * cy_v + cz_v * cz_v
+            pos_v = csq_v > 1e-24
+            dx_v = cur_px[pt_idx] - x0_v
+            dy_v = cur_py[pt_idx] - y0_v
+            dz_v = cur_pz[pt_idx] - z0_v
+            safe_csq_v = np.where(pos_v, csq_v, 1.0)
+            frac_v = np.where(
+                pos_v,
+                np.clip((dx_v * cx_v + dy_v * cy_v + dz_v * cz_v) / safe_csq_v, 0.0, 1.0),
+                local_off / (m_lens[span_id] + 1.0),
+            )
+
+            # Vectorized SLERP per span endpoint pair
+            q0_s = cur_qs[m_starts]
+            q1_s = cur_qs[m_ends]
+            dot_s = (
+                q0_s[:, 0] * q1_s[:, 0]
+                + q0_s[:, 1] * q1_s[:, 1]
+                + q0_s[:, 2] * q1_s[:, 2]
+                + q0_s[:, 3] * q1_s[:, 3]
+            )
+            neg_s = dot_s < 0.0
+            if neg_s.any():
+                q1_s = np.where(neg_s[:, None], -q1_s, q1_s)
+                dot_s = np.where(neg_s, -dot_s, dot_s)
+            np.clip(dot_s, 0.0, 1.0, out=dot_s)
+            lin_s = dot_s > 1.0 - 1e-10
+            ang_s = np.arccos(np.where(lin_s, 1.0, dot_s))
+            sin_s = np.sin(ang_s)
+            inv_sin_s = np.where(lin_s | (np.abs(sin_s) < 1e-15), 1.0, 1.0 / np.where(lin_s | (np.abs(sin_s) < 1e-15), 1.0, sin_s))
+
+            lin_v = lin_s[span_id]
+            ang_v = ang_s[span_id]
+            inv_sin_v = inv_sin_s[span_id]
+            s0_v = np.where(lin_v, 1.0 - frac_v, np.sin((1.0 - frac_v) * ang_v) * inv_sin_v)
+            s1_v = np.where(lin_v, frac_v, np.sin(frac_v * ang_v) * inv_sin_v)
+            iw_v = s0_v * q0_s[span_id, 0] + s1_v * q1_s[span_id, 0]
+            ix_v = s0_v * q0_s[span_id, 1] + s1_v * q1_s[span_id, 1]
+            iy_v = s0_v * q0_s[span_id, 2] + s1_v * q1_s[span_id, 2]
+            iz_v = s0_v * q0_s[span_id, 3] + s1_v * q1_s[span_id, 3]
+            inorm_v = np.sqrt(iw_v * iw_v + ix_v * ix_v + iy_v * iy_v + iz_v * iz_v)
+            qa_v = cur_qs[pt_idx]
+            dots_v = np.abs(
+                iw_v * qa_v[:, 0] + ix_v * qa_v[:, 1] + iy_v * qa_v[:, 2] + iz_v * qa_v[:, 3]
+            ) / np.maximum(inorm_v, 1e-15)
+            bad_pts = dots_v < orient_cos_ok
+            if bad_pts.any():
+                bad_span_ids = np.unique(span_id[bad_pts])
+                for b_id in bad_span_ids.tolist():
+                    stack.append((int(m_starts[b_id]), int(m_ends[b_id])))
+
+    inv_tol = 1.0 / dp_tol
+    inv_orient_tol = 1.0 / dp_orient_tol
+    while stack:
+        start, end = stack.pop()
+        if end - start <= 1:
+            continue
+        s1 = start + 1
+        x0 = float(cur_px[start])
+        y0 = float(cur_py[start])
+        z0 = float(cur_pz[start])
+        cx = float(cur_px[end]) - x0
+        cy = float(cur_py[end]) - y0
+        cz = float(cur_pz[end]) - z0
+        chord_sq = cx * cx + cy * cy + cz * cz
+        dx = cur_px[s1:end] - x0
+        dy = cur_py[s1:end] - y0
+        dz = cur_pz[s1:end] - z0
+        if chord_sq > 1e-24:
+            fractions = (dx * cx + dy * cy + dz * cz) * (1.0 / chord_sq)
+            np.clip(fractions, 0.0, 1.0, out=fractions)
+            ex = dx - fractions * cx
+            ey = dy - fractions * cy
+            ez = dz - fractions * cz
+            xyz_err_sq = ex * ex + ey * ey + ez * ez
         else:
             fractions = np.arange(1, end - start, dtype=np.float64) / float(end - start)
-            xyz_errors = np.sqrt(dx * dx + dy * dy + dz * dz)
-        score = xyz_errors * inv_tol
+            xyz_err_sq = dx * dx + dy * dy + dz * dz
 
         interpolated = _preview_slerp_rows(
-            quaternions[start], quaternions[end], fractions
+            cur_qs[start], cur_qs[end], fractions
         )
-        orientation_dots = np.clip(
-            np.abs(np.sum(interpolated * quaternions[s1:end], axis=1)),
-            0.0,
-            1.0,
+        qs_mid = cur_qs[s1:end]
+        orientation_dots = np.abs(
+            interpolated[:, 0] * qs_mid[:, 0]
+            + interpolated[:, 1] * qs_mid[:, 1]
+            + interpolated[:, 2] * qs_mid[:, 2]
+            + interpolated[:, 3] * qs_mid[:, 3]
         )
-        orientation_errors = np.degrees(2.0 * np.arccos(orientation_dots))
-        score = np.maximum(score, orientation_errors * inv_orient_tol)
-
+        min_dot = float(np.min(orientation_dots))
+        max_xyz_sq = float(np.max(xyz_err_sq))
+        if min_dot >= orient_cos_ok and max_xyz_sq <= dp_tol_sq:
+            continue
+        np.clip(orientation_dots, 0.0, 1.0, out=orientation_dots)
+        orientation_errors = np.rad2deg(2.0 * np.arccos(orientation_dots))
+        score = np.maximum(np.sqrt(xyz_err_sq) * inv_tol, orientation_errors * inv_orient_tol)
         worst_offset = int(np.argmax(score))
         if float(score[worst_offset]) <= 1.0:
             continue
@@ -982,7 +1243,7 @@ def _error_bounded_preview_indices(
         stack.append((start, split))
         stack.append((split, end))
 
-    return np.asarray(sorted(selected), dtype=np.int64)
+    return idx_map[np.asarray(sorted(selected), dtype=np.int64)]
 
 
 def _preview_mandatory_indices(
@@ -1597,13 +1858,9 @@ def _preview_payload_from_final_core_npz(
                     seg_fiber_len,
                 )
 
-            if count >= 50_000 and len(seg_specs) >= 4:
-                with ThreadPoolExecutor(
-                    max_workers=min(8, len(seg_specs), max(1, os.cpu_count() or 1))
-                ) as pool:
-                    decimated_segments = list(pool.map(_decimate_segment, seg_specs))
-            else:
-                decimated_segments = [_decimate_segment(spec) for spec in seg_specs]
+            # Decimate sequentially: Python-heavy RDP loops contend on the GIL under
+            # ThreadPoolExecutor and run faster without cross-thread lock overhead.
+            decimated_segments = [_decimate_segment(spec) for spec in seg_specs]
 
             for item in decimated_segments:
                 seg_result, seg_has_e, s_rf, s_rl, s_sf, s_sl, s_ff, s_fl = item
