@@ -1845,3 +1845,77 @@ def test_main_ui_honeycomb_defaults_and_physical_start_layer_semantics():
     assert preview["summary"]["double_wall_overlap_enabled"] is True
     assert preview["summary"]["resin_staggered_seam_enabled"] is True
     assert preview["summary"]["resin_staggered_seam_offset_mm"] == pytest.approx(0.5)
+
+
+def test_v8_tilted_surface_fiber_cut_lifts_strictly_along_world_plus_z(tmp_path: Path):
+    """V8: On a tilted curved surface (non-zero B/C angles at fiber end), actual exported CUT
+    lift rows keep X/Y constant, raise world Z by exact cut_lift_mm, and return attitude to flat."""
+    _ensure_offline_planner_import_paths()
+    from path_processing_core.npz_exporter import export_npz
+    from path_processing_core.types import MCommand, MoveCommand, Position
+
+    cut_lift_mm = 12.0
+    # Tilted fiber print stroke ending at (10, 5, 4.0) with tilted B=18 deg, C=-12 deg.
+    p0 = Position(0.0, 5.0, 2.0, 0.0, 18.0, -12.0)
+    p1 = Position(10.0, 5.0, 4.0, 0.0, 18.0, -12.0)
+    cmds = [
+        MoveCommand(
+            type="PRINT",
+            cmd="G1",
+            start_pos=p0,
+            pos=p1,
+            e_val=1.0,
+            delta_e=1.0,
+            feedrate=600.0,
+            line=1,
+            layer=1,
+            subtype="FIBER_PRINT",
+            raw="external_npz_print_source",
+        ),
+        MCommand(
+            type="M_COMMAND",
+            code="CUT",
+            params={"P": 1.0},
+            line=2,
+            layer=1,
+            subtype="FIBER_PRINT",
+            raw="external_npz_cut",
+            tool=0,
+        ),
+    ]
+    out_npz = tmp_path / "tilted_cut.npz"
+    export_npz(
+        cmds,
+        str(out_npz),
+        dt=0.004,
+        initial_tool_id=1,
+        cut_lift_mm=cut_lift_mm,
+        cut_retract_ratio=0.5,
+        cut_retract_delay_s=0.0,
+        cut_travel_delay_s=0.0,
+        external_npz_cut_absolute_e=True,
+    )
+    with np.load(out_npz, allow_pickle=False) as d:
+        role_keys = [k.decode("utf-8") if isinstance(k, (bytes, bytearray)) else str(k) for k in d["core_injection_role_vocab_keys"]]
+        role_vals = [int(v) for v in d["core_injection_role_vocab_vals"]]
+        role_map = dict(zip(role_keys, role_vals))
+        cut_action_mask = (d["core_injection_role"] == role_map["cut_action"]) & (d["event_flag"] == 0) & (d["move_type"] == 0)
+        assert int(np.count_nonzero(cut_action_mask)) > 10
+        cx = d["x"][cut_action_mask].astype(np.float64)
+        cy = d["y"][cut_action_mask].astype(np.float64)
+        cz = d["z"][cut_action_mask].astype(np.float64)
+        cb = d["b"][cut_action_mask].astype(np.float64)
+        cc = d["c"][cut_action_mask].astype(np.float64)
+
+        # World +Z vertical lift: X and Y remain fixed at (10.0, 5.0) throughout the lift!
+        np.testing.assert_allclose(cx, 10.0, rtol=0.0, atol=1e-4)
+        np.testing.assert_allclose(cy, 5.0, rtol=0.0, atol=1e-4)
+        assert float(cz[0]) == pytest.approx(4.0, abs=1e-3)
+        assert float(cz[-1]) == pytest.approx(4.0 + cut_lift_mm, abs=1e-3)
+        assert np.all(np.diff(cz) >= -1e-5)
+        # Attitude transitions from tilted (18, -12) back to flat (0, 0).
+        assert abs(float(cb[0]) - 18.0) < 0.5
+        assert abs(float(cc[0]) - (-12.0)) < 0.5
+        assert abs(float(cb[-1])) < 1e-3
+        assert abs(float(cc[-1])) < 1e-3
+

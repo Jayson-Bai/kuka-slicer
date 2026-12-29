@@ -710,3 +710,175 @@ def test_3d_spatial_curvature_bounds_normal_acceleration_on_steep_surface_bend()
     v_3d = np.linalg.norm(np.diff(np.column_stack(cols_3d[:3]), axis=0), axis=1) / dt
     assert float(np.min(v_3d[150:-150])) == pytest.approx(math.sqrt(10.0 * r_mm), abs=0.4)
     assert float(np.min(v_3d[150:-150])) < 7.6
+
+
+def test_3d_normal_accel_entry_exit_no_window_dilution_three_metrics():
+    """V7 (Review §2): Separate window-curvature estimate, ideal analytic v^2/R (including arc entry/exit),
+    and discrete 4ms vector normal accel (float64 & float32) on both coarse (81-pt) and fine (0.01 mm) arcs."""
+    from path_processing_core.fiber_corner_extrusion import compute_spatial_window_curvature
+
+    r_mm = 5.0
+    a_n_max = 10.0
+    dt = 0.004
+    arc_len = r_mm * (2.0 * math.pi / 3.0)
+
+    def _build_xz_arc_curve(n_arc: int):
+        angles = np.linspace(-math.pi / 3.0, math.pi / 3.0, n_arc)
+        x_center = 25.0 + r_mm * math.sin(math.pi / 3.0)
+        z_center = -r_mm * math.cos(math.pi / 3.0)
+        arc = [
+            (
+                x_center + r_mm * math.sin(theta),
+                0.0,
+                z_center + r_mm * math.cos(theta),
+                0.0,
+                math.degrees(theta),
+                0.0,
+            )
+            for theta in angles
+        ]
+        x0, _, z0, _, b0, _ = arc[0]
+        tx0, tz0 = math.cos(-math.pi / 3.0), -math.sin(-math.pi / 3.0)
+        lead1 = [(x0 - s * tx0, 0.0, z0 - s * tz0, 0.0, b0, 0.0) for s in np.linspace(25.0, 0.0, 51)[:-1]]
+        x1, _, z1, _, b1, _ = arc[-1]
+        tx1, tz1 = math.cos(math.pi / 3.0), -math.sin(math.pi / 3.0)
+        lead2 = [(x1 + s * tx1, 0.0, z1 + s * tz1, 0.0, b1, 0.0) for s in np.linspace(0.0, 25.0, 51)[1:]]
+        return _polyline_curve([Position(*row) for row in (lead1 + arc + lead2)], e_per_mm=1.0)
+
+    sd = CornerSpeedSlowdownConfig(
+        enabled=True,
+        min_speed_ratio=0.25,
+        straight_radius_mm=12.0,
+        corner_radius_mm=4.0,
+        window_length_mm=2.5,
+        corner_ramp_s=0.5,
+        max_tangential_accel_mm_s2=20.0,
+        max_tangential_decel_mm_s2=20.0,
+        max_normal_accel_mm_s2=a_n_max,
+    )
+
+    def _discrete_normal_accel(p_arr: np.ndarray) -> np.ndarray:
+        v = np.diff(p_arr, axis=0) / dt
+        a = np.diff(v, axis=0) / dt
+        v_m = 0.5 * (v[:-1] + v[1:])
+        vn = np.linalg.norm(v_m, axis=1, keepdims=True)
+        u_t = np.where(vn > 1e-9, v_m / np.where(vn > 1e-9, vn, 1.0), 0.0)
+        a_t = np.sum(a * u_t, axis=1, keepdims=True) * u_t
+        return np.linalg.norm(a - a_t, axis=1)
+
+    for n_arc, is_fine in ((81, False), (1048, True)):
+        cols = sample_global_curve_columns(
+            _build_xz_arc_curve(n_arc),
+            dt=dt,
+            target_velocity=10.0,
+            t_acc=0.5,
+            t_dec=0.5,
+            corner_speed_slowdown=sd,
+        )
+        assert cols is not None
+        p = np.column_stack(cols[:3])
+        ds = np.linalg.norm(np.diff(p, axis=0), axis=1)
+        v_mag = ds / dt
+        s_cum = np.concatenate(([0.0], np.cumsum(ds)))
+        s_mid = 0.5 * (s_cum[:-1] + s_cum[1:])
+
+        # Metric 2 (analytic ideal v^2 / R): no entry/exit window dilution anywhere inside arc.
+        in_arc_full = (s_mid >= 25.0) & (s_mid <= 25.0 + arc_len)
+        in_arc_trim = (s_mid >= 25.1) & (s_mid <= 25.0 + arc_len - 0.1)
+        assert float(np.max((v_mag[in_arc_full] ** 2) / r_mm)) <= a_n_max + 0.15
+        assert float(np.max((v_mag[in_arc_trim] ** 2) / r_mm)) <= a_n_max + 0.05
+
+        if is_fine:
+            # Metric 1 (window curvature estimate) on fine smooth arc.
+            k_win = compute_spatial_window_curvature(p, s_cum, window_length_mm=2.5)
+            assert float(np.max((v_mag ** 2) * k_win)) <= a_n_max + 0.05
+            # Metric 3 (discrete 4ms vector normal accel, float64 & float32 storage budget).
+            an64 = _discrete_normal_accel(p)
+            an32 = _discrete_normal_accel(p.astype(np.float32).astype(np.float64))
+            in_arc_acc = (s_cum[1:-1] >= 25.1) & (s_cum[1:-1] <= 25.0 + arc_len - 0.1)
+            assert float(np.max(an64[in_arc_acc])) <= a_n_max + 0.5
+            assert float(np.max(an32[in_arc_acc])) <= a_n_max + 1.0
+
+
+def test_outer_ramp_kinematic_lower_bounds_u_turn_and_straight_fallback():
+    """Review §4: Outer seventh-order start/stop ramp extends to honor explicit
+    tangential acceleration and jerk limits across U-turn POLYLINE, SPLINE, and
+    fallback_linear paths with columns/iter bit-equivalence."""
+    dt = 0.004
+    pts = _u_turn_points(straight_len=40.0, radius=3.5, arc_steps=160)
+    curve = _polyline_curve(pts, e_per_mm=1.0)
+
+    def _kinematics(cols):
+        ds = np.linalg.norm(np.diff(np.column_stack(cols[:3]), axis=0), axis=1)
+        v = ds / dt
+        acc = np.diff(v) / dt
+        jerk = np.abs(np.diff(acc)) / dt
+        return float(np.max(v)), float(np.max(acc)), float(np.min(acc)), float(np.max(jerk))
+
+    # 4 review parameter combinations: (v_target, t_acc, t_dec, a_lim, j_lim)
+    cases = [
+        (10.0, 2.0, 2.0, 12.0, 120.0),
+        (15.0, 2.0, 2.0, 12.0, 120.0),
+        (10.0, 2.0, 2.0, 5.0, 120.0),
+        (10.0, 0.5, 0.5, 12.0, 120.0),
+    ]
+    for v_t, t_acc, t_dec, a_lim, j_lim in cases:
+        sd = CornerSpeedSlowdownConfig(
+            enabled=True,
+            min_speed_ratio=0.80,
+            max_tangential_accel_mm_s2=a_lim,
+            max_tangential_decel_mm_s2=a_lim,
+            max_normal_accel_mm_s2=8.75,
+            max_jerk_mm_s3=j_lim,
+        )
+        cols = sample_global_curve_columns(
+            curve, dt=dt, target_velocity=v_t, t_acc=t_acc, t_dec=t_dec, corner_speed_slowdown=sd
+        )
+        iters = sample_global_curve(
+            curve, dt=dt, target_velocity=v_t, t_acc=t_acc, t_dec=t_dec, corner_speed_slowdown=sd
+        )
+        assert cols is not None and len(iters) == len(cols[0])
+        np.testing.assert_allclose(cols[0], [p.pos.x for p in iters], atol=1e-11)
+        np.testing.assert_allclose(cols[1], [p.pos.y for p in iters], atol=1e-11)
+        np.testing.assert_allclose(cols[6], [p.e for p in iters], atol=1e-11)
+
+        _vmax, amax, amin, jpeak = _kinematics(cols)
+        assert amax <= a_lim + 0.15
+        assert abs(amin) <= a_lim + 0.15
+        assert jpeak <= j_lim + 2.0
+
+    # Pure straight fallback_linear fast path obeys the same lower bounds and iter/columns parity.
+    end_p = _pos(30.0, 0.0)
+    lin = GlobalCurveCommand(
+        type="FIBER_PRINT",
+        cmd="SPLINE",
+        start_pos=_pos(0.0, 0.0),
+        control_points=[end_p, end_p, end_p],
+        e_val=30.0,
+        delta_e=30.0,
+        feedrate=600.0,
+        line=10,
+        layer=0,
+        subtype="fiber",
+        raw="fallback_linear",
+    )
+    sd_lin = CornerSpeedSlowdownConfig(
+        enabled=True,
+        min_speed_ratio=0.5,
+        max_tangential_accel_mm_s2=5.0,
+        max_tangential_decel_mm_s2=5.0,
+        max_jerk_mm_s3=120.0,
+    )
+    lin_cols = sample_global_curve_columns(
+        lin, dt=dt, target_velocity=10.0, t_acc=0.5, t_dec=0.5, corner_speed_slowdown=sd_lin
+    )
+    lin_iters = sample_global_curve(
+        lin, dt=dt, target_velocity=10.0, t_acc=0.5, t_dec=0.5, corner_speed_slowdown=sd_lin
+    )
+    assert lin_cols is not None and len(lin_iters) == len(lin_cols[0])
+    np.testing.assert_allclose(lin_cols[0], [p.pos.x for p in lin_iters], atol=1e-11)
+    np.testing.assert_allclose(lin_cols[6], [p.e for p in lin_iters], atol=1e-11)
+    _vmax, amax, amin, jpeak = _kinematics(lin_cols)
+    assert amax <= 5.05 and abs(amin) <= 5.05 and jpeak <= 121.0
+
+

@@ -238,16 +238,42 @@ def test_explicit_skeleton_bspline_preserves_zero_e_pulse_u_turn_and_density_gua
     assert cols is not None
     xs, ys, zs, _, _, _, es = cols
     assert len(iters) == len(xs)
-    np.testing.assert_allclose(es, [p.e for p in iters], atol=1e-11)
-    np.testing.assert_allclose(xs, [p.pos.x for p in iters], atol=1e-11)
+    np.testing.assert_allclose(xs, [p.pos.x for p in iters], rtol=0.0, atol=1e-11)
+    np.testing.assert_allclose(ys, [p.pos.y for p in iters], rtol=0.0, atol=1e-11)
+    np.testing.assert_allclose(zs, [p.pos.z for p in iters], rtol=0.0, atol=1e-11)
+    np.testing.assert_allclose(es, [p.e for p in iters], rtol=0.0, atol=1e-11)
 
-    zero_mask = (np.abs(ys) < 0.05) & (xs >= 40.05) & (xs <= 49.95)
-    assert np.count_nonzero(zero_mask) > 50
-    np.testing.assert_allclose(es[zero_mask], 24.0, atol=1e-6)
-    after_pulse = (np.abs(ys) < 0.05) & (xs >= 50.08) & (xs <= 50.20)
-    assert np.any(after_pulse)
-    assert float(es[after_pulse][0]) >= 24.01 - 1e-5
-    assert float(es[-1]) == pytest.approx(30.01, abs=1e-9)
+    # Layer 1 (continuous source_e_profile): verify 0.02 mm pulse position and exact increment.
+    p_arr = np.asarray(curve.source_e_parameters, dtype=np.float64)
+    v_arr = np.asarray(curve.source_e_values, dtype=np.float64)
+    fit_xyz = np.column_stack((xs, ys, zs))
+    total_fit_len = float(np.sum(np.linalg.norm(np.diff(fit_xyz, axis=0), axis=1)))
+    s_prof = p_arr * total_fit_len
+    zero_plat_idx = np.flatnonzero(np.abs(v_arr - 24.0) <= 1e-9)
+    assert len(zero_plat_idx) >= 2
+    assert float(s_prof[zero_plat_idx[-1]] - s_prof[zero_plat_idx[0]]) == pytest.approx(10.0, abs=0.05)
+    pulse_end_idx = int(zero_plat_idx[-1]) + 1
+    assert pulse_end_idx < len(v_arr)
+    assert float(s_prof[pulse_end_idx] - s_prof[zero_plat_idx[-1]]) == pytest.approx(0.02, abs=1e-3)
+    assert float(v_arr[pulse_end_idx] - v_arr[zero_plat_idx[-1]]) == pytest.approx(0.01, abs=1e-9)
+
+    # Layer 2 (multi-phase 4 ms sampling + float32 storage ULP budget):
+    for v_test in (12.0, 15.0, 17.3, 21.0):
+        c_ph = sample_global_curve_columns(curve, dt=0.004, target_velocity=v_test, t_acc=0.2, t_dec=0.2)
+        assert c_ph is not None
+        xp, yp, _, _, _, _, ep = c_ph
+        z_mask = (np.abs(yp) < 0.05) & (xp >= 40.05) & (xp <= 49.95)
+        assert np.count_nonzero(z_mask) > 30
+        np.testing.assert_allclose(ep[z_mask], 24.0, rtol=0.0, atol=1e-9)
+        after_p = (np.abs(yp) < 0.05) & (xp >= 50.08) & (xp <= 50.25)
+        assert np.any(after_p)
+        assert float(ep[after_p][0]) >= 24.01 - 1e-9
+        assert float(ep[-1]) == pytest.approx(30.01, abs=1e-11)
+        # Explicit float32 storage quantization budget (~0.5 ULP around cumulative E).
+        ep32 = ep.astype(np.float32).astype(np.float64)
+        max_f32_err = float(np.max(np.abs(ep32 - ep)))
+        ulp_budget = float(np.spacing(np.float32(max(1.0, float(np.max(np.abs(ep)))))))
+        assert max_f32_err <= ulp_budget + 1e-12
 
     # 2. U-turn with 1.0 mm parallel return spacing: edge-locked projection must never cross-jump legs.
     u_pts = [
@@ -331,3 +357,82 @@ def test_explicit_skeleton_bspline_preserves_zero_e_pulse_u_turn_and_density_gua
         assert z_cols is not None
         z_fit_len = float(np.sum(np.linalg.norm(np.diff(np.column_stack(z_cols[:3]), axis=0), axis=1)))
         assert abs(z_fit_len - z_src_len) / z_src_len <= 0.025
+
+
+def test_v6_explicit_skeleton_60deg_representation_invariance_and_mid_edge_guards():
+    """V6 (Review §3.1 Repro B): 60-degree polyline across 5 equivalent representations
+    (3-pt skeleton without inserted E points vs 5/1/0.5/0.25 mm collinear constant-rate
+    breakpoints) must all use fit_arc_fraction, produce identical sampled trajectories,
+    and keep 0.5 mm sliding-window local dE/ds deviation < 0.5%."""
+    import math
+    import numpy as np
+    from path_processing_core.polynomial_interpolator import sample_global_curve_columns
+
+    p0 = np.array([0.0, 0.0, 0.5], dtype=np.float64)
+    p1 = np.array([10.0, 0.0, 0.5], dtype=np.float64)
+    p2 = np.array([15.0, 10.0 * math.sin(math.radians(60.0)), 0.5], dtype=np.float64)
+    arm_len = 10.0
+
+    sampled_by_rep = {}
+    for label, spacing in [
+        ("3pt", None),
+        ("5mm", 5.0),
+        ("1mm", 1.0),
+        ("0.5mm", 0.5),
+        ("0.25mm", 0.25),
+    ]:
+        pts = [(p0, 0.0, False)]
+        for arm_i, (a, b) in enumerate([(p0, p1), (p1, p2)]):
+            base_e = arm_i * arm_len
+            if spacing is not None:
+                n_sub = int(round(arm_len / spacing))
+                for k in range(1, n_sub):
+                    t = k / n_sub
+                    pts.append((a + t * (b - a), base_e + t * arm_len, True))
+            pts.append((b, base_e + arm_len, False))
+        moves = [
+            MoveCommand(
+                type="PRINT",
+                cmd="G1",
+                start_pos=Position(float(a[0][0]), float(a[0][1]), float(a[0][2]), 0.0, 0.0, 0.0),
+                pos=Position(float(b[0][0]), float(b[0][1]), float(b[0][2]), 0.0, 0.0, 0.0),
+                e_val=float(b[1]),
+                delta_e=float(b[1] - a[1]),
+                feedrate=900.0,
+                line=i + 1,
+                end_is_e_breakpoint_only=b[2],
+                has_explicit_geometry_skeleton=True,
+            )
+            for i, (a, b) in enumerate(zip(pts, pts[1:]))
+        ]
+        planner = GlobalSplinePlanner()
+        gc = planner.fit_global_curve(
+            moves,
+            corner_angle_deg=45.0,
+            corner_retreat_ratio=0.25,
+            density=5,
+            preserve_source_e=True,
+        )
+        assert gc is not None
+        assert gc.source_e_parameter_mode == "fit_arc_fraction"
+        prof = planner.last_fit_profile
+        assert prof["explicit_skeleton_mode"] is True
+        assert prof["explicit_skeleton_fallback_reason"] == "ok"
+        assert prof["explicit_skeleton_max_mid_chord_dev_mm"] <= 0.15
+        assert prof["explicit_skeleton_max_edge_len_rel_diff"] <= 0.012
+
+        cols = sample_global_curve_columns(gc, dt=0.004, target_velocity=15.0, t_acc=0.2, t_dec=0.2)
+        assert cols is not None
+        sampled_by_rep[label] = cols
+
+        xyz = np.column_stack(cols[:3])
+        s = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(xyz, axis=0), axis=1))))
+        qs = np.linspace(0.0, float(s[-1]) - 0.5, 400)
+        rates = (np.interp(qs + 0.5, s, cols[6]) - np.interp(qs, s, cols[6])) / 0.5
+        assert float(np.max(np.abs(rates - 1.0))) < 0.005
+
+    base = sampled_by_rep["3pt"]
+    for label, cols in sampled_by_rep.items():
+        for ch_idx in (0, 1, 2, 6):
+            np.testing.assert_allclose(cols[ch_idx], base[ch_idx], rtol=0.0, atol=1e-12)
+

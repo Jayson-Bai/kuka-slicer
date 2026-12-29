@@ -964,17 +964,152 @@ def test_v7_fiber_polyline_preserved_when_smoothing_off_and_resin_unaffected_by_
             assert "PRINT_FIT" not in fiber_types
             assert "PRINT" in fiber_types
 
-        # Resin print frames must be unaffected by toggling fiber corner slowdown.
+        # Resin print frames must be unaffected by toggling fiber corner slowdown (X, Y, Z, and E).
         r_on = (d_on["tool_id"] == 2) & (d_on["event_flag"] == 0) & np.isin(d_on["move_type"], [1, 3])
         r_off = (d_off["tool_id"] == 2) & (d_off["event_flag"] == 0) & np.isin(d_off["move_type"], [1, 3])
         assert int(np.count_nonzero(r_on)) == int(np.count_nonzero(r_off))
-        np.testing.assert_allclose(d_on["x"][r_on], d_off["x"][r_off], atol=1e-6)
-        np.testing.assert_allclose(d_on["y"][r_on], d_off["y"][r_off], atol=1e-6)
-        np.testing.assert_allclose(d_on["e"][r_on], d_off["e"][r_off], atol=1e-6)
+        np.testing.assert_allclose(d_on["x"][r_on], d_off["x"][r_off], rtol=0.0, atol=1e-6)
+        np.testing.assert_allclose(d_on["y"][r_on], d_off["y"][r_off], rtol=0.0, atol=1e-6)
+        np.testing.assert_allclose(d_on["z"][r_on], d_off["z"][r_off], rtol=0.0, atol=1e-6)
+        np.testing.assert_allclose(d_on["e"][r_on], d_off["e"][r_off], rtol=0.0, atol=1e-6)
 
-        # Fiber total E conservation holds identically with slowdown ON or OFF.
-        f_on = (d_on["tool_id"] == 1) & (d_on["event_flag"] == 0) & (d_on["move_type"] == 1)
-        f_off = (d_off["tool_id"] == 1) & (d_off["event_flag"] == 0) & (d_off["move_type"] == 1)
-        assert float(np.sum(np.maximum(0.0, np.diff(d_on["e"][f_on])))) == pytest.approx(
-            float(np.sum(np.maximum(0.0, np.diff(d_off["e"][f_off])))), rel=1e-3
+        # Fiber per-stroke E(s) conservation: split strictly into contiguous printing runs
+        # (cutting on any event, non-print row, injection-role row, or path_id transition).
+        def _extract_fiber_print_strokes(d_npz):
+            is_fp = (
+                (d_npz["tool_id"] == 1)
+                & (d_npz["event_flag"] == 0)
+                & (d_npz["move_type"] == 1)
+                & (d_npz["core_injection_role"] == 0)
+            )
+            idx = np.flatnonzero(is_fp)
+            if idx.size == 0:
+                return []
+            pids = d_npz["path_id"][idx]
+            splits = np.flatnonzero((np.diff(idx) != 1) | (np.diff(pids) != 0)) + 1
+            strokes = []
+            for seg in np.split(idx, splits):
+                if seg.size < 3:
+                    continue
+                xyz = np.column_stack((d_npz["x"][seg], d_npz["y"][seg], d_npz["z"][seg])).astype(np.float64)
+                s_arr = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(xyz, axis=0), axis=1))))
+                e_arr = d_npz["e"][seg].astype(np.float64)
+                if float(s_arr[-1]) > 1.0 and float(e_arr[-1] - e_arr[0]) > 0.1:
+                    strokes.append((s_arr, e_arr - e_arr[0]))
+            return strokes
+
+        strokes_on = _extract_fiber_print_strokes(d_on)
+        strokes_off = _extract_fiber_print_strokes(d_off)
+        assert len(strokes_on) == len(strokes_off) and len(strokes_on) > 0
+        for (s1, e1), (s2, e2) in zip(strokes_on, strokes_off):
+            assert float(s1[-1]) == pytest.approx(float(s2[-1]), rel=5e-4, abs=0.05)
+            assert float(e1[-1]) == pytest.approx(float(e2[-1]), rel=1e-4, abs=1e-4)
+            qs = np.linspace(0.0, min(float(s1[-1]), float(s2[-1])), 50)
+            np.testing.assert_allclose(
+                np.interp(qs, s1, e1),
+                np.interp(qs, s2, e2),
+                rtol=1e-3,
+                atol=1e-3,
+            )
+
+
+def test_v7_curved_double_sine_slowdown_toggle_preserves_resin_xyze_and_fiber_es(tmp_path: Path):
+    """V7 (Review §3.2): On a curved double-sine specimen, toggling fiber corner slowdown leaves
+    all resin R frames (X/Y/Z/E) identical and preserves fiber F E(s) on every continuous stroke."""
+    _ensure_offline_planner_on_path()
+    from external_npz_preprocessor.export_runner import convert_source_job
+    from external_npz_preprocessor.process_params import FiberProcessParams, ProcessParams, ResinProcessParams
+    from external_npz_preprocessor.source_npz import load_source_npz
+    from kuka_slicer.external_npz import write_external_source_npz
+
+    params_curved = _base_params(
+        part_length_mm="60",
+        part_width_mm="30",
+        part_height_mm="5.0",
+        base_cell_size_mm="10",
+        planar_part_enabled="false",
+        curvature_x_enabled="true",
+        curvature_y_enabled="true",
+        amplitude_mm="0.8",
+        surface_start_layer="2",
+        fiber_corner_smoothing_enabled="true",
+    )
+    spec_c = load_conformal_lattice_spec(conformal_lattice_config_payload(params_curved))
+    core_base = ProcessParams(
+        resin=ResinProcessParams(layer_height_mm=0.5, feed_mm_s=15.0, first_layer_feed_mm_s=10.0),
+        fiber=FiberProcessParams(layer_height_mm=0.1, feed_mm_s=10.0, first_layer_feed_mm_s=10.0),
+        primeline_enabled=False,
+    )
+    job_c, _, _, _ = prepare_material_source(spec_c, core_base, {"conformal_fiber_enabled": ["true"]})
+    src_path = tmp_path / "curved_src.npz"
+    write_external_source_npz(job_c, src_path)
+    preproc_job = load_source_npz(src_path)
+    cal = tmp_path / "cal.json"
+    cal.write_text(json.dumps({"tool_offset": [0.0, 0.0, 0.0]}), encoding="utf-8")
+
+    out_on = tmp_path / "curved_on.npz"
+    out_off = tmp_path / "curved_off.npz"
+    for out_p, slow_on in ((out_on, True), (out_off, False)):
+        convert_source_job(
+            preproc_job,
+            source_path=src_path,
+            output_path=out_p,
+            params=ProcessParams(
+                resin=core_base.resin,
+                fiber=FiberProcessParams(
+                    layer_height_mm=0.1,
+                    feed_mm_s=10.0,
+                    first_layer_feed_mm_s=10.0,
+                    corner_slowdown_enabled=slow_on,
+                    corner_min_speed_ratio=0.35,
+                    corner_max_normal_accel_mm_s2=10.0,
+                ),
+                primeline_enabled=False,
+            ),
+            calibration_path=cal,
         )
+
+    with np.load(out_on, allow_pickle=False) as d_on, np.load(out_off, allow_pickle=False) as d_off:
+        r_on = (d_on["tool_id"] == 2) & (d_on["event_flag"] == 0) & np.isin(d_on["move_type"], [1, 3])
+        r_off = (d_off["tool_id"] == 2) & (d_off["event_flag"] == 0) & np.isin(d_off["move_type"], [1, 3])
+        assert int(np.count_nonzero(r_on)) == int(np.count_nonzero(r_off))
+        for ch in ("x", "y", "z", "e"):
+            np.testing.assert_allclose(d_on[ch][r_on], d_off[ch][r_off], rtol=0.0, atol=1e-6)
+
+        # Curved specimen must have non-trivial Z curvature on fiber paths, and E(s) must match per stroke.
+        def _extract_curved_strokes(d_npz):
+            is_fp = (
+                (d_npz["tool_id"] == 1)
+                & (d_npz["event_flag"] == 0)
+                & (d_npz["move_type"] == 1)
+                & (d_npz["core_injection_role"] == 0)
+            )
+            idx = np.flatnonzero(is_fp)
+            if idx.size == 0:
+                return [], 0.0
+            pids = d_npz["path_id"][idx]
+            splits = np.flatnonzero((np.diff(idx) != 1) | (np.diff(pids) != 0)) + 1
+            strokes = []
+            z_all = []
+            for seg in np.split(idx, splits):
+                if seg.size < 3:
+                    continue
+                xyz = np.column_stack((d_npz["x"][seg], d_npz["y"][seg], d_npz["z"][seg])).astype(np.float64)
+                s_arr = np.concatenate(([0.0], np.cumsum(np.linalg.norm(np.diff(xyz, axis=0), axis=1))))
+                e_arr = d_npz["e"][seg].astype(np.float64)
+                if float(s_arr[-1]) > 1.0 and float(e_arr[-1] - e_arr[0]) > 0.1:
+                    strokes.append((s_arr, e_arr - e_arr[0]))
+                    z_all.append(xyz[:, 2])
+            z_ptp = float(np.ptp(np.concatenate(z_all))) if z_all else 0.0
+            return strokes, z_ptp
+
+        strokes_on, z_ptp_on = _extract_curved_strokes(d_on)
+        strokes_off, _ = _extract_curved_strokes(d_off)
+        assert z_ptp_on > 0.2
+        assert len(strokes_on) == len(strokes_off) and len(strokes_on) > 0
+        for (s1, e1), (s2, e2) in zip(strokes_on, strokes_off):
+            assert float(s1[-1]) == pytest.approx(float(s2[-1]), rel=5e-4, abs=0.05)
+            assert float(e1[-1]) == pytest.approx(float(e2[-1]), rel=1e-4, abs=1e-4)
+            qs = np.linspace(0.0, min(float(s1[-1]), float(s2[-1])), 40)
+            np.testing.assert_allclose(np.interp(qs, s1, e1), np.interp(qs, s2, e2), rtol=1e-3, atol=1e-3)
+
