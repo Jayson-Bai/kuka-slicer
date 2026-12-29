@@ -243,7 +243,7 @@ def _save_npz_compressed_fast(
     worker_budget = (
         max_workers
         if max_workers is not None
-        else min(8, max(1, os.cpu_count() or 1))
+        else min(12, max(1, os.cpu_count() or 1))
     )
     use_threads = (
         total_bytes >= _PARALLEL_ZIP_THRESHOLD_BYTES

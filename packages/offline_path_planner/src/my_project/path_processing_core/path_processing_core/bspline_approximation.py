@@ -716,6 +716,53 @@ def _eval_bspline_xyz_batch(
     at_end = np.abs(u - knots[n_ctrl]) <= 1e-12
     span = np.where(at_end, n_ctrl - 1, span)
 
+    if degree == 3:
+        b0 = np.ones(m, dtype=np.float64)
+        l1 = u - knots[span]
+        r1 = knots[span + 1] - u
+        d1 = r1 + l1
+        t1 = np.where(np.abs(d1) > 1e-15, b0 / np.where(np.abs(d1) > 1e-15, d1, 1.0), 0.0)
+        b0 = r1 * t1
+        b1 = l1 * t1
+
+        l2 = u - knots[span - 1]
+        r2 = knots[span + 2] - u
+        d20 = r1 + l2
+        t20 = np.where(np.abs(d20) > 1e-15, b0 / np.where(np.abs(d20) > 1e-15, d20, 1.0), 0.0)
+        b0 = r1 * t20
+        s2 = l2 * t20
+        d21 = r2 + l1
+        t21 = np.where(np.abs(d21) > 1e-15, b1 / np.where(np.abs(d21) > 1e-15, d21, 1.0), 0.0)
+        b1 = s2 + r2 * t21
+        b2 = l1 * t21
+
+        l3 = u - knots[span - 2]
+        r3 = knots[span + 3] - u
+        d30 = r1 + l3
+        t30 = np.where(np.abs(d30) > 1e-15, b0 / np.where(np.abs(d30) > 1e-15, d30, 1.0), 0.0)
+        b0 = r1 * t30
+        s3 = l3 * t30
+        d31 = r2 + l2
+        t31 = np.where(np.abs(d31) > 1e-15, b1 / np.where(np.abs(d31) > 1e-15, d31, 1.0), 0.0)
+        b1 = s3 + r2 * t31
+        s3 = l2 * t31
+        d32 = r3 + l1
+        t32 = np.where(np.abs(d32) > 1e-15, b2 / np.where(np.abs(d32) > 1e-15, d32, 1.0), 0.0)
+        b2 = s3 + r3 * t32
+        b3 = l1 * t32
+
+        i0 = span - 3
+        i1 = span - 2
+        i2 = span - 1
+        cx = ctrl_xyz[:, 0]
+        cy = ctrl_xyz[:, 1]
+        cz = ctrl_xyz[:, 2]
+        out = np.empty((m, 3), dtype=np.float64)
+        out[:, 0] = b0 * cx[i0] + b1 * cx[i1] + b2 * cx[i2] + b3 * cx[span]
+        out[:, 1] = b0 * cy[i0] + b1 * cy[i1] + b2 * cy[i2] + b3 * cy[span]
+        out[:, 2] = b0 * cz[i0] + b1 * cz[i1] + b2 * cz[i2] + b3 * cz[span]
+        return out
+
     basis = np.zeros((m, degree + 1), dtype=np.float64)
     basis[:, 0] = 1.0
     left = np.zeros((m, degree + 1), dtype=np.float64)
@@ -752,10 +799,46 @@ def _project_point_onto_polyline_window_precomp(
     fit_ds: np.ndarray,
     idx_lo: int,
     idx_hi: int,
+    *,
+    fit_x_l: list[float] | None = None,
+    fit_y_l: list[float] | None = None,
+    fit_z_l: list[float] | None = None,
+    ab_x_l: list[float] | None = None,
+    ab_y_l: list[float] | None = None,
+    ab_z_l: list[float] | None = None,
+    inv_ab2_l: list[float] | None = None,
+    fit_s_l: list[float] | None = None,
+    fit_ds_l: list[float] | None = None,
 ) -> float:
     """Fast continuous projection onto precomputed polyline segments ``[idx_lo, idx_hi]``."""
-    if idx_hi <= idx_lo:
-        return float(fit_s[idx_lo])
+    span = idx_hi - idx_lo
+    if span <= 0:
+        return float(fit_s_l[idx_lo] if fit_s_l is not None else fit_s[idx_lo])
+    if span <= 24 and fit_x_l is not None:
+        best_d2 = float("inf")
+        best_seg = idx_lo
+        best_t = 0.0
+        for idx in range(idx_lo, idx_hi):
+            apx = px - fit_x_l[idx]
+            apy = py - fit_y_l[idx]
+            apz = pz - fit_z_l[idx]
+            bx = ab_x_l[idx]
+            by = ab_y_l[idx]
+            bz = ab_z_l[idx]
+            t_val = (apx * bx + apy * by + apz * bz) * inv_ab2_l[idx]
+            if t_val < 0.0:
+                t_val = 0.0
+            elif t_val > 1.0:
+                t_val = 1.0
+            dx = t_val * bx - apx
+            dy = t_val * by - apy
+            dz = t_val * bz - apz
+            d2 = dx * dx + dy * dy + dz * dz
+            if d2 < best_d2:
+                best_d2 = d2
+                best_seg = idx
+                best_t = t_val
+        return fit_s_l[best_seg] + best_t * fit_ds_l[best_seg]
     ax = fit_x[idx_lo:idx_hi]
     ay = fit_y[idx_lo:idx_hi]
     az = fit_z[idx_lo:idx_hi]
@@ -994,6 +1077,20 @@ def _project_source_e_breakpoints_by_edge(
     safe_ab2 = ab2 > 1e-18
     inv_ab2 = np.where(safe_ab2, 1.0 / np.where(safe_ab2, ab2, 1.0), 0.0)
     fit_ds = np.diff(fit_s)
+    fit_x_l = fit_x.tolist()
+    fit_y_l = fit_y.tolist()
+    fit_z_l = fit_z.tolist()
+    ab_x_l = ab_x.tolist()
+    ab_y_l = ab_y.tolist()
+    ab_z_l = ab_z.tolist()
+    inv_ab2_l = inv_ab2.tolist()
+    fit_s_l = fit_s.tolist()
+    fit_ds_l = fit_ds.tolist()
+    precomp_lists = {
+        "fit_x_l": fit_x_l, "fit_y_l": fit_y_l, "fit_z_l": fit_z_l,
+        "ab_x_l": ab_x_l, "ab_y_l": ab_y_l, "ab_z_l": ab_z_l,
+        "inv_ab2_l": inv_ab2_l, "fit_s_l": fit_s_l, "fit_ds_l": fit_ds_l,
+    }
 
     n_geom = len(geom_indices)
     s_anchors = np.empty(n_geom, dtype=np.float64)
@@ -1013,7 +1110,7 @@ def _project_source_e_breakpoints_by_edge(
         s_val = _project_point_onto_polyline_window_precomp(
             float(gp[0]), float(gp[1]), float(gp[2]),
             fit_x, fit_y, fit_z, ab_x, ab_y, ab_z, inv_ab2, fit_s, fit_ds,
-            win_lo, win_hi,
+            win_lo, win_hi, **precomp_lists,
         )
         s_anchors[g] = min(total_fit_len, max(float(s_anchors[g - 1]), s_val))
 
@@ -1070,7 +1167,7 @@ def _project_source_e_breakpoints_by_edge(
             s_proj = _project_point_onto_polyline_window_precomp(
                 float(kp[0]), float(kp[1]), float(kp[2]),
                 fit_x, fit_y, fit_z, ab_x, ab_y, ab_z, inv_ab2, fit_s, fit_ds,
-                grid_lo, grid_hi,
+                grid_lo, grid_hi, **precomp_lists,
             )
             s_proj = min(s_hi, max(prev_s, s_proj))
             src_int_len = float(src_cum_s[k] - src_cum_s[prev_k])

@@ -151,10 +151,52 @@ def _sum4_exact(
     a: np.ndarray, b: np.ndarray, c: np.ndarray, d: np.ndarray
 ) -> np.ndarray:
     """Vectorized 4-term compensated sum matching Python 3.13 ``sum`` rounding."""
-    s1, e1 = _two_sum(a, b)
-    s2, e2 = _two_sum(c, d)
-    s, e3 = _two_sum(s1, s2)
+    s1 = a + b
+    v1 = s1 - a
+    e1 = (a - (s1 - v1)) + (b - v1)
+    s2 = c + d
+    v2 = s2 - c
+    e2 = (c - (s2 - v2)) + (d - v2)
+    s = s1 + s2
+    v3 = s - s1
+    e3 = (s1 - (s - v3)) + (s2 - v3)
     return s + ((e1 + e2) + e3)
+
+
+def _mul_quat_1d_exact(
+    w0: np.ndarray,
+    x0: np.ndarray,
+    y0: np.ndarray,
+    z0: np.ndarray,
+    w1: np.ndarray,
+    x1: np.ndarray,
+    y1: np.ndarray,
+    z1: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Contiguous 1-D SIMD normalized quaternion multiply with exact 4-term norm."""
+    rw = w0 * w1 - x0 * x1 - y0 * y1 - z0 * z1
+    rx = w0 * x1 + x0 * w1 + y0 * z1 - z0 * y1
+    ry = w0 * y1 - x0 * z1 + y0 * w1 + z0 * x1
+    rz = w0 * z1 + x0 * y1 - y0 * x1 + z0 * w1
+    norm = np.sqrt(_sum4_exact(rw * rw, rx * rx, ry * ry, rz * rz))
+    if np.any(norm < 1e-15):
+        raise ValueError("zero-length quaternion is not a valid KUKA orientation")
+    return rw / norm, rx / norm, ry / norm, rz / norm
+
+
+def _exp_rotvec_1d(
+    vx: np.ndarray, vy: np.ndarray, vz: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Contiguous 1-D SIMD exponential map from rotation vector components."""
+    angle = np.sqrt(vx * vx + vy * vy + vz * vz)
+    half = 0.5 * angle
+    small = angle < 1e-12
+    if not small.any():
+        factor = np.sin(half) / angle
+        return np.cos(half), vx * factor, vy * factor, vz * factor
+    safe_angle = np.where(small, 1.0, angle)
+    factor = np.where(small, 0.0, np.sin(half) / safe_angle)
+    return np.where(small, 1.0, np.cos(half)), vx * factor, vy * factor, vz * factor
 
 
 def normalize_quaternions_batch(qs: np.ndarray) -> np.ndarray:
@@ -258,17 +300,12 @@ def quaternion_multiply_batch(lhs: np.ndarray, rhs: np.ndarray) -> np.ndarray:
 def quaternion_from_rotation_vector_batch(vecs: np.ndarray) -> np.ndarray:
     """Vectorized exponential map from ``(N, 3)`` rotation vectors to ``(N, 4)`` quaternions."""
     v = np.asarray(vecs, dtype=np.float64)
-    vx, vy, vz = v[:, 0], v[:, 1], v[:, 2]
-    angle = np.sqrt(vx * vx + vy * vy + vz * vz)
-    small = angle < 1e-12
-    safe_angle = np.where(small, 1.0, angle)
-    half = 0.5 * angle
-    factor = np.where(small, 0.0, np.sin(half) / safe_angle)
+    w, x, y, z = _exp_rotvec_1d(v[:, 0], v[:, 1], v[:, 2])
     out = np.empty((v.shape[0], 4), dtype=np.float64)
-    out[:, 0] = np.where(small, 1.0, np.cos(half))
-    out[:, 1] = vx * factor
-    out[:, 2] = vy * factor
-    out[:, 3] = vz * factor
+    out[:, 0] = w
+    out[:, 1] = x
+    out[:, 2] = y
+    out[:, 3] = z
     return out
 
 

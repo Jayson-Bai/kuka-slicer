@@ -34,6 +34,8 @@ from .fiber_corner_extrusion import (
     subdivide_polyline_for_corner_analysis,
 )
 from .kuka_orientation import (
+    _exp_rotvec_1d,
+    _mul_quat_1d_exact,
     kuka_abc_to_quaternion,
     kuka_abc_to_quaternion_batch,
     quaternion_angle_deg_batch,
@@ -344,7 +346,10 @@ class _OrientationCubicSegments:
     knot spacing without overshoot or reverse ringing at corners / tilt plateaus.
     """
 
-    __slots__ = ("q_starts", "w1s", "w2s", "w3s", "_q_arr", "_w1_arr", "_w2_arr", "_w3_arr")
+    __slots__ = (
+        "q_starts", "w1s", "w2s", "w3s",
+        "_q_arr", "_w1_arr", "_w2_arr", "_w3_arr", "_cols1d",
+    )
 
     def __init__(self, q_starts, w1s, w2s, w3s) -> None:
         self.q_starts = q_starts
@@ -355,6 +360,7 @@ class _OrientationCubicSegments:
         self._w1_arr = None
         self._w2_arr = None
         self._w3_arr = None
+        self._cols1d = None
 
     def arrays(self):
         if self._q_arr is None:
@@ -363,6 +369,26 @@ class _OrientationCubicSegments:
             self._w2_arr = np.asarray(self.w2s, dtype=np.float64)
             self._w3_arr = np.asarray(self.w3s, dtype=np.float64)
         return self._q_arr, self._w1_arr, self._w2_arr, self._w3_arr
+
+    def cols1d(self):
+        if self._cols1d is None:
+            q_a, w1_a, w2_a, w3_a = self.arrays()
+            self._cols1d = (
+                np.ascontiguousarray(q_a[:, 0]),
+                np.ascontiguousarray(q_a[:, 1]),
+                np.ascontiguousarray(q_a[:, 2]),
+                np.ascontiguousarray(q_a[:, 3]),
+                np.ascontiguousarray(w1_a[:, 0]),
+                np.ascontiguousarray(w1_a[:, 1]),
+                np.ascontiguousarray(w1_a[:, 2]),
+                np.ascontiguousarray(w2_a[:, 0]),
+                np.ascontiguousarray(w2_a[:, 1]),
+                np.ascontiguousarray(w2_a[:, 2]),
+                np.ascontiguousarray(w3_a[:, 0]),
+                np.ascontiguousarray(w3_a[:, 1]),
+                np.ascontiguousarray(w3_a[:, 2]),
+            )
+        return self._cols1d
 
 
 def _sample_kuka_orientation_batch(
@@ -395,25 +421,52 @@ def _sample_kuka_orientation_batch(
     high_m = u >= p_arr[-1]
 
     if isinstance(tangents, _OrientationCubicSegments):
-        q_s, w1_a, w2_a, w3_a = tangents.arrays()
-        seg_idx = np.clip(left, 0, q_s.shape[0] - 1)
-        t = np.where(low_m, 0.0, np.where(high_m, 1.0, local))
-        om = 1.0 - t
-        t2 = t * t
-        t3 = t2 * t
-        b1 = (1.0 - om * om * om)[:, None]
-        b2 = ((3.0 - 2.0 * t) * t2)[:, None]
-        b3 = t3[:, None]
-        q_out = q_s[seg_idx]
-        v1 = b1 * w1_a[seg_idx]
-        if np.any(v1):
-            q_out = quaternion_multiply_batch(q_out, quaternion_from_rotation_vector_batch(v1))
-        v2 = b2 * w2_a[seg_idx]
-        if np.any(v2):
-            q_out = quaternion_multiply_batch(q_out, quaternion_from_rotation_vector_batch(v2))
-        v3 = b3 * w3_a[seg_idx]
-        if np.any(v3):
-            q_out = quaternion_multiply_batch(q_out, quaternion_from_rotation_vector_batch(v3))
+        qw, qx, qy, qz, w1x, w1y, w1z, w2x, w2y, w2z, w3x, w3y, w3z = tangents.cols1d()
+        n_seg = qw.shape[0]
+        seg_idx_all = np.clip(left, 0, n_seg - 1)
+        t_all = np.where(low_m, 0.0, np.where(high_m, 1.0, local))
+        q_out = np.empty((m, 4), dtype=np.float64)
+        # Process in L2-resident contiguous 1-D chunks so multi-process Core workers
+        # keep all intermediate quaternion vectors in per-core cache with full AVX2 SIMD.
+        chunk_sz = 4096
+        for start_c in range(0, m, chunk_sz):
+            end_c = start_c + chunk_sz
+            if end_c > m:
+                end_c = m
+            si = seg_idx_all[start_c:end_c]
+            tc = t_all[start_c:end_c]
+            om = 1.0 - tc
+            t2 = tc * tc
+            t3 = t2 * tc
+            b1 = 1.0 - om * om * om
+            b2 = (3.0 - 2.0 * tc) * t2
+            b3 = t3
+            cw = qw[si]
+            cx = qx[si]
+            cy = qy[si]
+            cz = qz[si]
+            v1x = b1 * w1x[si]
+            v1y = b1 * w1y[si]
+            v1z = b1 * w1z[si]
+            if v1x.any() or v1y.any() or v1z.any():
+                ew, ex, ey, ez = _exp_rotvec_1d(v1x, v1y, v1z)
+                cw, cx, cy, cz = _mul_quat_1d_exact(cw, cx, cy, cz, ew, ex, ey, ez)
+            v2x = b2 * w2x[si]
+            v2y = b2 * w2y[si]
+            v2z = b2 * w2z[si]
+            if v2x.any() or v2y.any() or v2z.any():
+                ew, ex, ey, ez = _exp_rotvec_1d(v2x, v2y, v2z)
+                cw, cx, cy, cz = _mul_quat_1d_exact(cw, cx, cy, cz, ew, ex, ey, ez)
+            v3x = b3 * w3x[si]
+            v3y = b3 * w3y[si]
+            v3z = b3 * w3z[si]
+            if v3x.any() or v3y.any() or v3z.any():
+                ew, ex, ey, ez = _exp_rotvec_1d(v3x, v3y, v3z)
+                cw, cx, cy, cz = _mul_quat_1d_exact(cw, cx, cy, cz, ew, ex, ey, ez)
+            q_out[start_c:end_c, 0] = cw
+            q_out[start_c:end_c, 1] = cx
+            q_out[start_c:end_c, 2] = cy
+            q_out[start_c:end_c, 3] = cz
     elif tangents is None or len(tangents) == 0:
         q_out = quaternion_slerp_normalized_batch(q_arr[left], q_arr[right], local)
     else:
@@ -838,25 +891,35 @@ def _smoothed_pose_timing_increments(
         if t_dec > 0.0:
             two_dec = 2.0 * (v_t / float(t_dec))
             c_next = caps[n - 1]
+            c_next_sq = c_next * c_next
             for index in range(n - 2, -1, -1):
                 c_curr = caps[index]
                 if c_next < c_curr:
-                    reachable = math.sqrt(c_next * c_next + two_dec * distances[index])
-                    if reachable < c_curr:
-                        c_curr = reachable
-                        caps[index] = reachable
+                    cand_sq = c_next_sq + two_dec * distances[index]
+                    if cand_sq < c_curr * c_curr:
+                        c_curr = math.sqrt(cand_sq)
+                        caps[index] = c_curr
+                        c_next = c_curr
+                        c_next_sq = cand_sq
+                        continue
                 c_next = c_curr
+                c_next_sq = c_curr * c_curr
         if t_acc > 0.0:
             two_acc = 2.0 * (v_t / float(t_acc))
             c_prev = caps[0]
+            c_prev_sq = c_prev * c_prev
             for index in range(1, n):
                 c_curr = caps[index]
                 if c_prev < c_curr:
-                    reachable = math.sqrt(c_prev * c_prev + two_acc * distances[index - 1])
-                    if reachable < c_curr:
-                        c_curr = reachable
-                        caps[index] = reachable
+                    cand_sq = c_prev_sq + two_acc * distances[index - 1]
+                    if cand_sq < c_curr * c_curr:
+                        c_curr = math.sqrt(cand_sq)
+                        caps[index] = c_curr
+                        c_prev = c_curr
+                        c_prev_sq = cand_sq
+                        continue
                 c_prev = c_curr
+                c_prev_sq = c_curr * c_curr
         caps_arr = np.asarray(caps, dtype=np.float64)
 
     req_t = np.where(pos_d, d_arr / np.maximum(caps_arr, 1e-12), 0.0)

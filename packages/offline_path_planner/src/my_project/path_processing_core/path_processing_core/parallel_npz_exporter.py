@@ -8,7 +8,7 @@ layer order.  No trajectory math is recomputed during the merge.
 
 from __future__ import annotations
 
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 import ctypes
@@ -602,73 +602,105 @@ def export_npz_parallel_by_layer(
         merge_started = time.perf_counter()
         results = sorted(results_by_start.values(), key=lambda result: result["target_layer"])
 
-        # Open each uncompressed worker archive exactly once to extract all row
-        # arrays, manifests, boundary prefix rows, and static vocabs in one pass.
-        field_parts: dict[str, list[np.ndarray]] = {field: [] for field in _ROW_FIELDS}
-        local_path_parts: list[np.ndarray] = []
-        local_block_parts: list[np.ndarray] = []
-        loaded_manifests: list[dict[str, Any]] = []
-        prefix_align_rows: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None] = []
-        local_seq_starts: list[int] = []
-        row_counts: list[int] = []
+        # Read all uncompressed worker archives concurrently, preallocate global
+        # row buffers once, and copy each layer directly into its contiguous slice
+        # (eliminates double-copying 2M+ rows via per-layer lists + np.concatenate).
+        n_res = len(results)
+        selected_masks: list[np.ndarray] = [None] * n_res  # type: ignore[list-item]
+        local_seq_starts: list[int] = [0] * n_res
+        row_counts: list[int] = [0] * n_res
+        loaded_manifests: list[dict[str, Any]] = [None] * n_res  # type: ignore[list-item]
+        local_path_parts: list[np.ndarray] = [None] * n_res  # type: ignore[list-item]
+        local_block_parts: list[np.ndarray] = [None] * n_res  # type: ignore[list-item]
+        prefix_align_rows: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None] = [None] * n_res
+        prev_align_slices: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = [None] * n_res  # type: ignore[list-item]
         vocabs: dict[str, np.ndarray] = {}
         static_job_fields: dict[str, np.ndarray] = {}
+        field_dtypes: dict[str, np.dtype] = {}
+        arrays: dict[str, np.ndarray] = {}
 
-        for result_index, result in enumerate(results):
-            with np.load(result["output_path"], allow_pickle=False) as data:
+        def _scan_layer_meta(r_idx: int) -> tuple[int, np.ndarray, int, int]:
+            res = results[r_idx]
+            with np.load(res["output_path"], allow_pickle=False) as data:
                 preview_layer = data["preview_layer_index"]
-                selected = preview_layer == result["target_layer"]
-                selected_indices = np.flatnonzero(selected)
-                row_counts.append(int(selected_indices.size))
-                local_seq_starts.append(
-                    int(selected_indices[0]) if selected_indices.size else 0
-                )
-                for field in _ROW_FIELDS:
-                    if field == "preview_layer_index":
-                        field_parts[field].append(np.array(preview_layer[selected], copy=True))
-                    else:
-                        field_parts[field].append(np.array(data[field][selected], copy=True))
-                local_path_parts.append(np.array(data["path_id"][selected], copy=True))
-                local_block_parts.append(
-                    np.array(data["core_injection_block_id"][selected], copy=True)
-                )
-                loaded_manifests.append(
-                    json.loads(str(data["core_injection_manifest"].item()))
-                )
-                if result_index == 0:
-                    vocabs = {
-                        field: np.array(data[field], copy=True) for field in _VOCAB_FIELDS
-                    }
+                sel = preview_layer == res["target_layer"]
+                sel_idx = np.flatnonzero(sel)
+                cnt = int(sel_idx.size)
+                seq0 = int(sel_idx[0]) if cnt else 0
+                if r_idx == 0:
+                    for f_name in _ROW_FIELDS:
+                        field_dtypes[f_name] = data[f_name].dtype
+                    for f_name in _VOCAB_FIELDS:
+                        vocabs[f_name] = np.array(data[f_name], copy=True)
                     if "print_job_manifest" in data.files:
-                        static_job_fields = {
-                            "print_job_manifest": np.array(
-                                data["print_job_manifest"], copy=True
-                            )
-                        }
-                    prefix_align_rows.append(None)
-                else:
-                    previous_layer = int(results[result_index - 1]["target_layer"])
-                    prefix = preview_layer == previous_layer
-                    if not np.any(prefix):
-                        raise ValueError(
-                            "parallel Core overlap produced no preceding-layer path ids"
+                        static_job_fields["print_job_manifest"] = np.array(
+                            data["print_job_manifest"], copy=True
                         )
-                    prefix_align_rows.append((
-                        np.array(data["path_id"][prefix], copy=True),
-                        np.array(data["src_line"][prefix], copy=True),
-                        np.array(data["move_type"][prefix], copy=True),
-                        np.array(data["event_flag"][prefix], copy=True),
-                        np.array(data["event_type"][prefix], copy=True),
-                    ))
+                return r_idx, sel, cnt, seq0
+
+        meta_workers = min(8, n_res, max(1, os.cpu_count() or 1))
+        with ThreadPoolExecutor(max_workers=meta_workers) as io_pool:
+            for r_idx, sel, cnt, seq0 in io_pool.map(_scan_layer_meta, range(n_res)):
+                selected_masks[r_idx] = sel
+                row_counts[r_idx] = cnt
+                local_seq_starts[r_idx] = seq0
 
         total_rows = sum(row_counts)
         if total_rows <= 0:
             raise ValueError("parallel Core workers produced no rows")
 
-        arrays = {
-            field: np.concatenate(parts) if len(parts) > 1 else parts[0]
-            for field, parts in field_parts.items()
-        }
+        layer_offsets = [0] * n_res
+        off_acc = 0
+        for r_idx in range(n_res):
+            layer_offsets[r_idx] = off_acc
+            off_acc += row_counts[r_idx]
+
+        # Ensure string/bytes fields (src_line, payload) can accommodate the widest dtype across layers.
+        for r_idx in range(1, n_res):
+            with np.load(results[r_idx]["output_path"], allow_pickle=False) as data:
+                for str_f in ("src_line", "payload"):
+                    if str_f in data.files:
+                        field_dtypes[str_f] = np.promote_types(field_dtypes[str_f], data[str_f].dtype)
+
+        for f_name in _ROW_FIELDS:
+            arrays[f_name] = np.empty(total_rows, dtype=field_dtypes[f_name])
+
+        def _copy_layer_into_arrays(r_idx: int) -> None:
+            res = results[r_idx]
+            sel = selected_masks[r_idx]
+            off = layer_offsets[r_idx]
+            cnt = row_counts[r_idx]
+            with np.load(res["output_path"], allow_pickle=False) as data:
+                if cnt > 0:
+                    for f_name in _ROW_FIELDS:
+                        arrays[f_name][off : off + cnt] = data[f_name][sel]
+                local_path_parts[r_idx] = np.array(data["path_id"][sel], copy=True)
+                local_block_parts[r_idx] = np.array(data["core_injection_block_id"][sel], copy=True)
+                loaded_manifests[r_idx] = json.loads(str(data["core_injection_manifest"].item()))
+                prev_align_slices[r_idx] = (
+                    arrays["src_line"][off : off + cnt],
+                    arrays["move_type"][off : off + cnt],
+                    arrays["event_flag"][off : off + cnt],
+                    arrays["event_type"][off : off + cnt],
+                )
+                if r_idx > 0:
+                    previous_layer = int(results[r_idx - 1]["target_layer"])
+                    prefix = data["preview_layer_index"] == previous_layer
+                    if not np.any(prefix):
+                        raise ValueError(
+                            "parallel Core overlap produced no preceding-layer path ids"
+                        )
+                    prefix_align_rows[r_idx] = (
+                        np.array(data["path_id"][prefix], copy=True),
+                        np.array(data["src_line"][prefix], copy=True),
+                        np.array(data["move_type"][prefix], copy=True),
+                        np.array(data["event_flag"][prefix], copy=True),
+                        np.array(data["event_type"][prefix], copy=True),
+                    )
+
+        with ThreadPoolExecutor(max_workers=meta_workers) as io_pool:
+            list(io_pool.map(_copy_layer_into_arrays, range(n_res)))
+
         manifest, injection_mappings = _merge_manifests_from_loaded(
             results, loaded_manifests
         )
@@ -700,10 +732,9 @@ def export_npz_parallel_by_layer(
                     prefix_event_type,
                 ) = prefix_data
                 prev_path_id = path_parts[result_index - 1]
-                prev_src_line = field_parts["src_line"][result_index - 1]
-                prev_move_type = field_parts["move_type"][result_index - 1]
-                prev_event_flag = field_parts["event_flag"][result_index - 1]
-                prev_event_type = field_parts["event_type"][result_index - 1]
+                prev_src_line, prev_move_type, prev_event_flag, prev_event_type = (
+                    prev_align_slices[result_index - 1]
+                )
                 prev_positive = prev_path_id > 0
 
                 path_id_offset = None
