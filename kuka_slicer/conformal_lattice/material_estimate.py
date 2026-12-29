@@ -166,7 +166,7 @@ def _compute_fast_estimate(
     )
     from .dynamic_extrusion import (
         DynamicResinExtrusionConfig,
-        compute_layer_dynamic_resin_profiles,
+        compute_layers_dynamic_resin_paths_and_profiles,
     )
     from .fiber_params import resolve_conformal_fiber_process_params
     from .surface_field import has_nonzero_surface_curvature, height_field_from_spec
@@ -270,6 +270,7 @@ def _compute_fast_estimate(
     fiber_length_mm = 0.0
     fiber_path_count = 0
     prev_fiber_paths: list[np.ndarray] = []
+    prepared_layers: list[tuple[int, list[np.ndarray], list[str], list[np.ndarray | None], list[np.ndarray]]] = []
     for index in range(layer_count):
         a = float(alpha[index])
         bz = float(base_z[index])
@@ -298,17 +299,42 @@ def _compute_fast_estimate(
             layer_resin_roles.append("conformal_continuous_course_fragment")
             layer_resin_scales.append(seg_scales)
 
-        profiles, _ = compute_layer_dynamic_resin_profiles(
-            layer_resin_paths,
-            layer_index=index,
-            roles=layer_resin_roles,
-            surface=surface,
-            alpha_by_layer=alpha,
-            base_z_by_layer_mm=base_z,
-            config=dyn_config,
-            prev_fiber_paths=prev_fiber_paths,
-            segment_width_scales_per_path=layer_resin_scales,
+        prepared_layers.append(
+            (index, layer_resin_paths, layer_resin_roles, layer_resin_scales, prev_fiber_paths)
         )
+
+        # Embed normal-offset fiber paths for this layer so both fiber arc
+        # length and next layer's spatial fiber-volume deduction match Core exactly.
+        if fiber_enabled and index in valid_fiber_set:
+            curr_fiber_paths: list[np.ndarray] = []
+            for xy in sampled_fiber_courses_xy:
+                base_xyz, norms = _embed_surface_xyz_and_normals(xy, a, bz)
+                fiber_xyz = base_xyz + fiber_h * norms
+                curr_fiber_paths.append(fiber_xyz)
+                fiber_length_mm += _polyline_length_mm(fiber_xyz)
+                fiber_path_count += 1
+            prev_fiber_paths = curr_fiber_paths
+        else:
+            prev_fiber_paths = []
+
+    layer_tasks = [
+        (idx, r_paths, r_roles, [None] * len(r_paths), p_fibers, r_scales)
+        for idx, r_paths, r_roles, r_scales, p_fibers in prepared_layers
+    ]
+    layer_results = compute_layers_dynamic_resin_paths_and_profiles(
+        layer_tasks,
+        surface=surface,
+        alpha_by_layer=alpha,
+        base_z_by_layer_mm=base_z,
+        config=dyn_config,
+        allow_subdivide=False,
+    )
+    for (index, layer_resin_paths, layer_resin_roles, _scales, _pf), (
+        _out_paths,
+        profiles,
+        _out_scales,
+        _stats,
+    ) in zip(prepared_layers, layer_results):
         n_layer_paths = len(layer_resin_paths)
         for p_idx, (pts_r, prof_r) in enumerate(zip(layer_resin_paths, profiles)):
             resin_length_mm += _polyline_length_mm(pts_r)
@@ -334,20 +360,6 @@ def _compute_fast_estimate(
                     }
                 )
             resin_path_count += 1
-
-        # Embed normal-offset fiber paths for this layer so both fiber arc
-        # length and next layer's spatial fiber-volume deduction match Core exactly.
-        if fiber_enabled and index in valid_fiber_set:
-            curr_fiber_paths: list[np.ndarray] = []
-            for xy in sampled_fiber_courses_xy:
-                base_xyz, norms = _embed_surface_xyz_and_normals(xy, a, bz)
-                fiber_xyz = base_xyz + fiber_h * norms
-                curr_fiber_paths.append(fiber_xyz)
-                fiber_length_mm += _polyline_length_mm(fiber_xyz)
-                fiber_path_count += 1
-            prev_fiber_paths = curr_fiber_paths
-        else:
-            prev_fiber_paths = []
 
     resin_volume_mm3 = resin_feed_mm * RESIN_FILAMENT_AREA_MM2
     resin_effective_feed_mm = max(0.0, resin_feed_mm - resin_coasting_removed_mm)

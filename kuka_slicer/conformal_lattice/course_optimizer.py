@@ -41,7 +41,12 @@ Approach segments are permitted only outside it (the solid grip regions).
                 if parameter is not None:
                     parameters.append(parameter)
         self.parameters = np.asarray(sorted(set(parameters)), dtype=float)
-        self.poses = np.asarray([pose_at(self.point(t)) for t in self.parameters])
+        batch_pose_fn = getattr(pose_at, "poses_at", None)
+        if callable(batch_pose_fn):
+            pts_xy = np.asarray([self.point(t) for t in self.parameters], dtype=float)
+            self.poses = np.asarray(batch_pose_fn(pts_xy), dtype=float)
+        else:
+            self.poses = np.asarray([pose_at(self.point(t)) for t in self.parameters])
         # Precompute cumulative 3-D arc length around the closed perimeter so
         # pairwise boundary distances in optimize_block run in O(log M) instead
         # of materializing full polyline arrays for every endpoint pair.

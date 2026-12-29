@@ -1520,6 +1520,138 @@ def _upward_normal_from_pose_abc(pose: np.ndarray) -> np.ndarray:
     return normal / length
 
 
+def _upward_normals_from_poses_abc_batch(poses: np.ndarray) -> np.ndarray:
+    """Vectorized upward surface normals ``R(A,B,C) @ [0,0,1]`` for ``(N, 6+)`` poses."""
+    if poses.shape[1] < 6:
+        out = np.zeros((poses.shape[0], 3), dtype=np.float64)
+        out[:, 2] = 1.0
+        return out
+    a = np.deg2rad(poses[:, 3])
+    b = np.deg2rad(poses[:, 4])
+    c = np.deg2rad(poses[:, 5])
+    ca, sa = np.cos(a), np.sin(a)
+    cb, sb = np.cos(b), np.sin(b)
+    cc, sc = np.cos(c), np.sin(c)
+    nx = ca * sb * cc + sa * sc
+    ny = sa * sb * cc - ca * sc
+    nz = cb * cc
+    length = np.sqrt(nx * nx + ny * ny + nz * nz)
+    good = length > 1e-12
+    safe_len = np.where(good, length, 1.0)
+    out = np.empty((poses.shape[0], 3), dtype=np.float64)
+    out[:, 0] = np.where(good, nx / safe_len, 0.0)
+    out[:, 1] = np.where(good, ny / safe_len, 0.0)
+    out[:, 2] = np.where(good, nz / safe_len, 1.0)
+    return out
+
+
+class _BoundaryPoseLookup:
+    """Precomputed vectorized XY-to-boundary pose lookup matching ``_boundary_pose_at_xy``."""
+
+    __slots__ = (
+        "_starts",
+        "_deltas",
+        "_sx",
+        "_sy",
+        "_dx",
+        "_dy",
+        "_inv_len2",
+        "_z_offset",
+        "_along_normal",
+    )
+
+    def __init__(
+        self,
+        boundary_sources: list[np.ndarray],
+        *,
+        z_offset_mm: float,
+        along_surface_normal: bool = False,
+    ) -> None:
+        start_chunks: list[np.ndarray] = []
+        delta_chunks: list[np.ndarray] = []
+        for path in boundary_sources:
+            arr = np.asarray(path, dtype=np.float64)
+            if arr.ndim == 2 and arr.shape[0] >= 2:
+                start_chunks.append(arr[:-1])
+                delta_chunks.append(arr[1:] - arr[:-1])
+        if start_chunks:
+            starts = np.ascontiguousarray(np.vstack(start_chunks), dtype=np.float64)
+            deltas = np.ascontiguousarray(np.vstack(delta_chunks), dtype=np.float64)
+            sx = np.ascontiguousarray(starts[:, 0])
+            sy = np.ascontiguousarray(starts[:, 1])
+            dx = np.ascontiguousarray(deltas[:, 0])
+            dy = np.ascontiguousarray(deltas[:, 1])
+            len2 = dx * dx + dy * dy
+            safe = len2 > 1e-16
+            inv_len2 = np.where(safe, 1.0 / np.where(safe, len2, 1.0), 0.0)
+        else:
+            starts = np.empty((0, 3), dtype=np.float64)
+            deltas = np.empty((0, 3), dtype=np.float64)
+            sx = sy = dx = dy = inv_len2 = np.empty(0, dtype=np.float64)
+        self._starts = starts
+        self._deltas = deltas
+        self._sx = sx
+        self._sy = sy
+        self._dx = dx
+        self._dy = dy
+        self._inv_len2 = inv_len2
+        self._z_offset = float(z_offset_mm)
+        self._along_normal = bool(along_surface_normal)
+
+    def __call__(self, xy: np.ndarray) -> np.ndarray:
+        if self._starts.shape[0] == 0:
+            raise ValueError("continuous-course travel waypoint is not covered by an embedded boundary path")
+        qx = float(xy[0])
+        qy = float(xy[1])
+        px = qx - self._sx
+        py = qy - self._sy
+        frac = (px * self._dx + py * self._dy) * self._inv_len2
+        np.clip(frac, 0.0, 1.0, out=frac)
+        rx = (self._sx + frac * self._dx) - qx
+        ry = (self._sy + frac * self._dy) - qy
+        d2 = rx * rx + ry * ry
+        best_i = int(np.argmin(d2))
+        if math.sqrt(float(d2[best_i])) > 1e-4:
+            raise ValueError("continuous-course travel waypoint is not covered by an embedded boundary path")
+        pose = self._starts[best_i] + float(frac[best_i]) * self._deltas[best_i]
+        if abs(self._z_offset) > 0.0:
+            if self._along_normal:
+                pose[:3] += self._z_offset * _upward_normal_from_pose_abc(pose)
+            else:
+                pose[2] += self._z_offset
+        return pose
+
+    def poses_at(self, xy_batch: np.ndarray) -> np.ndarray:
+        pts = np.asarray(xy_batch, dtype=np.float64)
+        n_q = pts.shape[0]
+        if n_q == 0:
+            return np.empty((0, self._starts.shape[1]), dtype=np.float64)
+        if self._starts.shape[0] == 0:
+            raise ValueError("continuous-course travel waypoint is not covered by an embedded boundary path")
+        qx = pts[:, 0:1]
+        qy = pts[:, 1:2]
+        px = qx - self._sx[None, :]
+        py = qy - self._sy[None, :]
+        frac = (px * self._dx[None, :] + py * self._dy[None, :]) * self._inv_len2[None, :]
+        np.clip(frac, 0.0, 1.0, out=frac)
+        rx = (self._sx[None, :] + frac * self._dx[None, :]) - qx
+        ry = (self._sy[None, :] + frac * self._dy[None, :]) - qy
+        d2 = rx * rx + ry * ry
+        best_idx = np.argmin(d2, axis=1)
+        best_d2 = d2[np.arange(n_q), best_idx]
+        if float(np.max(best_d2)) > 1e-8:
+            if float(np.sqrt(np.max(best_d2))) > 1e-4:
+                raise ValueError("continuous-course travel waypoint is not covered by an embedded boundary path")
+        best_frac = frac[np.arange(n_q), best_idx]
+        poses = self._starts[best_idx] + best_frac[:, None] * self._deltas[best_idx]
+        if abs(self._z_offset) > 0.0:
+            if self._along_normal:
+                poses[:, :3] += self._z_offset * _upward_normals_from_poses_abc_batch(poses)
+            else:
+                poses[:, 2] += self._z_offset
+        return poses
+
+
 def _boundary_pose_at_xy(
     xy: np.ndarray,
     boundary_sources: list[np.ndarray],
@@ -1527,25 +1659,11 @@ def _boundary_pose_at_xy(
     z_offset_mm: float,
     along_surface_normal: bool = False,
 ) -> np.ndarray:
-    best: tuple[float, np.ndarray] | None = None
-    for path in boundary_sources:
-        for start, end in zip(path, path[1:]):
-            delta = end[:2] - start[:2]
-            length_sq = float(np.dot(delta, delta))
-            fraction = 0.0 if length_sq <= 1e-16 else min(1.0, max(0.0, float(np.dot(xy - start[:2], delta) / length_sq)))
-            candidate = start + fraction * (end - start)
-            distance = float(np.linalg.norm(candidate[:2] - xy))
-            if best is None or distance < best[0]:
-                best = distance, candidate
-    if best is None or best[0] > 1e-4:
-        raise ValueError("continuous-course travel waypoint is not covered by an embedded boundary path")
-    pose = best[1].copy()
-    if abs(float(z_offset_mm)) > 0.0:
-        if along_surface_normal:
-            pose[:3] += float(z_offset_mm) * _upward_normal_from_pose_abc(pose)
-        else:
-            pose[2] += float(z_offset_mm)
-    return pose
+    return _BoundaryPoseLookup(
+        boundary_sources,
+        z_offset_mm=z_offset_mm,
+        along_surface_normal=along_surface_normal,
+    )(xy)
 
 
 def _boundary_aware_travel(
@@ -1581,15 +1699,15 @@ def _continuous_boundary_router(
             return np.asarray(pose[:2], dtype=np.float64) - offset * n[:2]
 
         footprint_fn = _footprint_xy
+    lookup = _BoundaryPoseLookup(
+        boundary_sources,
+        z_offset_mm=offset,
+        along_surface_normal=along_surface_normal,
+    )
     return BoundaryRouter(
         bounds,
         boundary_sources,
-        lambda xy: _boundary_pose_at_xy(
-            xy,
-            boundary_sources,
-            z_offset_mm=offset,
-            along_surface_normal=along_surface_normal,
-        ),
+        lookup,
         footprint_xy=footprint_fn,
     )
 

@@ -37,10 +37,16 @@ path in the part coordinate frame (before build-plate XY translation) using:
 
 from __future__ import annotations
 
+import atexit
 import bisect
 from collections import deque
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 import math
+import multiprocessing
+import os
+import threading
 from typing import Mapping, Sequence
 
 import numpy as np
@@ -623,13 +629,24 @@ def _compute_normal_thickness_and_frame(
         else:
             h_perp = dz_local * ds_xy_over_ds_3d
 
-    # Tangent-plane lateral unit vector b = normalize(n x t).
-    b_raw = np.cross(n_vec, seg_unit_t)
-    b_norm = np.linalg.norm(b_raw, axis=1)
-    fallback_b = np.column_stack((-seg_unit_t[:, 1], seg_unit_t[:, 0], np.zeros(n_samples, dtype=np.float64)))
-    fb_norm = np.linalg.norm(fallback_b, axis=1)
-    fallback_b = np.where(fb_norm[:, None] > 1e-12, fallback_b / np.maximum(fb_norm[:, None], 1e-12), np.array([0.0, 1.0, 0.0]))
-    b_vec = np.where(b_norm[:, None] > 1e-12, b_raw / np.maximum(b_norm[:, None], 1e-12), fallback_b)
+    # Tangent-plane lateral unit vector b = normalize(n x t) via explicit 3-component cross.
+    nx, ny, nz_v = n_vec[:, 0], n_vec[:, 1], n_vec[:, 2]
+    tx, ty, tz = seg_unit_t[:, 0], seg_unit_t[:, 1], seg_unit_t[:, 2]
+    bx = ny * tz - nz_v * ty
+    by = nz_v * tx - nx * tz
+    bz = nx * ty - ny * tx
+    b_norm = np.sqrt(bx * bx + by * by + bz * bz)
+    fb_x = -ty
+    fb_y = tx
+    fb_norm = np.sqrt(fb_x * fb_x + fb_y * fb_y)
+    fb_good = fb_norm > 1e-12
+    fb_inv = np.where(fb_good, 1.0 / np.where(fb_good, fb_norm, 1.0), 0.0)
+    b_good = b_norm > 1e-12
+    b_inv = np.where(b_good, 1.0 / np.where(b_good, b_norm, 1.0), 0.0)
+    b_vec = np.empty((n_samples, 3), dtype=np.float64)
+    b_vec[:, 0] = np.where(b_good, bx * b_inv, np.where(fb_good, fb_x * fb_inv, 0.0))
+    b_vec[:, 1] = np.where(b_good, by * b_inv, np.where(fb_good, fb_y * fb_inv, 1.0))
+    b_vec[:, 2] = np.where(b_good, bz * b_inv, 0.0)
 
     return dz_local, h_perp, n_vec, b_vec, hx, hy, n_z, ray_residual
 
@@ -2151,21 +2168,44 @@ def _fiber_tangent_lateral_vectors(
     n_pts = len(pts_xyz)
     if n_pts == 0:
         return np.zeros((0, 3), dtype=np.float64)
+    tx, ty, tz = unit_t[:, 0], unit_t[:, 1], unit_t[:, 2]
     if surface is None or abs(alpha_prev) <= 1e-12:
-        n_f = np.zeros((n_pts, 3), dtype=np.float64)
-        n_f[:, 2] = 1.0
-    else:
-        hx, hy = surface.gradient(pts_xyz[:, 0], pts_xyz[:, 1])
-        gx = alpha_prev * np.asarray(hx, dtype=np.float64)
-        gy = alpha_prev * np.asarray(hy, dtype=np.float64)
-        nz = 1.0 / np.sqrt(1.0 + gx * gx + gy * gy)
-        n_f = np.column_stack((-gx * nz, -gy * nz, nz))
-    b_raw = np.cross(n_f, unit_t)
-    b_norm = np.linalg.norm(b_raw, axis=1, keepdims=True)
-    fb_raw = np.column_stack((-unit_t[:, 1], unit_t[:, 0], np.zeros(n_pts, dtype=np.float64)))
-    fb_norm = np.linalg.norm(fb_raw, axis=1, keepdims=True)
-    fb = np.where(fb_norm > 1e-12, fb_raw / np.maximum(fb_norm, 1e-12), np.array([0.0, 1.0, 0.0]))
-    return np.where(b_norm > 1e-12, b_raw / np.maximum(b_norm, 1e-12), fb)
+        bx = -ty
+        by = tx
+        b_norm = np.sqrt(bx * bx + by * by)
+        good = b_norm > 1e-12
+        inv = np.where(good, 1.0 / np.where(good, b_norm, 1.0), 0.0)
+        out = np.zeros((n_pts, 3), dtype=np.float64)
+        out[:, 0] = np.where(good, bx * inv, 0.0)
+        out[:, 1] = np.where(good, by * inv, 1.0)
+        return out
+    hx, hy = surface.gradient(pts_xyz[:, 0], pts_xyz[:, 1])
+    gx = alpha_prev * np.asarray(hx, dtype=np.float64)
+    gy = alpha_prev * np.asarray(hy, dtype=np.float64)
+    nz = 1.0 / np.sqrt(1.0 + gx * gx + gy * gy)
+    nx = -gx * nz
+    ny = -gy * nz
+    bx = ny * tz - nz * ty
+    by = nz * tx - nx * tz
+    bz = nx * ty - ny * tx
+    b_norm = np.sqrt(bx * bx + by * by + bz * bz)
+    b_good = b_norm > 1e-12
+    b_inv = np.where(b_good, 1.0 / np.where(b_good, b_norm, 1.0), 0.0)
+    out = np.empty((n_pts, 3), dtype=np.float64)
+    if b_good.all():
+        out[:, 0] = bx * b_inv
+        out[:, 1] = by * b_inv
+        out[:, 2] = bz * b_inv
+        return out
+    fb_x = -ty
+    fb_y = tx
+    fb_norm = np.sqrt(fb_x * fb_x + fb_y * fb_y)
+    fb_good = fb_norm > 1e-12
+    fb_inv = np.where(fb_good, 1.0 / np.where(fb_good, fb_norm, 1.0), 0.0)
+    out[:, 0] = np.where(b_good, bx * b_inv, np.where(fb_good, fb_x * fb_inv, 0.0))
+    out[:, 1] = np.where(b_good, by * b_inv, np.where(fb_good, fb_y * fb_inv, 1.0))
+    out[:, 2] = np.where(b_good, bz * b_inv, 0.0)
+    return out
 
 
 def _allocate_fiber_volumes_by_elementary_intervals(
@@ -2915,9 +2955,24 @@ def _allocate_fiber_volumes_by_elementary_intervals(
                         _accumulate_point_partition(h1, vv * gl3_w1, pts_3[s_i, 1])
                         _accumulate_point_partition(h2, vv * gl3_w2, pts_3[s_i, 2])
                 else:
-                    _accumulate_point_partition(h0, vv * gl3_w0, pts_3[s_i, 0])
-                    _accumulate_point_partition(h1, vv * gl3_w1, pts_3[s_i, 1])
-                    _accumulate_point_partition(h2, vv * gl3_w2, pts_3[s_i, 2])
+                    # Fast path: when all 3 GL-3 nodes have identical entity sets and every
+                    # hit interval spans the full fiber width [-half_wf, +half_wf], the
+                    # elementary partition is identical across all 3 nodes.
+                    if (
+                        h0.keys() == h1.keys() == h2.keys()
+                        and all(
+                            len(ivs) == 1
+                            and ivs[0][0] <= lo_interior_cut
+                            and ivs[0][1] >= hi_interior_cut
+                            for hm in (h0, h1, h2)
+                            for ivs in hm.values()
+                        )
+                    ):
+                        _accumulate_point_partition(h1, vv, pts_3[s_i, 1])
+                    else:
+                        _accumulate_point_partition(h0, vv * gl3_w0, pts_3[s_i, 0])
+                        _accumulate_point_partition(h1, vv * gl3_w1, pts_3[s_i, 1])
+                        _accumulate_point_partition(h2, vv * gl3_w2, pts_3[s_i, 2])
 
         if split_indices:
             si = np.asarray(split_indices, dtype=np.int64)
@@ -3443,12 +3498,14 @@ def _finalize_path_from_micro_context(
 
     out_pts_list: list[np.ndarray] = [pts[0]]
     geom_vertex_indices: list[int] = [0]
+    interp_out_indices: list[int] = []
     out_de_list: list[float] = []
     out_ds_list: list[float] = []
     out_dep_list: list[bool] = []
     out_wf_list: list[bool] = []
     out_clamped_list: list[bool] = []
     out_w_scales_list: list[float] = []
+    run_residual_slices: list[tuple[int, int, float]] = []
     max_area_residual = 0.0
     max_area_rel_residual = 0.0
     max_area_rel_xyz: list[float] | None = None
@@ -3513,23 +3570,27 @@ def _finalize_path_from_micro_context(
 
         runs: list[tuple[int, int]] = []
         r_start = 0
-        run_ds = float(d_lens[0])
-        run_de = float(d_es[0])
-        run_a_min = float(areas[0])
-        run_a_max = float(areas[0])
+        areas_list = areas.tolist()
+        dlens_list = d_lens.tolist()
+        des_list = d_es.tolist()
+        run_ds = dlens_list[0]
+        run_de = des_list[0]
+        run_a_min = areas_list[0]
+        run_a_max = areas_list[0]
         for m in range(1, k_len):
-            cand_ds = run_ds + float(d_lens[m])
-            cand_de = run_de + float(d_es[m])
-            cand_min = min(run_a_min, float(areas[m]))
-            cand_max = max(run_a_max, float(areas[m]))
-            cand_avg = cand_de / max(kappa_r * cand_ds, 1e-18)
+            am = areas_list[m]
+            cand_ds = run_ds + dlens_list[m]
+            cand_de = run_de + des_list[m]
+            cand_min = run_a_min if run_a_min <= am else am
+            cand_max = run_a_max if run_a_max >= am else am
+            denom = kappa_r * cand_ds
+            cand_avg = cand_de / (denom if denom > 1e-18 else 1e-18)
             err_lo = abs(cand_avg - cand_min)
             err_hi = abs(cand_max - cand_avg)
-            max_err = max(err_lo, err_hi)
-            rel_err = max(
-                err_lo / max(cand_min, 1e-6),
-                err_hi / max(cand_max, 1e-6),
-            )
+            max_err = err_lo if err_lo >= err_hi else err_hi
+            rel_lo = err_lo / (cand_min if cand_min > 1e-6 else 1e-6)
+            rel_hi = err_hi / (cand_max if cand_max > 1e-6 else 1e-6)
+            rel_err = rel_lo if rel_lo >= rel_hi else rel_hi
             if rel_err <= eff_rel_tol or (cand_min < near_zero_area_floor and max_err <= 1e-5):
                 run_ds = cand_ds
                 run_de = cand_de
@@ -3538,44 +3599,68 @@ def _finalize_path_from_micro_context(
             else:
                 runs.append((r_start, m))
                 r_start = m
-                run_ds = float(d_lens[m])
-                run_de = float(d_es[m])
-                run_a_min = float(areas[m])
-                run_a_max = float(areas[m])
+                run_ds = dlens_list[m]
+                run_de = des_list[m]
+                run_a_min = am
+                run_a_max = am
         runs.append((r_start, k_len))
 
         if len(runs) > 1:
             subdivided_seg_count += 1
             inserted_pt_count += len(runs) - 1
 
+        p_s0 = pts[s]
+        p_s1 = pts[s + 1]
         for r_idx, (rs, re) in enumerate(runs):
             if r_idx + 1 < len(runs):
                 t_split = float(ts_seg[re])
-                end_pt = _interpolate_on_surface_point(
-                    pts[s], pts[s + 1], t_split, surface=surface, a_k=a_k, base_z=base_z_k
-                )
+                end_pt = (1.0 - t_split) * p_s0 + t_split * p_s1
+                interp_out_indices.append(len(out_pts_list))
             else:
-                end_pt = pts[s + 1]
-            prev_pt = out_pts_list[-1]
+                end_pt = p_s1
             out_pts_list.append(end_pt)
             if r_idx + 1 == len(runs):
                 geom_vertex_indices.append(len(out_pts_list) - 1)
-            sub_len_3d = float(np.linalg.norm(end_pt[:3] - prev_pt[:3]))
             sub_de = float(np.sum(d_es[rs:re]))
-            out_ds_list.append(sub_len_3d)
+            seg_out_idx = len(out_de_list)
+            out_ds_list.append(-1.0)  # filled after batched surface re-projection
             out_de_list.append(sub_de)
             out_dep_list.append(True)
             out_wf_list.append(bool(np.any(ff_seg[rs:re] > 1e-6)))
             out_clamped_list.append(bool(np.any(oob_seg[rs:re])))
-            if sub_len_3d > _LENGTH_EPSILON_MM:
-                sub_area = sub_de / (kappa_r * sub_len_3d)
-                _record_run_residuals(i0 + rs, i0 + re, sub_area)
+            run_residual_slices.append((seg_out_idx, i0 + rs, i0 + re))
             if ctx.has_width_scales:
                 out_w_scales_list.append(float(ctx.w_scales[s]))
 
     out_pts = np.asarray(out_pts_list, dtype=np.float64)
+    if interp_out_indices and abs(a_k) > 1e-12:
+        idx_arr = np.asarray(interp_out_indices, dtype=np.int64)
+        xs_i = out_pts[idx_arr, 0]
+        ys_i = out_pts[idx_arr, 1]
+        h_vals = np.asarray(surface.height(xs_i, ys_i), dtype=np.float64)
+        out_pts[idx_arr, 2] = base_z_k + a_k * (h_vals - float(surface.z_reference_mm))
+        if out_pts.shape[1] >= 6:
+            hx_i, hy_i = surface.gradient(xs_i, ys_i)
+            a_d, b_d, c_d = kuka_abc_for_surface(
+                a_k * np.asarray(hx_i, dtype=np.float64),
+                a_k * np.asarray(hy_i, dtype=np.float64),
+            )
+            out_pts[idx_arr, 3] = a_d
+            out_pts[idx_arr, 4] = b_d
+            out_pts[idx_arr, 5] = c_d
+
     out_de = np.asarray(out_de_list, dtype=np.float64)
     out_ds = np.asarray(out_ds_list, dtype=np.float64)
+    if run_residual_slices:
+        sub_idxs = np.asarray([item[0] for item in run_residual_slices], dtype=np.int64)
+        d_sub = out_pts[sub_idxs + 1, :3] - out_pts[sub_idxs, :3]
+        sub_lens_arr = np.sqrt(d_sub[:, 0] * d_sub[:, 0] + d_sub[:, 1] * d_sub[:, 1] + d_sub[:, 2] * d_sub[:, 2])
+        out_ds[sub_idxs] = sub_lens_arr
+        for k_r, (seg_out_idx, sl_s, sl_e) in enumerate(run_residual_slices):
+            sub_len_3d = float(sub_lens_arr[k_r])
+            if sub_len_3d > _LENGTH_EPSILON_MM:
+                sub_area = float(out_de[seg_out_idx]) / (kappa_r * sub_len_3d)
+                _record_run_residuals(sl_s, sl_e, sub_area)
     out_dep = np.asarray(out_dep_list, dtype=bool)
     out_wf = np.asarray(out_wf_list, dtype=bool)
     out_clamped = np.asarray(out_clamped_list, dtype=bool)
@@ -4089,6 +4174,173 @@ def _polyline_3d_length(path: np.ndarray) -> float:
     return float(np.linalg.norm(np.diff(arr[:, :cols], axis=0), axis=1).sum())
 
 
+_DYN_POOL_LOCK = threading.Lock()
+_DYN_POOL: ProcessPoolExecutor | None = None
+_DYN_POOL_WORKERS = 0
+_DYN_NUMERIC_ENVS = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_MAX_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+)
+
+
+@contextmanager
+def _single_thread_dyn_worker_env():
+    previous = {name: os.environ.get(name) for name in _DYN_NUMERIC_ENVS}
+    try:
+        for name in _DYN_NUMERIC_ENVS:
+            os.environ[name] = "1"
+        yield
+    finally:
+        for name, value in previous.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
+def _shutdown_dyn_pool() -> None:
+    global _DYN_POOL, _DYN_POOL_WORKERS
+    with _DYN_POOL_LOCK:
+        if _DYN_POOL is not None:
+            try:
+                _DYN_POOL.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+            _DYN_POOL = None
+            _DYN_POOL_WORKERS = 0
+
+
+atexit.register(_shutdown_dyn_pool)
+
+
+def _get_dyn_worker_pool(requested_workers: int) -> ProcessPoolExecutor:
+    global _DYN_POOL, _DYN_POOL_WORKERS
+    target = max(2, int(requested_workers))
+    with _DYN_POOL_LOCK:
+        if _DYN_POOL is None or _DYN_POOL_WORKERS < target:
+            if _DYN_POOL is not None:
+                _DYN_POOL.shutdown(wait=True, cancel_futures=True)
+            with _single_thread_dyn_worker_env():
+                _DYN_POOL = ProcessPoolExecutor(max_workers=target)
+            _DYN_POOL_WORKERS = target
+        return _DYN_POOL
+
+
+def _compute_single_layer_dynamic_worker(payload: tuple):
+    (
+        paths,
+        layer_index,
+        roles,
+        surface,
+        alpha_by_layer,
+        base_z_by_layer_mm,
+        config,
+        existing_profiles,
+        prev_fiber_paths,
+        segment_width_scales_per_path,
+        allow_subdivide,
+    ) = payload
+    return compute_layer_dynamic_resin_paths_and_profiles(
+        paths,
+        layer_index=layer_index,
+        roles=roles,
+        surface=surface,
+        alpha_by_layer=alpha_by_layer,
+        base_z_by_layer_mm=base_z_by_layer_mm,
+        config=config,
+        existing_profiles=existing_profiles,
+        prev_fiber_paths=prev_fiber_paths,
+        segment_width_scales_per_path=segment_width_scales_per_path,
+        allow_subdivide=allow_subdivide,
+    )
+
+
+def compute_layers_dynamic_resin_paths_and_profiles(
+    layer_tasks: Sequence[tuple],
+    *,
+    surface: HeightField,
+    alpha_by_layer: np.ndarray,
+    base_z_by_layer_mm: np.ndarray,
+    config: DynamicResinExtrusionConfig,
+    allow_subdivide: bool = False,
+) -> list[tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray | None], list[dict[str, object]]]]:
+    """Compute independent dynamic resin layers serially or across a persistent process pool.
+
+    Each item in ``layer_tasks`` is ``(layer_idx, paths, roles, existing_profiles,
+    prev_fiber_paths, segment_width_scales_per_path)``. Output order and exception
+    ordering strictly match serial layer-index execution.
+    """
+    n_tasks = len(layer_tasks)
+    if n_tasks == 0:
+        return []
+
+    heavy_layers = 0
+    total_fiber_pts = 0
+    for item in layer_tasks:
+        prev_f = item[4]
+        if prev_f:
+            heavy_layers += 1
+            for fp in prev_f:
+                total_fiber_pts += len(fp)
+
+    cpu_count = os.cpu_count() or 1
+    can_parallel = (
+        heavy_layers >= 4
+        and total_fiber_pts >= 1500
+        and cpu_count >= 4
+        and multiprocessing.current_process().name == "MainProcess"
+        and type(surface).__module__.startswith("kuka_slicer.")
+    )
+
+    if can_parallel:
+        worker_budget = max(2, min(n_tasks, min(12, cpu_count * 85 // 100)))
+        payloads = [
+            (
+                item[1],
+                int(item[0]),
+                item[2],
+                surface,
+                alpha_by_layer,
+                base_z_by_layer_mm,
+                config,
+                item[3],
+                item[4],
+                item[5],
+                bool(allow_subdivide),
+            )
+            for item in layer_tasks
+        ]
+        try:
+            pool = _get_dyn_worker_pool(worker_budget)
+            futures = [pool.submit(_compute_single_layer_dynamic_worker, p) for p in payloads]
+            return [fut.result() for fut in futures]
+        except Exception as exc:
+            # Never mask process-physics validation errors raised by workers.
+            if isinstance(exc, ValueError):
+                raise
+            # Fall back to deterministic serial execution if multiprocessing is unavailable.
+
+    return [
+        compute_layer_dynamic_resin_paths_and_profiles(
+            item[1],
+            layer_index=int(item[0]),
+            roles=item[2],
+            surface=surface,
+            alpha_by_layer=alpha_by_layer,
+            base_z_by_layer_mm=base_z_by_layer_mm,
+            config=config,
+            existing_profiles=item[3],
+            prev_fiber_paths=item[4],
+            segment_width_scales_per_path=item[5],
+            allow_subdivide=bool(allow_subdivide),
+        )
+        for item in layer_tasks
+    ]
+
+
 def apply_dynamic_resin_extrusion_to_job(
     source_job: ExternalSourceJob,
     *,
@@ -4184,6 +4436,8 @@ def apply_dynamic_resin_extrusion_to_job(
     fiber_layer_set = set(config.fiber_layer_indices)
     fiber_solid_area = config.fiber_solid_area_mm2
 
+    resin_layer_entries: list[tuple[object, int, bool, Sequence[np.ndarray]]] = []
+    layer_tasks: list[tuple] = []
     for group in source_job.material_paths:
         if group.material != "R":
             continue
@@ -4206,20 +4460,26 @@ def apply_dynamic_resin_extrusion_to_job(
         prev_fibers: Sequence[np.ndarray] = (
             resolved_fiber_by_layer.get(layer_idx - 1, ()) if layer_idx > 0 else ()
         )
-
-        new_paths, new_profiles, new_scales, stats_list = compute_layer_dynamic_resin_paths_and_profiles(
-            group.paths,
-            layer_index=layer_idx,
-            roles=roles,
-            surface=surface,
-            alpha_by_layer=alphas,
-            base_z_by_layer_mm=base_zs,
-            config=config,
-            existing_profiles=existing_list,
-            prev_fiber_paths=prev_fibers,
-            segment_width_scales_per_path=layer_width_scales,
-            allow_subdivide=bool(config.adaptive_subdivide_e_points),
+        resin_layer_entries.append((group, layer_idx, has_width_scales, prev_fibers))
+        layer_tasks.append(
+            (layer_idx, group.paths, roles, existing_list, prev_fibers, layer_width_scales)
         )
+
+    layer_results = compute_layers_dynamic_resin_paths_and_profiles(
+        layer_tasks,
+        surface=surface,
+        alpha_by_layer=alphas,
+        base_z_by_layer_mm=base_zs,
+        config=config,
+        allow_subdivide=bool(config.adaptive_subdivide_e_points),
+    )
+
+    for (group, layer_idx, has_width_scales, prev_fibers), (
+        new_paths,
+        new_profiles,
+        new_scales,
+        stats_list,
+    ) in zip(resin_layer_entries, layer_results):
         layer_deducted_fiber = 0.0
         for stats in stats_list:
             agg_dep_segs += int(stats["depositing_segments"])
