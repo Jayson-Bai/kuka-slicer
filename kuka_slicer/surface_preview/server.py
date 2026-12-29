@@ -84,15 +84,81 @@ def _save_designer_state(state_path: Path, state: dict[str, str | bool]) -> None
     temporary_path.replace(state_path)
 
 
-def _git_revision() -> str:
-    """Return a local revision label without making the preview depend on Git."""
+def _read_git_revision_from_disk(repo_root: Path, *, short_len: int = 7) -> str | None:
+    """Read HEAD short SHA directly from .git files without spawning a console process."""
 
+    git_entry = repo_root / ".git"
+    try:
+        if git_entry.is_dir():
+            git_dir = git_entry
+        elif git_entry.is_file():
+            pointer = git_entry.read_text(encoding="utf-8", errors="ignore").strip()
+            if not pointer.lower().startswith("gitdir:"):
+                return None
+            raw_dir = pointer.split(":", 1)[1].strip()
+            git_dir = Path(raw_dir)
+            if not git_dir.is_absolute():
+                git_dir = (repo_root / git_dir).resolve()
+        else:
+            return None
+
+        common_dir = git_dir
+        common_file = git_dir / "commondir"
+        if common_file.is_file():
+            raw_common = common_file.read_text(encoding="utf-8", errors="ignore").strip()
+            if raw_common:
+                candidate = Path(raw_common)
+                common_dir = candidate if candidate.is_absolute() else (git_dir / candidate).resolve()
+
+        head_text = (git_dir / "HEAD").read_text(encoding="utf-8", errors="ignore").strip()
+        if not head_text:
+            return None
+
+        sha: str | None = None
+        if head_text.startswith("ref:"):
+            ref_name = head_text.split(":", 1)[1].strip()
+            for base_dir in (git_dir, common_dir):
+                ref_file = base_dir / ref_name
+                if ref_file.is_file():
+                    sha = ref_file.read_text(encoding="utf-8", errors="ignore").strip()
+                    break
+            if not sha:
+                packed = common_dir / "packed-refs"
+                if packed.is_file():
+                    for line in packed.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        line = line.strip()
+                        if not line or line.startswith(("#", "^")):
+                            continue
+                        parts = line.split(" ", 1)
+                        if len(parts) == 2 and parts[1].strip() == ref_name:
+                            sha = parts[0].strip()
+                            break
+        else:
+            sha = head_text
+
+        if sha and len(sha) >= short_len and all(ch in "0123456789abcdefABCDEF" for ch in sha[:short_len]):
+            return sha[:short_len].lower()
+    except OSError:
+        return None
+    return None
+
+
+def _git_revision() -> str:
+    """Return a local revision label without spawning visible console windows."""
+
+    repo_root = Path(__file__).resolve().parents[2]
+    from_disk = _read_git_revision_from_disk(repo_root)
+    if from_disk:
+        return from_disk
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     try:
         return subprocess.check_output(
             ["git", "rev-parse", "--short", "HEAD"],
-            cwd=Path(__file__).resolve().parents[2],
+            cwd=repo_root,
             text=True,
+            stdin=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
             timeout=1,
         ).strip() or "unknown"
     except (OSError, subprocess.SubprocessError):

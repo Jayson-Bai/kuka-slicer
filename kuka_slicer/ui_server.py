@@ -2554,6 +2554,14 @@ def run_ui_server(host: str, port: int, output_dir: Path) -> None:
     finally:
         server.server_close()
         try:
+            from .conformal_lattice.dynamic_extrusion import (
+                shutdown_dynamic_extrusion_worker_pool,
+            )
+
+            shutdown_dynamic_extrusion_worker_pool(wait=True)
+        except Exception:
+            pass
+        try:
             _ensure_offline_planner_import_paths()
             importlib.import_module(
                 "path_processing_core.parallel_npz_exporter"

@@ -289,14 +289,17 @@ def _launch_server_process_via_cim(command: list[str]) -> _WindowsDetachedProces
     encoded_cwd = base64.b64encode(str(_PROJECT_ROOT).encode("utf-16-le")).decode("ascii")
     script = (
         "$ErrorActionPreference='Stop';"
+        "$ProgressPreference='SilentlyContinue';"
         f"$cmd=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{encoded_command}'));"
         f"$cwd=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{encoded_cwd}'));"
+        "$si=New-CimInstance -ClassName Win32_ProcessStartup -Namespace root/cimv2 -Property @{ShowWindow=[uint16]0} -ClientOnly;"
         "$r=Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
-        "-Arguments @{CommandLine=$cmd;CurrentDirectory=$cwd};"
+        "-Arguments @{CommandLine=$cmd;CurrentDirectory=$cwd;ProcessStartupInformation=$si};"
         "if($r.ReturnValue -ne 0){throw ('Win32_Process.Create failed: '+$r.ReturnValue)};"
         "$r.ProcessId"
     )
     encoded_script = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
     completed = subprocess.run(
         [
             "powershell.exe",
@@ -310,6 +313,8 @@ def _launch_server_process_via_cim(command: list[str]) -> _WindowsDetachedProces
         check=True,
         capture_output=True,
         text=True,
+        errors="replace",
+        creationflags=creationflags,
         timeout=20.0,
     )
     output_lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]

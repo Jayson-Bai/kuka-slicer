@@ -228,3 +228,70 @@ def test_stop_process_terminates_child_worker_tree_on_windows() -> None:
                 stderr=subprocess.DEVNULL,
                 check=False,
             )
+
+
+def test_cim_launch_uses_create_no_window_and_hidden_startup_info(monkeypatch) -> None:
+    import base64
+    import types
+
+    captured: dict[str, object] = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = list(cmd)
+        captured["kwargs"] = dict(kwargs)
+        return types.SimpleNamespace(stdout="4321\n", stderr="", returncode=0)
+
+    class _FakeDetached:
+        def __init__(self, pid: int, command: list[str]) -> None:
+            self.pid = pid
+            self.command = command
+
+    monkeypatch.setattr(app_session.sys, "platform", "win32")
+    monkeypatch.setattr(app_session.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    monkeypatch.setattr(app_session.subprocess, "run", fake_run)
+    monkeypatch.setattr(app_session, "_WindowsDetachedProcess", _FakeDetached)
+
+    detached = app_session._launch_server_process_via_cim(["pythonw.exe", "-m", "kuka_slicer", "ui"])
+    assert detached.pid == 4321
+    kwargs = captured["kwargs"]
+    assert isinstance(kwargs, dict)
+    assert kwargs["creationflags"] == 0x08000000
+    assert kwargs["errors"] == "replace"
+    cmd = captured["cmd"]
+    assert isinstance(cmd, list)
+    enc_idx = cmd.index("-EncodedCommand") + 1
+    decoded_script = base64.b64decode(cmd[enc_idx]).decode("utf-16-le")
+    assert "$ProgressPreference='SilentlyContinue'" in decoded_script
+    assert "Win32_ProcessStartup" in decoded_script
+    assert "ShowWindow=[uint16]0" in decoded_script
+
+
+def test_importing_conformal_and_ui_modules_spawns_no_subprocess() -> None:
+    import subprocess
+    import sys
+
+    probe = (
+        "import sys\n"
+        "events = []\n"
+        "def _hook(ev, args):\n"
+        "    if ev.startswith('subprocess.') or ev in ('os.system', 'os.spawn', 'os.startfile'):\n"
+        "        events.append((ev, args))\n"
+        "sys.addaudithook(_hook)\n"
+        "import kuka_slicer\n"
+        "import kuka_slicer.conformal_lattice.dynamic_extrusion\n"
+        "assert 'kuka_slicer.surface_preview.server' not in sys.modules\n"
+        "import kuka_slicer.surface_preview.server\n"
+        "import kuka_slicer.ui_server\n"
+        "assert not events, f'unexpected subprocess events: {events}'\n"
+    )
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    completed = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=app_session._PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+        creationflags=creationflags,
+        timeout=30.0,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr or completed.stdout

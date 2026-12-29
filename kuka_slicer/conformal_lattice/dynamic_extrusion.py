@@ -4201,16 +4201,22 @@ def _single_thread_dyn_worker_env():
                 os.environ[name] = value
 
 
-def _shutdown_dyn_pool() -> None:
+def shutdown_dynamic_extrusion_worker_pool(*, wait: bool = True) -> None:
+    """Release the persistent dynamic-extrusion worker pool cleanly."""
+
     global _DYN_POOL, _DYN_POOL_WORKERS
     with _DYN_POOL_LOCK:
         if _DYN_POOL is not None:
             try:
-                _DYN_POOL.shutdown(wait=False, cancel_futures=True)
+                _DYN_POOL.shutdown(wait=bool(wait), cancel_futures=True)
             except Exception:
                 pass
             _DYN_POOL = None
             _DYN_POOL_WORKERS = 0
+
+
+def _shutdown_dyn_pool() -> None:
+    shutdown_dynamic_extrusion_worker_pool(wait=False)
 
 
 atexit.register(_shutdown_dyn_pool)

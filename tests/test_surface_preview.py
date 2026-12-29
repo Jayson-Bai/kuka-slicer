@@ -1262,3 +1262,57 @@ def test_legacy_export_requires_its_stl_but_conformal_export_does_not():
 def test_conformal_export_rejects_non_integral_2mm_wall_width():
     with pytest.raises(ValueError, match="integer multiple"):
         conformal_lattice_config_payload({"wall_width_mm": ["3"]})
+
+
+def test_read_git_revision_from_disk_supports_loose_packed_and_worktree(tmp_path: Path):
+    from kuka_slicer.surface_preview.server import _read_git_revision_from_disk
+
+    # Standard .git with loose ref
+    repo1 = tmp_path / "repo1"
+    (repo1 / ".git" / "refs" / "heads").mkdir(parents=True)
+    (repo1 / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (repo1 / ".git" / "refs" / "heads" / "main").write_text(
+        "ABCDEF1234567890abcdef1234567890abcdef12\n", encoding="utf-8"
+    )
+    assert _read_git_revision_from_disk(repo1) == "abcdef1"
+
+    # Packed ref
+    repo2 = tmp_path / "repo2"
+    (repo2 / ".git").mkdir(parents=True)
+    (repo2 / ".git" / "HEAD").write_text("ref: refs/heads/dev\n", encoding="utf-8")
+    (repo2 / ".git" / "packed-refs").write_text(
+        "# pack-refs\n1234567890abcdef1234567890abcdef12345678 refs/heads/dev\n",
+        encoding="utf-8",
+    )
+    assert _read_git_revision_from_disk(repo2) == "1234567"
+
+    # Detached HEAD via worktree .git file
+    wt_gitdir = tmp_path / "main_git" / "worktrees" / "wt1"
+    wt_gitdir.mkdir(parents=True)
+    (wt_gitdir / "HEAD").write_text("9876543210fedcba9876543210fedcba98765432\n", encoding="utf-8")
+    repo3 = tmp_path / "repo3"
+    repo3.mkdir()
+    (repo3 / ".git").write_text(f"gitdir: {wt_gitdir}\n", encoding="utf-8")
+    assert _read_git_revision_from_disk(repo3) == "9876543"
+
+
+def test_git_revision_fallback_uses_create_no_window(monkeypatch, tmp_path: Path):
+    from kuka_slicer.surface_preview import server as sp_server
+
+    captured: dict[str, object] = {}
+
+    def fake_check_output(cmd, **kwargs):
+        captured["cmd"] = list(cmd)
+        captured["kwargs"] = dict(kwargs)
+        return "deadbee\n"
+
+    monkeypatch.setattr(sp_server, "_read_git_revision_from_disk", lambda _root: None)
+    monkeypatch.setattr(sp_server.os, "name", "nt", raising=False)
+    monkeypatch.setattr(sp_server.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    monkeypatch.setattr(sp_server.subprocess, "check_output", fake_check_output)
+
+    assert sp_server._git_revision() == "deadbee"
+    kwargs = captured["kwargs"]
+    assert isinstance(kwargs, dict)
+    assert kwargs["creationflags"] == 0x08000000
+    assert kwargs["stdin"] == sp_server.subprocess.DEVNULL
