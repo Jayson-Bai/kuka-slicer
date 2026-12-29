@@ -2310,6 +2310,7 @@ def _build_conformal_design_preview_payload(
     *,
     core_params=None,
     fiber_enabled: bool = True,
+    defer_estimate: bool = False,
 ) -> dict[str, object]:
     """Build a main-UI-compatible 3D/2D preview payload directly from designer params."""
     from .conformal_lattice.contracts import load_conformal_lattice_spec
@@ -2329,6 +2330,7 @@ def _build_conformal_design_preview_payload(
         _layer_schedule,
         _perimeter_xy,
         estimate_material,
+        get_cached_material_estimate,
     )
     from .conformal_lattice.surface_field import has_nonzero_surface_curvature, height_field_from_spec
     from .surface_preview.server import conformal_lattice_config_payload
@@ -2546,29 +2548,45 @@ def _build_conformal_design_preview_payload(
             "lines_by_layer": lines_by_layer,
         }
 
-    estimate = estimate_material(
-        config,
-        fiber_enabled=fiber_enabled,
-        core_params=core,
-        fiber_line_width_mm=fiber_dep_w_mm,
-        fiber_filament_diameter_mm=fiber_diam_mm,
-        fiber_layer_height_mm=float(resolved_fiber.fiber_layer_height_mm),
-        fiber_pair_clearance_mm=fiber_clr_mm,
+    if defer_estimate:
+        estimate = get_cached_material_estimate(
+            config,
+            fiber_enabled=fiber_enabled,
+            core_params=core,
+            fiber_line_width_mm=fiber_dep_w_mm,
+            fiber_filament_diameter_mm=fiber_diam_mm,
+            fiber_layer_height_mm=float(resolved_fiber.fiber_layer_height_mm),
+            fiber_pair_clearance_mm=fiber_clr_mm,
+        )
+    else:
+        estimate = estimate_material(
+            config,
+            fiber_enabled=fiber_enabled,
+            core_params=core,
+            fiber_line_width_mm=fiber_dep_w_mm,
+            fiber_filament_diameter_mm=fiber_diam_mm,
+            fiber_layer_height_mm=float(resolved_fiber.fiber_layer_height_mm),
+            fiber_pair_clearance_mm=fiber_clr_mm,
+        )
+    estimate_deferred = estimate is None
+    material_usage = (
+        {
+            "source": "estimate",
+            "basis": estimate.get("basis", "dynamic_local_layer_thickness_and_fiber_deduction_v2"),
+            "filament_diameter_mm": float(estimate["filament_diameter_mm"]),
+            "resin": {
+                "feed_mm": float(estimate["R"]["feed_mm"]),
+                "volume_mm3": float(estimate["R"]["volume_mm3"]),
+                "path_length_mm": float(estimate["R"]["path_length_mm"]),
+            },
+            "fiber": {
+                "feed_mm": float(estimate["F"]["feed_mm"]),
+                "path_length_mm": float(estimate["F"]["path_length_mm"]),
+            },
+        }
+        if estimate is not None
+        else None
     )
-    material_usage = {
-        "source": "estimate",
-        "basis": estimate.get("basis", "dynamic_local_layer_thickness_and_fiber_deduction_v2"),
-        "filament_diameter_mm": float(estimate["filament_diameter_mm"]),
-        "resin": {
-            "feed_mm": float(estimate["R"]["feed_mm"]),
-            "volume_mm3": float(estimate["R"]["volume_mm3"]),
-            "path_length_mm": float(estimate["R"]["path_length_mm"]),
-        },
-        "fiber": {
-            "feed_mm": float(estimate["F"]["feed_mm"]),
-            "path_length_mm": float(estimate["F"]["path_length_mm"]),
-        },
-    }
     print_time = _estimate_print_time_from_preview_layers(
         layers,
         core_params=core,
@@ -2600,12 +2618,14 @@ def _build_conformal_design_preview_payload(
         "print_time": print_time,
         "layers": layers,
     }
+    is_planar_design = spec.source_provider == "planar"
     return {
         "preview": preview,
         "material_estimate": estimate,
+        "material_estimate_deferred": bool(estimate_deferred),
         "summary": {
-            "design_kind": estimate.get("design_kind"),
-            "design_label": estimate.get("design_label"),
+            "design_kind": estimate.get("design_kind") if estimate is not None else ("planar" if is_planar_design else "conformal"),
+            "design_label": estimate.get("design_label") if estimate is not None else ("平面件" if is_planar_design else "曲面件"),
             "layer_count": layer_count,
             "fiber_layer_count": len(fiber_indices),
             "course_count": len(courses_xy),
@@ -2795,6 +2815,7 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
                     for k, v in raw_params.items()
                 }
                 fiber_enabled = bool(raw.get("fiber_enabled", True))
+                defer_estimate = bool(raw.get("defer_estimate", False))
                 parsed_core_params = None
                 raw_core_params = raw.get("core_params")
                 if isinstance(raw_core_params, dict) and raw_core_params:
@@ -2812,6 +2833,7 @@ class _SlicerUiHandler(BaseHTTPRequestHandler):
                     params,
                     core_params=parsed_core_params,
                     fiber_enabled=fiber_enabled,
+                    defer_estimate=defer_estimate,
                 )
             except Exception as exc:  # noqa: BLE001
                 self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
@@ -16054,6 +16076,8 @@ def _index_html() -> str:
     let hcLivePreviewTimer = null;
     let hcEstimateSeq = 0;
     let hcPreviewSeq = 0;
+    let hcEstimateAbort = null;
+    let hcPreviewAbort = null;
     const hcReferenceLayerHeightMm = 0.5;
 
     function collectHoneycombDesignerParams() {{
@@ -16367,29 +16391,58 @@ def _index_html() -> str:
         searchParams.set(k, typeof v === 'boolean' ? (v ? 'true' : 'false') : String(v));
       }}
     }}
+    function applyHoneycombEstimateResult(data) {{
+      if (!data) return;
+      const bar = document.getElementById('hcMaterialEstimateBar');
+      const volCm3 = Number(data.R?.volume_mm3 || 0) / 1000;
+      const rFeedM = Number(data.R?.feed_mm || 0) / 1000;
+      const fFeedM = Number(data.F?.feed_mm || 0) / 1000;
+      if (hcEstimateEl) {{
+        if (bar) bar.classList.remove('isWarn');
+        hcEstimateEl.title = '';
+        hcEstimateEl.className = 'honeycombEstimateValue';
+        hcEstimateEl.textContent = conformalFiberEnabled.checked
+          ? `设计预估：树脂 ${{volCm3.toFixed(2)}} cm³（${{rFeedM.toFixed(2)}} m）· 纤维 ${{fFeedM.toFixed(2)}} m`
+          : `设计预估：树脂 ${{volCm3.toFixed(2)}} cm³（${{rFeedM.toFixed(2)}} m）· 不含纤维`;
+      }}
+      if (previewData && previewData.preview_source === 'conformal_design_live_preview') {{
+        previewData.material_usage = {{
+          source: 'estimate',
+          basis: data.basis || 'dynamic_local_layer_thickness_and_fiber_deduction_v2',
+          filament_diameter_mm: Number(data.filament_diameter_mm || 1.75),
+          resin: {{
+            feed_mm: Number(data.R?.feed_mm || 0),
+            volume_mm3: Number(data.R?.volume_mm3 || 0),
+            path_length_mm: Number(data.R?.path_length_mm || 0),
+          }},
+          fiber: {{
+            feed_mm: Number(data.F?.feed_mm || 0),
+            path_length_mm: Number(data.F?.path_length_mm || 0),
+          }},
+        }};
+        updateMaterialUsageKPI(previewData);
+      }}
+    }}
     async function validateInitialHoneycombState() {{
+      const seq = ++hcEstimateSeq;
+      if (hcEstimateAbort) {{ try {{ hcEstimateAbort.abort(); }} catch (_) {{}} }}
+      hcEstimateAbort = typeof AbortController === 'function' ? new AbortController() : null;
       const params = new URLSearchParams(collectHoneycombDesignerParams());
       params.set('material_fiber_enabled', conformalFiberEnabled.checked ? 'true' : 'false');
       appendCurrentCoreParamsToQuery(params);
       const bar = document.getElementById('hcMaterialEstimateBar');
       try {{
-        const res = await fetch('/api/material-estimate?' + params.toString());
+        const res = await fetch('/api/material-estimate?' + params.toString(), hcEstimateAbort ? {{ signal: hcEstimateAbort.signal }} : undefined);
         const data = await res.json();
+        if (seq !== hcEstimateSeq) return false;
         if (res.ok && data.ok) {{
-          if (hcEstimateEl) {{
-            const volCm3 = Number(data.R?.volume_mm3 || 0) / 1000;
-            const rFeedM = Number(data.R?.feed_mm || 0) / 1000;
-            const fFeedM = Number(data.F?.feed_mm || 0) / 1000;
-            if (bar) bar.classList.remove('isWarn');
-            hcEstimateEl.className = 'honeycombEstimateValue';
-            hcEstimateEl.textContent = conformalFiberEnabled.checked
-              ? `设计预估：树脂 ${{volCm3.toFixed(2)}} cm³（${{rFeedM.toFixed(2)}} m）· 纤维 ${{fFeedM.toFixed(2)}} m`
-              : `设计预估：树脂 ${{volCm3.toFixed(2)}} cm³（${{rFeedM.toFixed(2)}} m）· 不含纤维`;
-          }}
+          applyHoneycombEstimateResult(data);
           return true;
         }}
         throw new Error(data.error || '计算失败');
       }} catch (err) {{
+        if (err && err.name === 'AbortError') return false;
+        if (seq !== hcEstimateSeq) return false;
         // 保留用户已保存的界面参数，绝不自动覆盖，仅在预估栏提示当前错误原因。
         if (hcEstimateEl) {{
           if (bar) bar.classList.remove('isWarn');
@@ -16413,40 +16466,38 @@ def _index_html() -> str:
         await validateInitialHoneycombState();
       }}
     }}
-    function scheduleHoneycombEstimate() {{
-      if (!hcEstimateEl || !honeycombDisclosure?.open) return;
+    function scheduleHoneycombEstimate(delayMs = 480) {{
+      if (!hcEstimateEl) return;
+      if (delayMs > 0 && !honeycombDisclosure?.open) return;
       window.clearTimeout(hcEstimateTimer);
       hcEstimateTimer = window.setTimeout(async () => {{
         const seq = ++hcEstimateSeq;
+        if (hcEstimateAbort) {{ try {{ hcEstimateAbort.abort(); }} catch (_) {{}} }}
+        hcEstimateAbort = typeof AbortController === 'function' ? new AbortController() : null;
         const bar = document.getElementById('hcMaterialEstimateBar');
         const params = new URLSearchParams(collectHoneycombDesignerParams());
         params.set('material_fiber_enabled', conformalFiberEnabled.checked ? 'true' : 'false');
         appendCurrentCoreParamsToQuery(params);
         try {{
-          const res = await fetch('/api/material-estimate?' + params.toString());
+          const res = await fetch('/api/material-estimate?' + params.toString(), hcEstimateAbort ? {{ signal: hcEstimateAbort.signal }} : undefined);
           const data = await res.json();
           if (seq !== hcEstimateSeq) return;
           if (!res.ok || !data.ok) throw new Error(data.error || '计算失败');
-          const volCm3 = Number(data.R?.volume_mm3 || 0) / 1000;
-          const rFeedM = Number(data.R?.feed_mm || 0) / 1000;
-          const fFeedM = Number(data.F?.feed_mm || 0) / 1000;
-          if (bar) bar.classList.remove('isWarn');
-          hcEstimateEl.title = '';
-          hcEstimateEl.className = 'honeycombEstimateValue';
-          hcEstimateEl.textContent = conformalFiberEnabled.checked
-            ? `设计预估：树脂 ${{volCm3.toFixed(2)}} cm³（${{rFeedM.toFixed(2)}} m）· 纤维 ${{fFeedM.toFixed(2)}} m`
-            : `设计预估：树脂 ${{volCm3.toFixed(2)}} cm³（${{rFeedM.toFixed(2)}} m）· 不含纤维`;
+          applyHoneycombEstimateResult(data);
         }} catch (err) {{
+          if (err && err.name === 'AbortError') return;
           if (seq !== hcEstimateSeq) return;
           if (bar) bar.classList.remove('isWarn');
           hcEstimateEl.title = '';
           hcEstimateEl.className = 'honeycombEstimateValue error';
           hcEstimateEl.textContent = '预估失败：' + err.message;
         }}
-      }}, 260);
+      }}, Math.max(0, Number(delayMs) || 0));
     }}
     async function requestConformalDesignPreview() {{
       const seq = ++hcPreviewSeq;
+      if (hcPreviewAbort) {{ try {{ hcPreviewAbort.abort(); }} catch (_) {{}} }}
+      hcPreviewAbort = typeof AbortController === 'function' ? new AbortController() : null;
       const btn = document.getElementById('hcPreviewDesignBtn');
       const oldLabel = btn ? btn.textContent : '';
       if (btn) {{ btn.disabled = true; btn.textContent = '生成预览…'; }}
@@ -16454,10 +16505,12 @@ def _index_html() -> str:
         const res = await fetch('/api/conformal-design-preview', {{
           method: 'POST',
           headers: {{ 'Content-Type': 'application/json' }},
+          signal: hcPreviewAbort ? hcPreviewAbort.signal : undefined,
           body: JSON.stringify({{
             params: collectHoneycombDesignerParams(),
             fiber_enabled: conformalFiberEnabled.checked,
             core_params: collectCurrentCoreSettingsObject(),
+            defer_estimate: true,
           }}),
         }});
         const data = await res.json();
@@ -16471,17 +16524,14 @@ def _index_html() -> str:
         updatePreviewLineWidthValue();
         configureViewer();
         drawPreview();
-        if (hcEstimateEl && data.material_estimate) {{
-          const bar = document.getElementById('hcMaterialEstimateBar');
-          if (bar) bar.classList.remove('isWarn');
-          hcEstimateEl.title = '';
-          const volCm3 = Number(data.material_estimate.R?.volume_mm3 || 0) / 1000;
-          const rFeedM = Number(data.material_estimate.R?.feed_mm || 0) / 1000;
-          const fFeedM = Number(data.material_estimate.F?.feed_mm || 0) / 1000;
-          hcEstimateEl.className = 'honeycombEstimateValue';
-          hcEstimateEl.textContent = conformalFiberEnabled.checked
-            ? `设计预估：树脂 ${{volCm3.toFixed(2)}} cm³（${{rFeedM.toFixed(2)}} m）· 纤维 ${{fFeedM.toFixed(2)}} m`
-            : `设计预估：树脂 ${{volCm3.toFixed(2)}} cm³（${{rFeedM.toFixed(2)}} m）· 不含纤维`;
+        if (data.material_estimate) {{
+          applyHoneycombEstimateResult(data.material_estimate);
+        }} else if (data.material_estimate_deferred) {{
+          if (hcEstimateEl) {{
+            hcEstimateEl.className = 'honeycombEstimateValue';
+            hcEstimateEl.textContent = '设计预估：动态挤出计算中…';
+          }}
+          scheduleHoneycombEstimate(0);
         }}
         statusEl.className = 'status ok';
         const overlapSummary = data.summary?.double_wall_overlap_enabled
@@ -16512,11 +16562,12 @@ def _index_html() -> str:
         }}
         statusEl.textContent = '已更新主预览窗格：' + honeycombDesignLabel() + overlapSummary + seamSummary + fiberSmoothSummary + '（可直接左键旋转、滚轮缩放、切换层）。';
       }} catch (err) {{
+        if (err && err.name === 'AbortError') return;
         if (seq !== hcPreviewSeq) return;
         statusEl.className = 'status error';
         statusEl.textContent = '蜂窝设计预览失败：' + err.message;
       }} finally {{
-        if (btn) {{
+        if (btn && seq === hcPreviewSeq) {{
           btn.disabled = false;
           const planarNow = Boolean(document.getElementById('planar_part_enabled')?.checked);
           btn.textContent = planarNow ? '预览当前平面蜂窝' : '预览当前蜂窝曲面';

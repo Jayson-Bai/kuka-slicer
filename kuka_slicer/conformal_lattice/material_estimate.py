@@ -27,6 +27,7 @@ RESIN_FILAMENT_AREA_MM2 = math.pi * (RESIN_FILAMENT_DIAMETER_MM / 2.0) ** 2
 RESIN_FILAMENT_LENGTH_PER_MM3 = 1.0 / RESIN_FILAMENT_AREA_MM2
 
 _estimate_cache: dict[tuple, dict] = {}
+_estimate_inflight: dict[tuple, list[object]] = {}
 _estimate_cache_lock = threading.Lock()
 _ESTIMATE_CACHE_LIMIT = 128
 
@@ -408,7 +409,7 @@ def _compute_fast_estimate(
     }
 
 
-def estimate_material(
+def _resolve_estimate_cache_context(
     config,
     *,
     fiber_enabled=True,
@@ -422,6 +423,9 @@ def estimate_material(
     fiber_pair_clearance_mm: float | None = None,
 ):
     from ..ui_server import _load_core_print_params, _load_prusa_params
+    from .contracts import load_conformal_lattice_spec
+    from .fiber_params import resolve_conformal_fiber_process_params
+
     core_explicit = core_params is not None
     core = core_params if core_explicit else _load_core_print_params()
     core_sha = hashlib.sha256(repr(core).encode()).hexdigest()
@@ -435,51 +439,150 @@ def estimate_material(
         if resolved_brim_params is not None
         else None
     )
+    config_json = json.dumps(config, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    spec = load_conformal_lattice_spec(config_json.encode("utf-8"))
+    resolved_fiber = resolve_conformal_fiber_process_params(
+        spec,
+        core_params=core,
+        fiber_deposited_width_mm=fiber_line_width_mm,
+        fiber_filament_diameter_mm=fiber_filament_diameter_mm,
+        fiber_layer_height_mm=fiber_layer_height_mm,
+        fiber_pair_clearance_mm=fiber_pair_clearance_mm,
+    )
     cache_key = (
-        json.dumps(config, sort_keys=True, ensure_ascii=False, separators=(",", ":")),
+        config_json,
         bool(fiber_enabled),
         core_sha,
         bool(exact),
         bool(include_auxiliary),
         brim_key,
-        None if fiber_line_width_mm is None else float(fiber_line_width_mm),
-        None if fiber_filament_diameter_mm is None else float(fiber_filament_diameter_mm),
-        None if fiber_layer_height_mm is None else float(fiber_layer_height_mm),
-        None if fiber_pair_clearance_mm is None else float(fiber_pair_clearance_mm),
+        float(resolved_fiber.fiber_deposited_width_mm),
+        float(resolved_fiber.fiber_filament_diameter_mm),
+        float(resolved_fiber.fiber_layer_height_mm),
+        float(resolved_fiber.fiber_pair_clearance_mm),
+    )
+    return cache_key, core, core_explicit, resolved_brim_params
+
+
+def get_cached_material_estimate(
+    config,
+    *,
+    fiber_enabled=True,
+    core_params=None,
+    brim_params=None,
+    include_auxiliary=False,
+    exact=False,
+    fiber_line_width_mm: float | None = None,
+    fiber_filament_diameter_mm: float | None = None,
+    fiber_layer_height_mm: float | None = None,
+    fiber_pair_clearance_mm: float | None = None,
+) -> dict | None:
+    """Return a cached estimate immediately without triggering dynamic extrusion."""
+    cache_key, _core, _core_explicit, _brim = _resolve_estimate_cache_context(
+        config,
+        fiber_enabled=fiber_enabled,
+        core_params=core_params,
+        brim_params=brim_params,
+        include_auxiliary=include_auxiliary,
+        exact=exact,
+        fiber_line_width_mm=fiber_line_width_mm,
+        fiber_filament_diameter_mm=fiber_filament_diameter_mm,
+        fiber_layer_height_mm=fiber_layer_height_mm,
+        fiber_pair_clearance_mm=fiber_pair_clearance_mm,
     )
     with _estimate_cache_lock:
         cached = _estimate_cache.get(cache_key)
-    if cached is not None:
-        return copy.deepcopy(cached)
+    return copy.deepcopy(cached) if cached is not None else None
 
-    if exact:
-        result = _compute_exact_estimate(
-            config,
-            fiber_enabled=fiber_enabled,
-            core=core,
-            core_explicit=core_explicit,
-            brim_params=resolved_brim_params,
-            include_auxiliary=include_auxiliary,
-            fiber_line_width_mm=fiber_line_width_mm,
-            fiber_filament_diameter_mm=fiber_filament_diameter_mm,
-            fiber_layer_height_mm=fiber_layer_height_mm,
-            fiber_pair_clearance_mm=fiber_pair_clearance_mm,
-        )
-    else:
-        result = _compute_fast_estimate(
-            config,
-            fiber_enabled=fiber_enabled,
-            core=core,
-            core_explicit=core_explicit,
-            fiber_line_width_mm=fiber_line_width_mm,
-            fiber_filament_diameter_mm=fiber_filament_diameter_mm,
-            fiber_layer_height_mm=fiber_layer_height_mm,
-            fiber_pair_clearance_mm=fiber_pair_clearance_mm,
-        )
+
+def estimate_material(
+    config,
+    *,
+    fiber_enabled=True,
+    core_params=None,
+    brim_params=None,
+    include_auxiliary=False,
+    exact=False,
+    fiber_line_width_mm: float | None = None,
+    fiber_filament_diameter_mm: float | None = None,
+    fiber_layer_height_mm: float | None = None,
+    fiber_pair_clearance_mm: float | None = None,
+):
+    cache_key, core, core_explicit, resolved_brim_params = _resolve_estimate_cache_context(
+        config,
+        fiber_enabled=fiber_enabled,
+        core_params=core_params,
+        brim_params=brim_params,
+        include_auxiliary=include_auxiliary,
+        exact=exact,
+        fiber_line_width_mm=fiber_line_width_mm,
+        fiber_filament_diameter_mm=fiber_filament_diameter_mm,
+        fiber_layer_height_mm=fiber_layer_height_mm,
+        fiber_pair_clearance_mm=fiber_pair_clearance_mm,
+    )
+    with _estimate_cache_lock:
+        cached = _estimate_cache.get(cache_key)
+        if cached is not None:
+            return copy.deepcopy(cached)
+        inflight = _estimate_inflight.get(cache_key)
+        if inflight is None:
+            inflight = [threading.Event(), None, None]
+            _estimate_inflight[cache_key] = inflight
+            is_owner = True
+        else:
+            is_owner = False
+
+    if not is_owner:
+        event = inflight[0]
+        assert isinstance(event, threading.Event)
+        event.wait()
+        if inflight[2] is not None:
+            raise inflight[2]  # type: ignore[misc]
+        return copy.deepcopy(inflight[1])
+
+    try:
+        if exact:
+            result = _compute_exact_estimate(
+                config,
+                fiber_enabled=fiber_enabled,
+                core=core,
+                core_explicit=core_explicit,
+                brim_params=resolved_brim_params,
+                include_auxiliary=include_auxiliary,
+                fiber_line_width_mm=fiber_line_width_mm,
+                fiber_filament_diameter_mm=fiber_filament_diameter_mm,
+                fiber_layer_height_mm=fiber_layer_height_mm,
+                fiber_pair_clearance_mm=fiber_pair_clearance_mm,
+            )
+        else:
+            result = _compute_fast_estimate(
+                config,
+                fiber_enabled=fiber_enabled,
+                core=core,
+                core_explicit=core_explicit,
+                fiber_line_width_mm=fiber_line_width_mm,
+                fiber_filament_diameter_mm=fiber_filament_diameter_mm,
+                fiber_layer_height_mm=fiber_layer_height_mm,
+                fiber_pair_clearance_mm=fiber_pair_clearance_mm,
+            )
+    except BaseException as exc:
+        with _estimate_cache_lock:
+            inflight[2] = exc
+            _estimate_inflight.pop(cache_key, None)
+            event = inflight[0]
+            assert isinstance(event, threading.Event)
+            event.set()
+        raise
+
     with _estimate_cache_lock:
         if len(_estimate_cache) >= _ESTIMATE_CACHE_LIMIT:
             _estimate_cache.clear()
         _estimate_cache[cache_key] = copy.deepcopy(result)
+        inflight[1] = copy.deepcopy(result)
+        _estimate_inflight.pop(cache_key, None)
+        event = inflight[0]
+        assert isinstance(event, threading.Event)
+        event.set()
     return result
 
 
