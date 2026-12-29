@@ -35,14 +35,22 @@ from .fiber_corner_extrusion import (
 )
 from .kuka_orientation import (
     kuka_abc_to_quaternion,
+    kuka_abc_to_quaternion_batch,
+    quaternion_angle_deg_batch,
     quaternion_from_rotation_vector,
+    quaternion_from_rotation_vector_batch,
     quaternion_inverse,
     quaternion_multiply,
+    quaternion_multiply_batch,
     rotation_vector_from_quaternion,
+    rotation_vector_from_quaternion_batch,
     quaternion_slerp,
     quaternion_slerp_normalized,
+    quaternion_slerp_normalized_batch,
     normalize_quaternion,
+    normalize_quaternions_batch,
     quaternion_to_kuka_abc,
+    quaternion_to_kuka_abc_batch,
 )
 
 
@@ -336,13 +344,90 @@ class _OrientationCubicSegments:
     knot spacing without overshoot or reverse ringing at corners / tilt plateaus.
     """
 
-    __slots__ = ("q_starts", "w1s", "w2s", "w3s")
+    __slots__ = ("q_starts", "w1s", "w2s", "w3s", "_q_arr", "_w1_arr", "_w2_arr", "_w3_arr")
 
     def __init__(self, q_starts, w1s, w2s, w3s) -> None:
         self.q_starts = q_starts
         self.w1s = w1s
         self.w2s = w2s
         self.w3s = w3s
+        self._q_arr = None
+        self._w1_arr = None
+        self._w2_arr = None
+        self._w3_arr = None
+
+    def arrays(self):
+        if self._q_arr is None:
+            self._q_arr = np.asarray(self.q_starts, dtype=np.float64)
+            self._w1_arr = np.asarray(self.w1s, dtype=np.float64)
+            self._w2_arr = np.asarray(self.w2s, dtype=np.float64)
+            self._w3_arr = np.asarray(self.w3s, dtype=np.float64)
+        return self._q_arr, self._w1_arr, self._w2_arr, self._w3_arr
+
+
+def _sample_kuka_orientation_batch(
+    normalized_u_arr: np.ndarray,
+    parameters,
+    quaternions,
+    tangents=None,
+    *,
+    normalized_inputs: bool = False,
+) -> np.ndarray:
+    """Vectorized evaluation of a local KUKA quaternion curve at ``(M,)`` u values."""
+    u = np.asarray(normalized_u_arr, dtype=np.float64)
+    m = u.shape[0]
+    if m == 0:
+        return np.empty((0, 4), dtype=np.float64)
+    p_arr = np.asarray(parameters, dtype=np.float64)
+    q_raw = np.asarray(quaternions, dtype=np.float64)
+    q_arr = q_raw if normalized_inputs else normalize_quaternions_batch(q_raw)
+    n_p = p_arr.shape[0]
+    if n_p == 1:
+        return np.broadcast_to(q_arr[0:1], (m, 4)).copy()
+
+    right = np.searchsorted(p_arr, u, side="right")
+    left = np.clip(right - 1, 0, n_p - 2)
+    right = np.clip(right, 0, n_p - 1)
+    span = p_arr[right] - p_arr[left]
+    small = span <= 1e-12
+    local = np.where(small, 0.0, (u - p_arr[left]) / np.where(small, 1.0, span))
+    low_m = u <= p_arr[0]
+    high_m = u >= p_arr[-1]
+
+    if isinstance(tangents, _OrientationCubicSegments):
+        q_s, w1_a, w2_a, w3_a = tangents.arrays()
+        seg_idx = np.clip(left, 0, q_s.shape[0] - 1)
+        t = np.where(low_m, 0.0, np.where(high_m, 1.0, local))
+        om = 1.0 - t
+        t2 = t * t
+        t3 = t2 * t
+        b1 = (1.0 - om * om * om)[:, None]
+        b2 = ((3.0 - 2.0 * t) * t2)[:, None]
+        b3 = t3[:, None]
+        q_out = q_s[seg_idx]
+        v1 = b1 * w1_a[seg_idx]
+        if np.any(v1):
+            q_out = quaternion_multiply_batch(q_out, quaternion_from_rotation_vector_batch(v1))
+        v2 = b2 * w2_a[seg_idx]
+        if np.any(v2):
+            q_out = quaternion_multiply_batch(q_out, quaternion_from_rotation_vector_batch(v2))
+        v3 = b3 * w3_a[seg_idx]
+        if np.any(v3):
+            q_out = quaternion_multiply_batch(q_out, quaternion_from_rotation_vector_batch(v3))
+    elif tangents is None or len(tangents) == 0:
+        q_out = quaternion_slerp_normalized_batch(q_arr[left], q_arr[right], local)
+    else:
+        t_raw = np.asarray(tangents, dtype=np.float64)
+        t_arr = t_raw if normalized_inputs else normalize_quaternions_batch(t_raw)
+        endpoints = quaternion_slerp_normalized_batch(q_arr[left], q_arr[right], local)
+        controls = quaternion_slerp_normalized_batch(t_arr[left], t_arr[right], local)
+        q_out = quaternion_slerp_normalized_batch(endpoints, controls, 2.0 * local * (1.0 - local))
+
+    if np.any(low_m):
+        q_out = np.where(low_m[:, None], q_arr[0:1], q_out)
+    if np.any(high_m):
+        q_out = np.where(high_m[:, None], q_arr[-1:], q_out)
+    return q_out
 
 
 def _sample_kuka_orientation(
@@ -446,78 +531,70 @@ def _build_orientation_tangents(quaternions, parameters=None):
     """
     n = len(quaternions)
     if parameters is not None and len(parameters) == n and n >= 2:
-        aligned = [normalize_quaternion(quaternions[0])]
-        for raw_q in quaternions[1:]:
-            q = normalize_quaternion(raw_q)
-            prev = aligned[-1]
-            if (prev[0] * q[0] + prev[1] * q[1] + prev[2] * q[2] + prev[3] * q[3]) < 0.0:
-                q = (-q[0], -q[1], -q[2], -q[3])
-            aligned.append(q)
+        q_arr = normalize_quaternions_batch(np.asarray(quaternions, dtype=np.float64))
+        dots = (
+            q_arr[:-1, 0] * q_arr[1:, 0]
+            + q_arr[:-1, 1] * q_arr[1:, 1]
+            + q_arr[:-1, 2] * q_arr[1:, 2]
+            + q_arr[:-1, 3] * q_arr[1:, 3]
+        )
+        flips = np.cumsum(dots < 0.0) & 1
+        if np.any(flips):
+            q_arr = q_arr.copy()
+            q_arr[1:][flips != 0] *= -1.0
 
-        hs: list[float] = []
-        slopes: list[tuple[float, float, float]] = []
-        rel_qs = []
-        for idx in range(n - 1):
-            h = max(1e-12, float(parameters[idx + 1]) - float(parameters[idx]))
-            hs.append(h)
-            rel_q = quaternion_multiply(quaternion_inverse(aligned[idx]), aligned[idx + 1])
-            rel_qs.append(rel_q)
-            d_vec = rotation_vector_from_quaternion(rel_q)
-            inv_h = 1.0 / h
-            slopes.append((d_vec[0] * inv_h, d_vec[1] * inv_h, d_vec[2] * inv_h))
+        p_arr = np.asarray(parameters, dtype=np.float64)
+        hs_arr = np.maximum(1e-12, np.diff(p_arr))
+        q_inv_prev = q_arr[:-1].copy()
+        q_inv_prev[:, 1:] *= -1.0
+        rel_qs_arr = quaternion_multiply_batch(q_inv_prev, q_arr[1:])
+        d_vecs = rotation_vector_from_quaternion_batch(rel_qs_arr)
+        slopes_arr = d_vecs * (1.0 / hs_arr)[:, None]
 
-        vel: list[tuple[float, float, float]] = [(0.0, 0.0, 0.0)] * n
+        vel_arr = np.zeros((n, 3), dtype=np.float64)
         if n == 2:
-            vel[0] = slopes[0]
-            vel[1] = slopes[0]
+            vel_arr[0] = slopes_arr[0]
+            vel_arr[1] = slopes_arr[0]
         else:
-            vel[0] = tuple(
-                _pchip_endpoint_slope(hs[0], hs[1], slopes[0][c], slopes[1][c])
-                for c in range(3)
-            )
-            vel[-1] = tuple(
-                _pchip_endpoint_slope(hs[-1], hs[-2], slopes[-1][c], slopes[-2][c])
-                for c in range(3)
-            )
-            for idx in range(1, n - 1):
-                h_prev = hs[idx - 1]
-                h_next = hs[idx]
-                m_prev = slopes[idx - 1]
-                m_next = slopes[idx]
-                w_prev = 2.0 * h_next + h_prev
-                w_next = h_next + 2.0 * h_prev
-                v_node = [0.0, 0.0, 0.0]
-                for c in range(3):
-                    a_s = m_prev[c]
-                    b_s = m_next[c]
-                    if a_s * b_s > 0.0:
-                        v_node[c] = (w_prev + w_next) / (w_prev / a_s + w_next / b_s)
-                vel[idx] = (v_node[0], v_node[1], v_node[2])
+            h0, h1 = float(hs_arr[0]), float(hs_arr[1])
+            hn1, hn2 = float(hs_arr[-1]), float(hs_arr[-2])
+            for c_i in range(3):
+                vel_arr[0, c_i] = _pchip_endpoint_slope(h0, h1, float(slopes_arr[0, c_i]), float(slopes_arr[1, c_i]))
+                vel_arr[-1, c_i] = _pchip_endpoint_slope(hn1, hn2, float(slopes_arr[-1, c_i]), float(slopes_arr[-2, c_i]))
+            if n > 2:
+                hp = hs_arr[:-1, None]
+                hn = hs_arr[1:, None]
+                wp = 2.0 * hn + hp
+                wn = hn + 2.0 * hp
+                a_s = slopes_arr[:-1]
+                b_s = slopes_arr[1:]
+                same_s = (a_s * b_s) > 0.0
+                safe_a = np.where(same_s, a_s, 1.0)
+                safe_b = np.where(same_s, b_s, 1.0)
+                vel_arr[1:-1] = np.where(same_s, (wp + wn) / (wp / safe_a + wn / safe_b), 0.0)
 
-        q_starts = []
-        w1s = []
-        w2s = []
-        w3s = []
-        for idx in range(n - 1):
-            h = hs[idx]
-            h3 = h / 3.0
-            v0 = vel[idx]
-            v1 = vel[idx + 1]
-            w1 = (h3 * v0[0], h3 * v0[1], h3 * v0[2])
-            w3 = (h3 * v1[0], h3 * v1[1], h3 * v1[2])
-            q_mid = quaternion_multiply(
-                quaternion_from_rotation_vector((-w1[0], -w1[1], -w1[2])),
-                quaternion_multiply(
-                    rel_qs[idx],
-                    quaternion_from_rotation_vector((-w3[0], -w3[1], -w3[2])),
-                ),
-            )
-            w2 = rotation_vector_from_quaternion(q_mid)
-            q_starts.append(aligned[idx])
-            w1s.append(w1)
-            w2s.append(w2)
-            w3s.append(w3)
-        return _OrientationCubicSegments(q_starts, w1s, w2s, w3s)
+        h3 = (hs_arr / 3.0)[:, None]
+        w1_arr = h3 * vel_arr[:-1]
+        w3_arr = h3 * vel_arr[1:]
+        q_mid_arr = quaternion_multiply_batch(
+            quaternion_from_rotation_vector_batch(-w1_arr),
+            quaternion_multiply_batch(
+                rel_qs_arr,
+                quaternion_from_rotation_vector_batch(-w3_arr),
+            ),
+        )
+        w2_arr = rotation_vector_from_quaternion_batch(q_mid_arr)
+        segs = _OrientationCubicSegments(
+            [tuple(row) for row in q_arr[:-1].tolist()],
+            [tuple(row) for row in w1_arr.tolist()],
+            [tuple(row) for row in w2_arr.tolist()],
+            [tuple(row) for row in w3_arr.tolist()],
+        )
+        segs._q_arr = np.ascontiguousarray(q_arr[:-1])
+        segs._w1_arr = np.ascontiguousarray(w1_arr)
+        segs._w2_arr = np.ascontiguousarray(w2_arr)
+        segs._w3_arr = np.ascontiguousarray(w3_arr)
+        return segs
 
     if n < 3:
         return list(quaternions)
@@ -587,14 +664,17 @@ def _smooth_orientation_abc_series(
 
 
 def _orientation_refinement_parameters(parameters):
-    if not parameters:
+    if parameters is None or len(parameters) == 0:
         return None
-    refined = {float(value) for value in parameters}
-    for left, right in zip(parameters, parameters[1:]):
-        span = float(right) - float(left)
-        for fraction in (0.25, 0.5, 0.75):
-            refined.add(float(left) + span * fraction)
-    return sorted(refined)
+    p = np.asarray(parameters, dtype=np.float64)
+    if p.size < 2:
+        return p.tolist()
+    left = p[:-1]
+    span = np.diff(p)
+    combined = np.concatenate(
+        (p, left + span * 0.25, left + span * 0.5, left + span * 0.75)
+    )
+    return np.unique(combined).tolist()
 
 
 def _sample_source_e_profile(normalized_u: float, parameters, values) -> float:
@@ -623,16 +703,16 @@ def _build_arc_length_map(
     ctrl_xyzabc = _split_ctrl_components(ctrl)
     n_ctrl = len(ctrl)
 
-    normalized_parameters = {i / samples for i in range(samples + 1)}
-    if extra_normalized_parameters:
-        normalized_parameters.update(
-            max(0.0, min(1.0, float(value)))
-            for value in extra_normalized_parameters
+    base_norm = np.arange(samples + 1, dtype=np.float64) / float(samples)
+    if extra_normalized_parameters is not None and len(extra_normalized_parameters) > 0:
+        extra_arr = np.clip(
+            np.asarray(extra_normalized_parameters, dtype=np.float64), 0.0, 1.0
         )
+        norm_arr = np.unique(np.concatenate((base_norm, extra_arr)))
+    else:
+        norm_arr = base_norm
 
-    sorted_norm = sorted(normalized_parameters)
     if degree == 3 and n_ctrl >= 4:
-        norm_arr = np.asarray(sorted_norm, dtype=np.float64)
         u_arr = u_min + (u_max - u_min) * norm_arr
         u_arr[0] = u_min
         knots_arr = np.asarray(knots, dtype=np.float64)
@@ -648,6 +728,8 @@ def _build_arc_length_map(
         len_arr[0] = 0.0
         len_arr[1:] = np.cumsum(seg_dists)
         return u_arr.tolist(), len_arr.tolist(), float(len_arr[-1]), knots
+
+    sorted_norm = norm_arr.tolist()
 
     u_list: List[float] = []
     len_list: List[float] = []
@@ -684,7 +766,11 @@ def _arc_length_map_sample_count(control_point_count: int) -> int:
 
 
 def _quaternion_angle_deg(left, right) -> float:
-    dot = min(1.0, max(-1.0, abs(sum(a * b for a, b in zip(left, right)))))
+    w0, x0, y0, z0 = left
+    w1, x1, y1, z1 = right
+    dot = abs(sum((w0 * w1, x0 * x1, y0 * y1, z0 * z1)))
+    if dot > 1.0:
+        dot = 1.0
     return math.degrees(2.0 * math.acos(dot))
 
 
@@ -728,51 +814,56 @@ def _smoothed_pose_timing_increments(
     point.  The acceleration scale is derived from the curve's existing
     seventh-order ramp times, so no second UI motion model is introduced.
     """
-    distances = [max(0.0, float(value)) for value in distances_mm]
-    angles = [max(0.0, float(value)) for value in angles_deg]
-    if len(distances) != len(angles):
+    d_arr = np.maximum(0.0, np.asarray(distances_mm, dtype=np.float64))
+    a_arr = np.maximum(0.0, np.asarray(angles_deg, dtype=np.float64))
+    if d_arr.shape[0] != a_arr.shape[0]:
         raise ValueError("pose timing distances and angles must have equal lengths")
     if max_angular_speed_deg_s is None:
-        return distances
+        return d_arr.tolist()
+    n = d_arr.shape[0]
+    if n == 0:
+        return []
 
-    caps = []
-    for distance, angle in zip(distances, angles):
-        if distance <= 1e-12:
-            caps.append(float(target_velocity))
-            continue
-        equivalent = target_velocity * angle / max_angular_speed_deg_s
-        caps.append(
-            target_velocity * distance / math.hypot(distance, equivalent)
-        )
+    v_t = float(target_velocity)
+    w_max = float(max_angular_speed_deg_s)
+    pos_d = d_arr > 1e-12
+    equiv = (v_t * a_arr) / w_max
+    hypot_val = np.hypot(d_arr, equiv)
+    safe_h = np.where(pos_d & (hypot_val > 1e-18), hypot_val, 1.0)
+    caps_arr = np.where(pos_d, (v_t * d_arr) / safe_h, v_t)
 
-    if t_dec > 0.0:
-        deceleration = target_velocity / t_dec
-        for index in range(len(caps) - 2, -1, -1):
-            reachable = math.sqrt(
-                caps[index + 1] ** 2
-                + 2.0 * deceleration * distances[index]
-            )
-            caps[index] = min(caps[index], reachable)
-    if t_acc > 0.0:
-        acceleration = target_velocity / t_acc
-        for index in range(1, len(caps)):
-            reachable = math.sqrt(
-                caps[index - 1] ** 2
-                + 2.0 * acceleration * distances[index - 1]
-            )
-            caps[index] = min(caps[index], reachable)
+    if (t_dec > 0.0 or t_acc > 0.0) and n > 1 and float(np.min(caps_arr)) < v_t:
+        caps = caps_arr.tolist()
+        distances = d_arr.tolist()
+        if t_dec > 0.0:
+            two_dec = 2.0 * (v_t / float(t_dec))
+            c_next = caps[n - 1]
+            for index in range(n - 2, -1, -1):
+                c_curr = caps[index]
+                if c_next < c_curr:
+                    reachable = math.sqrt(c_next * c_next + two_dec * distances[index])
+                    if reachable < c_curr:
+                        c_curr = reachable
+                        caps[index] = reachable
+                c_next = c_curr
+        if t_acc > 0.0:
+            two_acc = 2.0 * (v_t / float(t_acc))
+            c_prev = caps[0]
+            for index in range(1, n):
+                c_curr = caps[index]
+                if c_prev < c_curr:
+                    reachable = math.sqrt(c_prev * c_prev + two_acc * distances[index - 1])
+                    if reachable < c_curr:
+                        c_curr = reachable
+                        caps[index] = reachable
+                c_prev = c_curr
+        caps_arr = np.asarray(caps, dtype=np.float64)
 
-    increments = []
-    for distance, angle, cap in zip(distances, angles, caps):
-        required_time = 0.0
-        if distance > 1e-12:
-            required_time = distance / max(cap, 1e-12)
-        if angle > 1e-12:
-            required_time = max(
-                required_time, angle / max_angular_speed_deg_s
-            )
-        increments.append(target_velocity * required_time)
-    return increments
+    req_t = np.where(pos_d, d_arr / np.maximum(caps_arr, 1e-12), 0.0)
+    pos_a = a_arr > 1e-12
+    if pos_a.any():
+        req_t = np.maximum(req_t, np.where(pos_a, a_arr / w_max, 0.0))
+    return (v_t * req_t).tolist()
 
 
 def _interpolate_mapped_value(
@@ -2149,27 +2240,27 @@ def _prepare_spline_corner_compensation(
             map_normals = np.broadcast_to(n0, (len(u_list), 3))
         timing_angles = None
     else:
-        map_qs = []
-        timing_angles = []
-        previous_q = None
-        for index, norm_u in enumerate(norm_u_arr.tolist()):
-            if orientation_parameters and sampling_orientation_quaternions:
-                current_q = _sample_kuka_orientation(
-                    norm_u,
-                    orientation_parameters,
-                    sampling_orientation_quaternions,
-                    sampling_orientation_tangents,
-                    normalized_inputs=True,
-                )
-            else:
-                current_q = quaternion_slerp(
-                    start_q, end_q, len_list[index] / total_length
-                )
-            map_qs.append(current_q)
-            if previous_q is not None:
-                timing_angles.append(_quaternion_angle_deg(previous_q, current_q))
-            previous_q = current_q
-        map_normals = quaternion_tool_normals(map_qs)
+        if (
+            orientation_parameters is not None
+            and len(orientation_parameters) > 0
+            and sampling_orientation_quaternions is not None
+            and len(sampling_orientation_quaternions) > 0
+        ):
+            qs_map = _sample_kuka_orientation_batch(
+                norm_u_arr,
+                orientation_parameters,
+                sampling_orientation_quaternions,
+                sampling_orientation_tangents,
+                normalized_inputs=True,
+            )
+        else:
+            sq_b = np.broadcast_to(np.asarray(start_q, dtype=np.float64), (len(u_list), 4))
+            eq_b = np.broadcast_to(np.asarray(end_q, dtype=np.float64), (len(u_list), 4))
+            qs_map = quaternion_slerp_normalized_batch(
+                sq_b, eq_b, len_arr / total_length
+            )
+        timing_angles = quaternion_angle_deg_batch(qs_map[:-1], qs_map[1:]).tolist()
+        map_normals = quaternion_tool_normals(qs_map)
 
     if source_e_profile is None:
         map_base_e = start_e + float(delta_e) * (len_arr / float(total_length))
@@ -2492,21 +2583,13 @@ def sample_global_curve_columns(
             bb = np.full(count, cb, dtype=np.float64)
             cc = np.full(count, cc_val, dtype=np.float64)
         else:
-            aa = np.empty(count, dtype=np.float64)
-            bb = np.empty(count, dtype=np.float64)
-            cc = np.empty(count, dtype=np.float64)
-            seg_idx_list = seg_idx.tolist()
-            local_list = local.tolist()
-            for idx_i in range(count):
-                s_i = seg_idx_list[idx_i]
-                q = quaternion_slerp_normalized(
-                    point_qs[s_i], point_qs[s_i + 1], local_list[idx_i]
-                )
-                pa, pb, pc = quaternion_to_kuka_abc(q, near_deg=previous_abc)
-                previous_abc = (pa, pb, pc)
-                aa[idx_i] = pa
-                bb[idx_i] = pb
-                cc[idx_i] = pc
+            pqs_arr = np.asarray(point_qs, dtype=np.float64)
+            q_sampled = quaternion_slerp_normalized_batch(
+                pqs_arr[seg_idx], pqs_arr[seg_idx + 1], local
+            )
+            aa, bb, cc = quaternion_to_kuka_abc_batch(
+                q_sampled, near_deg=previous_abc, sequential_unwrap=True
+            )
 
         start_e = curve.e_val - curve.delta_e
         if e_profile is None:
@@ -2582,16 +2665,12 @@ def sample_global_curve_columns(
             )
             end_q = kuka_abc_to_quaternion(end_pos.a, end_pos.b, end_pos.c)
             previous_abc = (curve.start_pos.a, curve.start_pos.b, curve.start_pos.c)
-            aa = np.empty(count, dtype=np.float64)
-            bb = np.empty(count, dtype=np.float64)
-            cc = np.empty(count, dtype=np.float64)
-            for idx_i, ratio in enumerate(s_norm.tolist()):
-                q = quaternion_slerp(start_q, end_q, ratio)
-                pa, pb, pc = quaternion_to_kuka_abc(q, near_deg=previous_abc)
-                previous_abc = (pa, pb, pc)
-                aa[idx_i] = pa
-                bb[idx_i] = pb
-                cc[idx_i] = pc
+            sq_arr = np.broadcast_to(np.asarray(start_q, dtype=np.float64), (count, 4))
+            eq_arr = np.broadcast_to(np.asarray(end_q, dtype=np.float64), (count, 4))
+            q_sampled = quaternion_slerp_normalized_batch(sq_arr, eq_arr, s_norm)
+            aa, bb, cc = quaternion_to_kuka_abc_batch(
+                q_sampled, near_deg=previous_abc, sequential_unwrap=True
+            )
 
         start_e = curve.e_val - curve.delta_e
         curr_s = s_norm * total_length
@@ -2629,21 +2708,29 @@ def sample_global_curve_columns(
 
     orientation_parameters = curve.orientation_parameters
     orientation_quaternions = curve.orientation_quaternions
-    orientation_tangents = (
-        _build_orientation_tangents(orientation_quaternions, orientation_parameters)
-        if orientation_parameters and orientation_quaternions
+    has_orientation_curve = bool(orientation_parameters and orientation_quaternions)
+    orientation_parameters_arr = (
+        np.asarray(orientation_parameters, dtype=np.float64)
+        if has_orientation_curve
         else None
     )
     sampling_orientation_quaternions = (
-        [normalize_quaternion(value) for value in orientation_quaternions]
-        if orientation_parameters and orientation_quaternions
+        normalize_quaternions_batch(np.asarray(orientation_quaternions, dtype=np.float64))
+        if has_orientation_curve
+        else None
+    )
+    orientation_tangents = (
+        _build_orientation_tangents(
+            sampling_orientation_quaternions, orientation_parameters_arr
+        )
+        if has_orientation_curve
         else None
     )
     sampling_orientation_tangents = (
         orientation_tangents
         if isinstance(orientation_tangents, _OrientationCubicSegments)
         else (
-            [normalize_quaternion(value) for value in orientation_tangents]
+            normalize_quaternions_batch(np.asarray(orientation_tangents, dtype=np.float64))
             if orientation_tangents
             else None
         )
@@ -2698,7 +2785,7 @@ def sample_global_curve_columns(
             extra_normalized_parameters=_orientation_refinement_parameters(
                 curve.orientation_parameters
             ),
-            orientation_parameters=orientation_parameters,
+            orientation_parameters=orientation_parameters_arr,
             sampling_orientation_quaternions=sampling_orientation_quaternions,
             sampling_orientation_tangents=sampling_orientation_tangents,
             constant_orientation=constant_orientation,
@@ -2729,26 +2816,26 @@ def sample_global_curve_columns(
             timing_len_arr = len_arr
             total_timing_length = total_length
         else:
-            timing_distances = []
-            timing_angles = []
-            previous_q = None
-            for index, u_value in enumerate(u_list):
-                normalized_u = (u_value - u_min) / u_span if u_span > 1e-12 else 0.0
-                normalized_s = len_list[index] / total_length
-                if orientation_parameters and orientation_quaternions:
-                    current_q = _sample_kuka_orientation(
-                        normalized_u,
-                        orientation_parameters,
-                        sampling_orientation_quaternions,
-                        sampling_orientation_tangents,
-                        normalized_inputs=True,
-                    )
-                else:
-                    current_q = quaternion_slerp(start_q, end_q, normalized_s)
-                if previous_q is not None:
-                    timing_distances.append(len_list[index] - len_list[index - 1])
-                    timing_angles.append(_quaternion_angle_deg(previous_q, current_q))
-                previous_q = current_q
+            norm_u_map = (
+                (u_arr - u_min) / u_span
+                if u_span > 1e-12
+                else np.zeros_like(u_arr)
+            )
+            if has_orientation_curve:
+                qs_map = _sample_kuka_orientation_batch(
+                    norm_u_map,
+                    orientation_parameters_arr,
+                    sampling_orientation_quaternions,
+                    sampling_orientation_tangents,
+                    normalized_inputs=True,
+                )
+            else:
+                norm_s_map = len_arr / total_length
+                sq_b = np.broadcast_to(np.asarray(start_q, dtype=np.float64), (len(u_arr), 4))
+                eq_b = np.broadcast_to(np.asarray(end_q, dtype=np.float64), (len(u_arr), 4))
+                qs_map = quaternion_slerp_normalized_batch(sq_b, eq_b, norm_s_map)
+            timing_distances = np.diff(len_arr)
+            timing_angles = quaternion_angle_deg_batch(qs_map[:-1], qs_map[1:])
 
             timing_increments = _smoothed_pose_timing_increments(
                 timing_distances,
@@ -2844,37 +2931,27 @@ def sample_global_curve_columns(
         aa = np.full(count, fixed_a, dtype=np.float64)
         bb = np.full(count, fixed_b, dtype=np.float64)
         cc = np.full(count, fixed_c, dtype=np.float64)
-    elif orientation_parameters and orientation_quaternions:
+    elif has_orientation_curve:
         previous_abc = (fixed_a, fixed_b, fixed_c)
-        aa = np.empty(count, dtype=np.float64)
-        bb = np.empty(count, dtype=np.float64)
-        cc = np.empty(count, dtype=np.float64)
-        for idx_i, nu in enumerate(normalized_u_arr.tolist()):
-            q = _sample_kuka_orientation(
-                nu,
-                orientation_parameters,
-                sampling_orientation_quaternions,
-                sampling_orientation_tangents,
-                normalized_inputs=True,
-            )
-            pa, pb, pc = quaternion_to_kuka_abc(q, near_deg=previous_abc)
-            previous_abc = (pa, pb, pc)
-            aa[idx_i] = pa
-            bb[idx_i] = pb
-            cc[idx_i] = pc
+        q_sampled = _sample_kuka_orientation_batch(
+            normalized_u_arr,
+            orientation_parameters_arr,
+            sampling_orientation_quaternions,
+            sampling_orientation_tangents,
+            normalized_inputs=True,
+        )
+        aa, bb, cc = quaternion_to_kuka_abc_batch(
+            q_sampled, near_deg=previous_abc, sequential_unwrap=True
+        )
         aa, bb, cc = _smooth_orientation_abc_series(aa, bb, cc, dt)
     else:
         previous_abc = (fixed_a, fixed_b, fixed_c)
-        aa = np.empty(count, dtype=np.float64)
-        bb = np.empty(count, dtype=np.float64)
-        cc = np.empty(count, dtype=np.float64)
-        for idx_i, sr in enumerate((curr_s / total_length).tolist()):
-            q = quaternion_slerp(start_q, end_q, sr)
-            pa, pb, pc = quaternion_to_kuka_abc(q, near_deg=previous_abc)
-            previous_abc = (pa, pb, pc)
-            aa[idx_i] = pa
-            bb[idx_i] = pb
-            cc[idx_i] = pc
+        sq_b = np.broadcast_to(np.asarray(start_q, dtype=np.float64), (count, 4))
+        eq_b = np.broadcast_to(np.asarray(end_q, dtype=np.float64), (count, 4))
+        q_sampled = quaternion_slerp_normalized_batch(sq_b, eq_b, curr_s / total_length)
+        aa, bb, cc = quaternion_to_kuka_abc_batch(
+            q_sampled, near_deg=previous_abc, sequential_unwrap=True
+        )
     if profile is not None:
         profile["sample_pose_s"] += time.perf_counter() - t_pose0
 

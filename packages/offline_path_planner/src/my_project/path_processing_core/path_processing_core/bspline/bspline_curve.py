@@ -202,8 +202,10 @@ def curve_approximation(D, N, H, k, param, knot, profile=None):
 
     n_unknown = H - 2
     n_rows = max(0, N - 2)
-    A = np.zeros((n_rows, n_unknown), dtype=float)
-    B = np.zeros((n_rows, n_dim), dtype=float)
+    basis_mat = None
+    ctrl_cols = None
+    inner_mask = None
+    B_work = None
 
     t_basis0 = time.perf_counter()
     if n_rows > 0 and n_unknown > 0:
@@ -250,14 +252,27 @@ def curve_approximation(D, N, H, k, param, knot, profile=None):
 
         t_fill0 = time.perf_counter()
         inner_mask = (ctrl_cols > 0) & (ctrl_cols < H - 1)
-        row_has_inner = np.any(inner_mask, axis=1)
-        if np.any(row_has_inner):
-            B[row_has_inner] = B_work[row_has_inner]
-        r_idx = np.broadcast_to(
-            np.arange(n_rows, dtype=np.intp)[:, None], ctrl_cols.shape
-        )[inner_mask]
-        c_idx = (ctrl_cols - 1)[inner_mask]
-        A[r_idx, c_idx] = basis_mat[inner_mask]
+        band_width = min(k, max(0, n_unknown - 1))
+        M_band = np.zeros((band_width + 1, n_unknown), dtype=float)
+        Q_all = np.zeros((n_unknown, n_dim), dtype=float)
+        cols_u = ctrl_cols - 1
+        # Sparse banded accumulation avoids allocating an O(N * H) dense zero matrix.
+        for local_idx in range(k + 1):
+            m_loc = inner_mask[:, local_idx]
+            if np.any(m_loc):
+                c_loc = cols_u[m_loc, local_idx]
+                w_loc = basis_mat[m_loc, local_idx]
+                b_loc = B_work[m_loc]
+                for dim_i in range(n_dim):
+                    Q_all[:, dim_i] += np.bincount(
+                        c_loc, weights=w_loc * b_loc[:, dim_i], minlength=n_unknown
+                    )
+        for d in range(band_width + 1):
+            ml = inner_mask[:, :k + 1 - d] & inner_mask[:, d:]
+            if np.any(ml):
+                cl = cols_u[:, :k + 1 - d][ml]
+                prod = (basis_mat[:, d:] * basis_mat[:, :k + 1 - d])[ml]
+                M_band[d] += np.bincount(cl, weights=prod, minlength=n_unknown)
         t_row_fill_acc = time.perf_counter() - t_fill0
 
         if profile is not None:
@@ -268,23 +283,11 @@ def curve_approximation(D, N, H, k, param, knot, profile=None):
             profile["lsq_normal_mat_s"] += t_row_fill_acc
 
         t_solve0 = time.perf_counter()
-        band_width = min(k, max(0, n_unknown - 1))
-        M_band = np.zeros((band_width + 1, n_unknown), dtype=float)
-        Q_all = A.transpose() @ B
-        # Row-major ``np.add.at`` per band offset matches the legacy
-        # per-row accumulation order bit-for-bit without scanning zeros.
-        cols_u = ctrl_cols - 1
-        for d in range(band_width + 1):
-            ml = inner_mask[:, :k + 1 - d] & inner_mask[:, d:]
-            if np.any(ml):
-                cl = cols_u[:, :k + 1 - d][ml]
-                prod = (basis_mat[:, d:] * basis_mat[:, :k + 1 - d])[ml]
-                np.add.at(M_band[d], cl, prod)
     else:
         t_solve0 = time.perf_counter()
         band_width = min(k, max(0, n_unknown - 1))
         M_band = np.zeros((band_width + 1, n_unknown), dtype=float)
-        Q_all = A.transpose() @ B
+        Q_all = np.zeros((n_unknown, n_dim), dtype=float)
 
     solved = False
     try:
@@ -324,6 +327,17 @@ def curve_approximation(D, N, H, k, param, knot, profile=None):
 
     if not solved:
         try:
+            A = np.zeros((n_rows, n_unknown), dtype=float)
+            B = np.zeros((n_rows, n_dim), dtype=float)
+            if basis_mat is not None and inner_mask is not None and B_work is not None:
+                row_has_inner = np.any(inner_mask, axis=1)
+                if np.any(row_has_inner):
+                    B[row_has_inner] = B_work[row_has_inner]
+                r_idx = np.broadcast_to(
+                    np.arange(n_rows, dtype=np.intp)[:, None], ctrl_cols.shape
+                )[inner_mask]
+                c_idx = (ctrl_cols - 1)[inner_mask]
+                A[r_idx, c_idx] = basis_mat[inner_mask]
             reg_lambda = 1e-6
             if reg_lambda > 0.0 and n_unknown > 0:
                 sqrt_reg = np.sqrt(reg_lambda)

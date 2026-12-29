@@ -24,8 +24,11 @@ from .types import (
 )
 from .kuka_orientation import (
     kuka_abc_to_quaternion,
+    kuka_abc_to_quaternion_batch,
     quaternion_slerp,
+    quaternion_slerp_normalized_batch,
     quaternion_to_kuka_abc,
+    quaternion_to_kuka_abc_batch,
 )
 
 
@@ -49,6 +52,8 @@ def _distance_xyz(p1: Position, p2: Position) -> float:
 
 
 def _interpolate_kuka_abc(p1: Position, p2: Position, ratio: float) -> tuple[float, float, float]:
+    if p1.a == p2.a and p1.b == p2.b and p1.c == p2.c:
+        return p1.a, p1.b, p1.c
     q = quaternion_slerp(
         kuka_abc_to_quaternion(p1.a, p1.b, p1.c),
         kuka_abc_to_quaternion(p2.a, p2.b, p2.c),
@@ -241,51 +246,94 @@ def _subdivide_points(points: List[Position]) -> List[Position]:
 
     在每两个相邻点之间插入它们的中点（线性插值）。
     """
-    if len(points) < 2:
+    n_pts = len(points)
+    if n_pts < 2:
         return points
 
-    new_points = []
-    for i in range(len(points) - 1):
+    a_arr = np.fromiter((p.a for p in points), dtype=np.float64, count=n_pts)
+    b_arr = np.fromiter((p.b for p in points), dtype=np.float64, count=n_pts)
+    c_arr = np.fromiter((p.c for p in points), dtype=np.float64, count=n_pts)
+    changed = (a_arr[:-1] != a_arr[1:]) | (b_arr[:-1] != b_arr[1:]) | (c_arr[:-1] != c_arr[1:])
+    mid_a = a_arr[:-1].copy()
+    mid_b = b_arr[:-1].copy()
+    mid_c = c_arr[:-1].copy()
+    if changed.any():
+        idx = np.flatnonzero(changed)
+        q0 = kuka_abc_to_quaternion_batch(a_arr[idx], b_arr[idx], c_arr[idx])
+        q1 = kuka_abc_to_quaternion_batch(a_arr[idx + 1], b_arr[idx + 1], c_arr[idx + 1])
+        qm = quaternion_slerp_normalized_batch(q0, q1, 0.5)
+        ma, mb, mc = quaternion_to_kuka_abc_batch(
+            qm, near_a_arr=a_arr[idx], near_c_arr=c_arr[idx], sequential_unwrap=False
+        )
+        mid_a[idx] = ma
+        mid_b[idx] = mb
+        mid_c[idx] = mc
+
+    ma_list = mid_a.tolist()
+    mb_list = mid_b.tolist()
+    mc_list = mid_c.tolist()
+    new_points: List[Position] = [points[0]] * (2 * n_pts - 1)
+    for i in range(n_pts - 1):
         p1 = points[i]
         p2 = points[i + 1]
-
-        new_points.append(p1)
-
-        # 计算中点
-        a, b, c = _interpolate_kuka_abc(p1, p2, 0.5)
-        mid_pt = Position(
+        new_points[2 * i] = p1
+        new_points[2 * i + 1] = Position(
             x=(p1.x + p2.x) * 0.5,
             y=(p1.y + p2.y) * 0.5,
             z=(p1.z + p2.z) * 0.5,
-            a=a,
-            b=b,
-            c=c
+            a=ma_list[i],
+            b=mb_list[i],
+            c=mc_list[i],
         )
-        new_points.append(mid_pt)
-
-    new_points.append(points[-1])
+    new_points[-1] = points[-1]
     return new_points
 
 
 def _subdivide_samples(samples: List[_FitSample]) -> List[_FitSample]:
-    if len(samples) < 2:
+    n_pts = len(samples)
+    if n_pts < 2:
         return samples
-    densified: List[_FitSample] = []
-    for first, second in zip(samples, samples[1:]):
-        densified.append(first)
-        a, b, c = _interpolate_kuka_abc(first.position, second.position, 0.5)
-        densified.append(_FitSample(
+    a_arr = np.fromiter((s.position.a for s in samples), dtype=np.float64, count=n_pts)
+    b_arr = np.fromiter((s.position.b for s in samples), dtype=np.float64, count=n_pts)
+    c_arr = np.fromiter((s.position.c for s in samples), dtype=np.float64, count=n_pts)
+    changed = (a_arr[:-1] != a_arr[1:]) | (b_arr[:-1] != b_arr[1:]) | (c_arr[:-1] != c_arr[1:])
+    mid_a = a_arr[:-1].copy()
+    mid_b = b_arr[:-1].copy()
+    mid_c = c_arr[:-1].copy()
+    if changed.any():
+        idx = np.flatnonzero(changed)
+        q0 = kuka_abc_to_quaternion_batch(a_arr[idx], b_arr[idx], c_arr[idx])
+        q1 = kuka_abc_to_quaternion_batch(a_arr[idx + 1], b_arr[idx + 1], c_arr[idx + 1])
+        qm = quaternion_slerp_normalized_batch(q0, q1, 0.5)
+        ma, mb, mc = quaternion_to_kuka_abc_batch(
+            qm, near_a_arr=a_arr[idx], near_c_arr=c_arr[idx], sequential_unwrap=False
+        )
+        mid_a[idx] = ma
+        mid_b[idx] = mb
+        mid_c[idx] = mc
+
+    ma_list = mid_a.tolist()
+    mb_list = mid_b.tolist()
+    mc_list = mid_c.tolist()
+    densified: List[_FitSample] = [samples[0]] * (2 * n_pts - 1)
+    for i in range(n_pts - 1):
+        first = samples[i]
+        second = samples[i + 1]
+        p1 = first.position
+        p2 = second.position
+        densified[2 * i] = first
+        densified[2 * i + 1] = _FitSample(
             Position(
-                (first.position.x + second.position.x) * 0.5,
-                (first.position.y + second.position.y) * 0.5,
-                (first.position.z + second.position.z) * 0.5,
-                a,
-                b,
-                c,
+                (p1.x + p2.x) * 0.5,
+                (p1.y + p2.y) * 0.5,
+                (p1.z + p2.z) * 0.5,
+                ma_list[i],
+                mb_list[i],
+                mc_list[i],
             ),
             (first.absolute_e + second.absolute_e) * 0.5,
-        ))
-    densified.append(samples[-1])
+        )
+    densified[-1] = samples[-1]
     return densified
 
 
@@ -477,13 +525,33 @@ def _build_kuka_orientation_samples(
     preserves the supplied normal field while sharing position's parameter u
     and downstream seventh-order time law.
     """
-
-    quaternions = [kuka_abc_to_quaternion(point.a, point.b, point.c) for point in points]
-    for index in range(1, len(quaternions)):
-        if sum(a * b for a, b in zip(quaternions[index - 1], quaternions[index])) < 0.0:
-            quaternions[index] = tuple(-value for value in quaternions[index])
-    if all(abs(sum(a * b for a, b in zip(quaternions[0], q))) > 1.0 - 1e-10 for q in quaternions[1:]):
+    n_pts = len(points)
+    if n_pts == 0:
         return None
+    a_arr = np.fromiter((p.a for p in points), dtype=np.float64, count=n_pts)
+    b_arr = np.fromiter((p.b for p in points), dtype=np.float64, count=n_pts)
+    c_arr = np.fromiter((p.c for p in points), dtype=np.float64, count=n_pts)
+    q_arr = kuka_abc_to_quaternion_batch(a_arr, b_arr, c_arr)
+    if n_pts > 1:
+        dots_adj = (
+            q_arr[:-1, 0] * q_arr[1:, 0]
+            + q_arr[:-1, 1] * q_arr[1:, 1]
+            + q_arr[:-1, 2] * q_arr[1:, 2]
+            + q_arr[:-1, 3] * q_arr[1:, 3]
+        )
+        flips = np.cumsum(dots_adj < 0.0) & 1
+        if flips.any():
+            q_arr = q_arr.copy()
+            q_arr[1:][flips != 0] *= -1.0
+        dots_0 = np.abs(
+            q_arr[0, 0] * q_arr[1:, 0]
+            + q_arr[0, 1] * q_arr[1:, 1]
+            + q_arr[0, 2] * q_arr[1:, 2]
+            + q_arr[0, 3] * q_arr[1:, 3]
+        )
+        if bool(np.all(dots_0 > 1.0 - 1e-10)):
+            return None
+    quaternions = [tuple(row) for row in q_arr.tolist()]
     return [float(value) for value in param], quaternions
 
 
@@ -667,6 +735,45 @@ def _eval_bspline_xyz_batch(
 
     ctrl_idx = span[:, None] - degree + np.arange(degree + 1, dtype=np.int64)[None, :]
     return np.einsum("ij,ijk->ik", basis, ctrl_xyz[ctrl_idx])
+
+
+def _project_point_onto_polyline_window_precomp(
+    px: float,
+    py: float,
+    pz: float,
+    fit_x: np.ndarray,
+    fit_y: np.ndarray,
+    fit_z: np.ndarray,
+    ab_x: np.ndarray,
+    ab_y: np.ndarray,
+    ab_z: np.ndarray,
+    inv_ab2: np.ndarray,
+    fit_s: np.ndarray,
+    fit_ds: np.ndarray,
+    idx_lo: int,
+    idx_hi: int,
+) -> float:
+    """Fast continuous projection onto precomputed polyline segments ``[idx_lo, idx_hi]``."""
+    if idx_hi <= idx_lo:
+        return float(fit_s[idx_lo])
+    ax = fit_x[idx_lo:idx_hi]
+    ay = fit_y[idx_lo:idx_hi]
+    az = fit_z[idx_lo:idx_hi]
+    bx = ab_x[idx_lo:idx_hi]
+    by = ab_y[idx_lo:idx_hi]
+    bz = ab_z[idx_lo:idx_hi]
+    apx = px - ax
+    apy = py - ay
+    apz = pz - az
+    t = (apx * bx + apy * by + apz * bz) * inv_ab2[idx_lo:idx_hi]
+    np.clip(t, 0.0, 1.0, out=t)
+    dx = t * bx - apx
+    dy = t * by - apy
+    dz = t * bz - apz
+    d2 = dx * dx + dy * dy + dz * dz
+    best = int(np.argmin(d2))
+    seg_idx = idx_lo + best
+    return float(fit_s[seg_idx] + float(t[best]) * fit_ds[seg_idx])
 
 
 def _project_point_onto_polyline_window(
@@ -877,6 +984,17 @@ def _project_source_e_breakpoints_by_edge(
     max_anchor_dev = float(np.max(anchor_devs)) if anchor_devs.size > 0 else 0.0
 
     # Monotonic continuous spatial anchors for each geometry skeleton vertex.
+    fit_x = np.ascontiguousarray(fit_xyz[:, 0])
+    fit_y = np.ascontiguousarray(fit_xyz[:, 1])
+    fit_z = np.ascontiguousarray(fit_xyz[:, 2])
+    ab_x = np.diff(fit_x)
+    ab_y = np.diff(fit_y)
+    ab_z = np.diff(fit_z)
+    ab2 = ab_x * ab_x + ab_y * ab_y + ab_z * ab_z
+    safe_ab2 = ab2 > 1e-18
+    inv_ab2 = np.where(safe_ab2, 1.0 / np.where(safe_ab2, ab2, 1.0), 0.0)
+    fit_ds = np.diff(fit_s)
+
     n_geom = len(geom_indices)
     s_anchors = np.empty(n_geom, dtype=np.float64)
     s_anchors[0] = 0.0
@@ -891,8 +1009,11 @@ def _project_source_e_breakpoints_by_edge(
         if win_hi <= win_lo:
             win_lo = max(0, a_curr - 1)
             win_hi = min(n_grid_last, a_curr + 1)
-        s_val = _project_point_onto_polyline_window(
-            geom_xyz[g], fit_xyz, fit_s, win_lo, win_hi
+        gp = geom_xyz[g]
+        s_val = _project_point_onto_polyline_window_precomp(
+            float(gp[0]), float(gp[1]), float(gp[2]),
+            fit_x, fit_y, fit_z, ab_x, ab_y, ab_z, inv_ab2, fit_s, fit_ds,
+            win_lo, win_hi,
         )
         s_anchors[g] = min(total_fit_len, max(float(s_anchors[g - 1]), s_val))
 
@@ -945,8 +1066,11 @@ def _project_source_e_breakpoints_by_edge(
         prev_k = idx0
         prev_interval_s = max(prev_s, s_lo)
         for k in kept_indices[1:-1]:
-            s_proj = _project_point_onto_polyline_window(
-                src_xyz[k], fit_xyz, fit_s, grid_lo, grid_hi
+            kp = src_xyz[k]
+            s_proj = _project_point_onto_polyline_window_precomp(
+                float(kp[0]), float(kp[1]), float(kp[2]),
+                fit_x, fit_y, fit_z, ab_x, ab_y, ab_z, inv_ab2, fit_s, fit_ds,
+                grid_lo, grid_hi,
             )
             s_proj = min(s_hi, max(prev_s, s_proj))
             src_int_len = float(src_cum_s[k] - src_cum_s[prev_k])
@@ -1155,13 +1279,12 @@ class GlobalSplinePlanner:
             if calc_n_ctrl <= degree:
                 return None
 
-            # 4. 准备 BSpline 库所需的数据格式 [[x...], [y...], ...]
+            # 4. 准备 BSpline 库所需的数据格式 (3, N) float64 数组（零拷贝传参）
             t_p0 = time.perf_counter()
-            D = [
-                [p.x for p in fit_points],
-                [p.y for p in fit_points],
-                [p.z for p in fit_points],
-            ]
+            D = np.empty((3, n_points), dtype=np.float64)
+            D[0] = np.fromiter((p.x for p in fit_points), dtype=np.float64, count=n_points)
+            D[1] = np.fromiter((p.y for p in fit_points), dtype=np.float64, count=n_points)
+            D[2] = np.fromiter((p.z for p in fit_points), dtype=np.float64, count=n_points)
             D_N = n_points
             profile["fit_prepare_data_s"] += time.perf_counter() - t_p0
 
@@ -1212,11 +1335,10 @@ class GlobalSplinePlanner:
                     calc_n_ctrl = _calc_ctrl_count(n_points, degree)
                     if calc_n_ctrl <= degree:
                         return None
-                    D = [
-                        [p.x for p in fit_points],
-                        [p.y for p in fit_points],
-                        [p.z for p in fit_points],
-                    ]
+                    D = np.empty((3, n_points), dtype=np.float64)
+                    D[0] = np.fromiter((p.x for p in fit_points), dtype=np.float64, count=n_points)
+                    D[1] = np.fromiter((p.y for p in fit_points), dtype=np.float64, count=n_points)
+                    D[2] = np.fromiter((p.z for p in fit_points), dtype=np.float64, count=n_points)
                     D_N = n_points
                     param = ps.centripetal(D_N, D)
                 profile["fit_density_s"] += time.perf_counter() - t_rebal

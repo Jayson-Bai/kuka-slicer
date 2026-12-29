@@ -20,37 +20,40 @@ def chord_length(n, P):
     :param P: data points
     :return: parameters
     """
-    parameters = np.zeros((1, n))
-    for i in range(1, n):
-        dis = 0
-        for j in range(len(P)):
-            dis = dis + (P[j][i] - P[j][i - 1])**2
-        dis = np.sqrt(dis)
-        parameters[0][i] = parameters[0][i - 1] + dis
-    for i in range(1, n):
-        parameters[0][i] = parameters[0][i] / parameters[0][n - 1]
-    return parameters[0]
+    if n <= 0:
+        return np.zeros(0, dtype=np.float64)
+    if n == 1:
+        return np.zeros(1, dtype=np.float64)
+    arr = np.asarray(P, dtype=np.float64)
+    diffs = np.diff(arr[:, :n], axis=1)
+    seg = np.sqrt(np.sum(diffs * diffs, axis=0))
+    parameters = np.empty(n, dtype=np.float64)
+    parameters[0] = 0.0
+    np.cumsum(seg, out=parameters[1:])
+    parameters[1:] /= parameters[-1]
+    return parameters
 
 
 def centripetal(n, P):
     """
     Calculate parameters using the centripetal method.
 
-    :param n: the number of data points
+    :param n: the number of the data points
     :param P: data points
     :return: parameters
     """
-    a = 0.5
-    parameters = np.zeros((1, n))
-    for i in range(1, n):
-        dis = 0
-        for j in range(len(P)):
-            dis = dis + (P[j][i] - P[j][i - 1])**2
-        dis = np.sqrt(dis)
-        parameters[0][i] = parameters[0][i - 1] + np.power(dis, a)
-    for i in range(1, n):
-        parameters[0][i] = parameters[0][i] / parameters[0][n - 1]
-    return parameters[0]
+    if n <= 0:
+        return np.zeros(0, dtype=np.float64)
+    if n == 1:
+        return np.zeros(1, dtype=np.float64)
+    arr = np.asarray(P, dtype=np.float64)
+    diffs = np.diff(arr[:, :n], axis=1)
+    seg = np.power(np.sqrt(np.sum(diffs * diffs, axis=0)), 0.5)
+    parameters = np.empty(n, dtype=np.float64)
+    parameters[0] = 0.0
+    np.cumsum(seg, out=parameters[1:])
+    parameters[1:] /= parameters[-1]
+    return parameters
 
 
 def knot_vector(param, k, N):
