@@ -37,11 +37,36 @@ path in the part coordinate frame (before build-plate XY translation) using:
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import math
 from typing import Mapping, Sequence
 
 import numpy as np
+
+
+class FiberCapacityShortfallError(ValueError):
+    """Structured fail-closed exception raised when underlying fiber volume exceeds resin capacity."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        layer_index: int,
+        unallocated_mm3: float,
+        events: list[dict[str, object]],
+        exclusive_shortfall_mm3: float = 0.0,
+        shared_unallocated_mm3: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.layer_index = int(layer_index)
+        self.exclusive_shortfall_mm3 = float(exclusive_shortfall_mm3)
+        self.shared_unallocated_mm3 = (
+            float(unallocated_mm3) if shared_unallocated_mm3 is None else float(shared_unallocated_mm3)
+        )
+        self.unallocated_mm3 = float(unallocated_mm3)
+        self.total_shortfall_mm3 = float(self.exclusive_shortfall_mm3 + self.shared_unallocated_mm3)
+        self.events = list(events)
 
 from ..external_npz import ExternalSourceJob
 from ..surface_mapper.orientation import kuka_abc_for_surface
@@ -179,6 +204,180 @@ class _SegmentTable:
     seg_arc_end: np.ndarray  # (M,)
     bbox_min_xy: np.ndarray  # (M, 2)
     bbox_max_xy: np.ndarray  # (M, 2)
+
+
+def _canonicalize_monotone_chain_symmetric(
+    work: np.ndarray,
+    a_idx: int,
+    b_idx: int,
+    *,
+    collinear_tol_mm: float,
+    coord_scale: float,
+    mach_eps: float,
+) -> list[int]:
+    """Validate a candidate co-directional sub-chain ``[a_idx .. b_idx]`` symmetrically.
+
+    Returns interior+end vertex indices to retain (excluding ``a_idx``, including ``b_idx``):
+    - If chord is degenerate or interior projections are not strictly monotone in ``(0, 1)``,
+      conservatively retains all original vertices of the sub-chain.
+    - If max 3-D perpendicular distance is within tolerance, collapses the sub-chain to
+      ``[b_idx]``.
+    - If projections are strictly monotone and only perpendicular distance exceeds tolerance,
+      splits symmetrically at the maximum-deviation interior vertex (with traversal-order-
+      independent geometric coordinate tie-breaking) and validates both halves iteratively.
+    """
+
+    kept: list[int] = []
+    stack: list[tuple[int, int]] = [(a_idx, b_idx)]
+    while stack:
+        lo, hi = stack.pop()
+        if hi - lo <= 1:
+            kept.append(hi)
+            continue
+        chord = work[hi] - work[lo]
+        chord_len2 = float(np.dot(chord, chord))
+        if chord_len2 <= _LENGTH_EPSILON_MM * _LENGTH_EPSILON_MM:
+            kept.extend(range(lo + 1, hi + 1))
+            continue
+        chord_len = math.sqrt(chord_len2)
+        interior = work[lo + 1 : hi] - work[lo]
+        proj_t = (interior @ chord) / chord_len2
+        if (
+            float(proj_t[0]) <= 0.0
+            or float(proj_t[-1]) >= 1.0
+            or (len(proj_t) > 1 and bool(np.any(np.diff(proj_t) <= 0.0)))
+        ):
+            kept.extend(range(lo + 1, hi + 1))
+            continue
+
+        # Cross-product perpendicular distance ||(p - a) x (b - a)|| / ||b - a|| is
+        # algebraically invariant under endpoint reversal (a <-> b).
+        perps = np.linalg.norm(np.cross(interior, chord[None, :]), axis=1) / chord_len
+        max_perp = float(np.max(perps))
+        eff_chord_tol = max(
+            float(collinear_tol_mm),
+            1e-11 * chord_len,
+            64.0 * mach_eps * coord_scale,
+        )
+        if max_perp <= eff_chord_tol:
+            kept.append(hi)
+            continue
+
+        # Monotone chain with genuine deviation: split at the max-deviation vertex
+        # using traversal-order-independent coordinate tie-breaking.
+        tie_tol = max(1e-15, 1e-12 * max_perp, 64.0 * mach_eps * coord_scale)
+        tied_offsets = np.flatnonzero(perps >= max_perp - tie_tol).tolist()
+        if len(tied_offsets) == 1:
+            best_off = tied_offsets[0]
+        else:
+            best_off = min(
+                tied_offsets,
+                key=lambda off: (
+                    round(float(work[lo + 1 + off, 0]), 12),
+                    round(float(work[lo + 1 + off, 1]), 12),
+                    round(float(work[lo + 1 + off, 2]), 12),
+                ),
+            )
+        split_idx = lo + 1 + best_off
+        # Push right half first so left half is processed first (preserving vertex order).
+        stack.append((split_idx, hi))
+        stack.append((lo, split_idx))
+    return kept
+
+
+def _canonicalize_fiber_coverage_paths(
+    paths: Sequence[np.ndarray],
+    *,
+    collinear_tol_mm: float = 1e-9,
+    sin_tol: float = 1e-9,
+    max_len_rel_err: float = 1e-6,
+) -> list[np.ndarray]:
+    """Return a traversal-order-symmetric canonicalized copy of fiber paths for coverage queries.
+
+    Only used to build previous-layer fiber coverage lookup tables (never alters
+    execution waypoints, surface normals, or source E profiles).
+
+    Stage 1 removes zero-length duplicates. Stage 2 identifies genuine corners via
+    a traversal-order-symmetric adjacent-segment direction-angle check (preserving
+    fold-backs and tiny real bends regardless of linear subdivision density).
+    Stage 3 validates each interior candidate chain with symmetric cross-product
+    chord distance and iterative max-deviation splitting when a monotone chain
+    exceeds chord tolerance, guarded by a full-path arc-length conservation check.
+    """
+
+    out: list[np.ndarray] = []
+    mach_eps = float(np.finfo(np.float64).eps)
+    for raw in paths:
+        arr = np.asarray(raw, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[1] < 2 or len(arr) < 2:
+            out.append(arr)
+            continue
+        is_2d = arr.shape[1] == 2
+        pts3 = (
+            np.column_stack((arr, np.zeros(len(arr), dtype=np.float64)))
+            if is_2d
+            else np.asarray(arr[:, :3], dtype=np.float64)
+        )
+        dedup_idx = [0]
+        for idx in range(1, len(pts3)):
+            if float(np.linalg.norm(pts3[idx] - pts3[dedup_idx[-1]])) > _LENGTH_EPSILON_MM:
+                dedup_idx.append(idx)
+        if len(dedup_idx) < 2:
+            out.append(arr.copy())
+            continue
+        work = pts3[dedup_idx]
+        n_pts = len(work)
+        if n_pts == 2:
+            out.append(work[:, :2].copy() if is_2d else work.copy())
+            continue
+
+        diffs = np.diff(work, axis=0)
+        lens = np.linalg.norm(diffs, axis=1)
+        orig_len = float(np.sum(lens))
+        units = diffs / lens[:, None]
+        coord_scale = max(1.0, float(np.max(np.abs(work))))
+
+        is_anchor = np.ones(n_pts, dtype=bool)
+        for idx in range(1, n_pts - 1):
+            u_prev = units[idx - 1]
+            u_next = units[idx]
+            if float(np.dot(u_prev, u_next)) <= 0.0:
+                continue
+            cross_n = float(np.linalg.norm(np.cross(u_prev, u_next)))
+            min_seg = min(float(lens[idx - 1]), float(lens[idx]))
+            eff_sin_tol = min(
+                1e-7,
+                max(float(sin_tol), 128.0 * mach_eps * coord_scale / max(min_seg, 1e-9)),
+            )
+            if cross_n <= eff_sin_tol:
+                is_anchor[idx] = False
+
+        anchors = np.flatnonzero(is_anchor).tolist()
+        kept_idx = [anchors[0]]
+        for a_idx, b_idx in zip(anchors[:-1], anchors[1:]):
+            if b_idx - a_idx <= 1:
+                kept_idx.append(b_idx)
+            else:
+                kept_idx.extend(
+                    _canonicalize_monotone_chain_symmetric(
+                        work,
+                        a_idx,
+                        b_idx,
+                        collinear_tol_mm=float(collinear_tol_mm),
+                        coord_scale=coord_scale,
+                        mach_eps=mach_eps,
+                    )
+                )
+
+        canon3 = work[kept_idx]
+        canon_len = float(np.sum(np.linalg.norm(np.diff(canon3, axis=0), axis=1)))
+        if abs(orig_len - canon_len) > max(1e-9, float(max_len_rel_err) * orig_len):
+            out.append(arr.copy())
+        elif is_2d:
+            out.append(canon3[:, :2].copy())
+        else:
+            out.append(canon3.copy())
+    return out
 
 
 def _build_segment_table(
@@ -434,6 +633,93 @@ def _compute_normal_thickness_and_frame(
     return dz_local, h_perp, n_vec, b_vec, hx, hy, n_z, ray_residual
 
 
+def _build_protected_breakpoint_grid(
+    base_grid: np.ndarray,
+    extra_t: Sequence[np.ndarray],
+    min_dt: float,
+    max_dt: float,
+) -> np.ndarray:
+    """Protect the uniform base integration grid while symmetrically merging projection candidates.
+
+    Prevents single-linkage chaining of dense fiber-endpoint projections from
+    absorbing or shifting uniform integration knots:
+      1. Every point of ``base_grid`` (including 0.0 and 1.0) is immutable.
+      2. Projection candidates closer than ``min_dt`` to any base knot are dropped.
+      3. Remaining candidates inside each base interval ``(g_k, g_{k+1})`` are
+         clustered with bounded span: clusters of span ``<= 2 * min_dt`` collapse
+         to their symmetric arithmetic mean, whereas wider chains are subdivided
+         symmetrically at spacing ``>= min_dt`` so resolution never coarsens.
+      4. Final guard ensures every interval stays ``<= max_dt`` symmetrically.
+    """
+    base = np.asarray(base_grid, dtype=np.float64)
+    if base.size < 2:
+        return np.array([0.0, 1.0], dtype=np.float64)
+    if not extra_t:
+        out = base.copy()
+    else:
+        cand = np.sort(np.concatenate([np.asarray(arr, dtype=np.float64) for arr in extra_t]))
+        cand = cand[(cand > min_dt) & (cand < 1.0 - min_dt)]
+        if cand.size == 0:
+            out = base.copy()
+        else:
+            # Drop candidates too close to any immutable base integration knot.
+            idx_r = np.searchsorted(base, cand, side="left")
+            idx_r = np.clip(idx_r, 0, base.size - 1)
+            idx_l = np.clip(idx_r - 1, 0, base.size - 1)
+            dist_base = np.minimum(np.abs(cand - base[idx_r]), np.abs(cand - base[idx_l]))
+            cand = cand[dist_base >= min_dt]
+            if cand.size == 0:
+                out = base.copy()
+            else:
+                # Partition surviving candidates strictly inside each base interval (g_k, g_{k+1}).
+                kept_extra: list[float] = []
+                interval_ids = np.clip(
+                    np.searchsorted(base, cand, side="right") - 1, 0, base.size - 2
+                )
+                # Process each populated interval independently (preserves t -> 1 - t symmetry).
+                iv_splits = np.flatnonzero(np.diff(interval_ids) > 0) + 1
+                iv_starts = np.r_[0, iv_splits]
+                iv_ends = np.r_[iv_splits, cand.size]
+                for a_i, b_i in zip(iv_starts.tolist(), iv_ends.tolist()):
+                    sub = cand[a_i:b_i]
+                    c_splits = np.flatnonzero(np.diff(sub) >= min_dt) + 1
+                    c_starts = np.r_[0, c_splits]
+                    c_ends = np.r_[c_splits, sub.size]
+                    for cs, ce in zip(c_starts.tolist(), c_ends.tolist()):
+                        cl = sub[cs:ce]
+                        span = float(cl[-1] - cl[0])
+                        if span <= 2.0 * min_dt + 1e-12:
+                            kept_extra.append(float(np.mean(cl)))
+                        else:
+                            # Bounded-span symmetric subdivision across dense chains.
+                            n_bins = max(2, int(math.floor(span / max(min_dt, 1e-12))))
+                            # Distribute n_bins + 1 interior reps symmetrically in [cl[0], cl[-1]].
+                            step = span / float(n_bins)
+                            if step < min_dt:
+                                n_bins = max(1, n_bins - 1)
+                            reps = np.linspace(float(cl[0]), float(cl[-1]), n_bins + 1, dtype=np.float64)
+                            kept_extra.extend(reps.tolist())
+                if kept_extra:
+                    out = np.sort(np.concatenate((base, np.asarray(kept_extra, dtype=np.float64))))
+                else:
+                    out = base.copy()
+
+    # Final symmetric max-spacing safeguard so no micro-segment ever exceeds max_dt.
+    if max_dt > 0.0 and out.size >= 2:
+        diffs = np.diff(out)
+        if bool(np.any(diffs > max_dt + 1e-12)):
+            pieces: list[np.ndarray] = [out[:1]]
+            for k in range(out.size - 1):
+                d = float(diffs[k])
+                if d > max_dt + 1e-12:
+                    n_sub = int(math.ceil(d / max_dt))
+                    pieces.append(np.linspace(float(out[k]), float(out[k + 1]), n_sub + 1, dtype=np.float64)[1:])
+                else:
+                    pieces.append(out[k + 1 : k + 2])
+            out = np.concatenate(pieces)
+    return out
+
+
 def _merge_sorted_t_symmetric(raw_t: np.ndarray, min_dt: float) -> np.ndarray:
     """Symmetrically merge near-duplicate breakpoints in [0, 1] by cluster mean.
 
@@ -657,14 +943,15 @@ def _build_segment_breakpoints(
         if has_oblique_fiber_near:
             n_u = max(n_u, int(math.ceil(seg_len_xy / min(_MAX_INTEGRATION_STEP_MM, 0.5))))
 
+        base_grid = np.linspace(0.0, 1.0, n_u + 1, dtype=np.float64)
+        max_dt = 1.0 / float(max(1, n_u))
         if not extra_t:
-            grid = np.linspace(0.0, 1.0, n_u + 1, dtype=np.float64)
+            grid = base_grid
         else:
-            raw_t = np.concatenate([np.linspace(0.0, 1.0, n_u + 1, dtype=np.float64), *extra_t])
-            # Never split a resin segment into sub-0.05 mm numerical slivers whose apparent
-            # area (dv / ds) amplifies micrometre-scale normal-lift curvature offsets.
+            # Suppress projection slivers on long edges without ever absorbing
+            # or shifting the immutable uniform base integration grid.
             min_dt = min(0.25, 0.05 / max(seg_len_xy, 1e-6))
-            grid = _merge_sorted_t_symmetric(raw_t, min_dt)
+            grid = _build_protected_breakpoint_grid(base_grid, extra_t, min_dt, max_dt)
 
         k = len(grid) - 1
         sub_counts[s] = k
@@ -1178,7 +1465,7 @@ def _evaluate_path_micro_segments(
     resolved_fiber_table = prev_fiber_table
     if has_prev_fiber_layer and resolved_fiber_table is None and prev_fiber_paths_xy is not None:
         resolved_fiber_table = _build_segment_table(
-            prev_fiber_paths_xy,
+            _canonicalize_fiber_coverage_paths(prev_fiber_paths_xy),
             default_width_mm=float(config.fiber_line_width_mm),
         )
 
@@ -1791,7 +2078,13 @@ def _allocate_fiber_volumes_by_elementary_intervals(
         "uncovered_mm3": 0.0,
         "exclusive_mm3": 0.0,
         "shared_mm3": 0.0,
+        "shared_demand_mm3": 0.0,
         "unallocated_mm3": 0.0,
+        "exclusive_shortfall_mm3": 0.0,
+        "shared_unallocated_mm3": 0.0,
+        "total_shortfall_mm3": 0.0,
+        "maxflow_invoked_count": 0,
+        "maxflow_augmented_mm3": 0.0,
         "refunded_mm3": 0.0,
         "allocated_mm3": 0.0,
         "capacity_shortfall_events": [],
@@ -2318,12 +2611,15 @@ def _allocate_fiber_volumes_by_elementary_intervals(
     alloc_shared = np.zeros(n_resin, dtype=np.float64)
     cap_rem = np.maximum(0.0, r_gross - excl_vol - 1e-9 * r_ds)
     capacity_shortfall_events: list[dict[str, object]] = []
+    exclusive_shortfall_total = 0.0
     excl_shortfall_idx = np.flatnonzero(r_gross - excl_vol <= 0.0)
     for r_i in excl_shortfall_idx.tolist():
         cid = int(r_cid[r_i])
         lidx = int(r_lidx[r_i])
         ctx = contexts[cid]
         assert ctx is not None
+        excl_sf = max(0.0, float(excl_vol[r_i] - r_gross[r_i]))
+        exclusive_shortfall_total += excl_sf
         capacity_shortfall_events.append(
             {
                 "layer_index": int(layer_index),
@@ -2331,12 +2627,23 @@ def _allocate_fiber_volumes_by_elementary_intervals(
                 "xyz_mm": ctx.sample_xyz[lidx].tolist(),
                 "gross_volume_mm3": float(r_gross[r_i]),
                 "exclusive_fiber_volume_mm3": float(excl_vol[r_i]),
-                "shortfall_mm3": float(excl_vol[r_i] - r_gross[r_i]),
+                "shortfall_mm3": excl_sf,
+                "member_count": 1,
+                "members": [
+                    {
+                        "path_index": cid,
+                        "micro_index": lidx,
+                        "role": str(ctx.role),
+                        "gross_volume_mm3": float(r_gross[r_i]),
+                    }
+                ],
             }
         )
 
     # 4. Layer 2: allocate shared overlap buckets symmetrically strictly inside each S_q.
     unallocated_total = 0.0
+    maxflow_invoked_count = 0
+    maxflow_augmented_mm3 = 0.0
     shared_total_target = float(sum(shared_buckets.values()))
     if shared_buckets:
         bucket_keys = sorted(shared_buckets.keys(), key=lambda fs: tuple(sorted(fs)))
@@ -2496,35 +2803,164 @@ def _allocate_fiber_volumes_by_elementary_intervals(
                 if total_shifted <= 1e-13:
                     break
 
-        # Reconcile any unallocated shared remainder: record explicitly AND apply proportionally
-        # to S_q members when capacity is genuinely exhausted so Stage 2 rejects the physical interference.
+            # Exact Edmonds-Karp feasibility check on any connected component
+            # that still has residual demand after layered rebalancing.
+            # Expands the FULL connected component (including already-satisfied
+            # buckets connected via shared resin members) with reverse residual
+            # edges for existing allocations so true feasibility vs Hall cut is
+            # decided rigorously.
+            if bool(np.any(bucket_rem > 1e-12)):
+                unsat_seeds = [int(b_i) for b_i in np.flatnonzero(bucket_rem > 1e-12).tolist()]
+                visited_b: set[int] = set()
+                for seed_b in unsat_seeds:
+                    if seed_b in visited_b or float(bucket_rem[seed_b]) <= 1e-12:
+                        continue
+                    comp_b_set: set[int] = {seed_b}
+                    comp_r_set: set[int] = set()
+                    q_b: deque[int] = deque([seed_b])
+                    while q_b:
+                        cur_b = q_b.popleft()
+                        for r_i in bucket_members[cur_b]:
+                            if r_i not in comp_r_set:
+                                comp_r_set.add(r_i)
+                                for nb_b in holders_by_resin.get(r_i, ()):
+                                    if nb_b not in comp_b_set:
+                                        comp_b_set.add(nb_b)
+                                        q_b.append(nb_b)
+                    visited_b.update(comp_b_set)
+
+                    comp_b = sorted(comp_b_set)
+                    comp_r = sorted(comp_r_set)
+                    nb = len(comp_b)
+                    nr = len(comp_r)
+                    b_to_node = {b_i: 1 + idx for idx, b_i in enumerate(comp_b)}
+                    r_to_node = {r_i: 1 + nb + idx for idx, r_i in enumerate(comp_r)}
+                    src_node = 0
+                    sink_node = 1 + nb + nr
+                    n_nodes = sink_node + 1
+                    adj: list[list[list]] = [[] for _ in range(n_nodes)]
+
+                    def _add_mf_edge(u: int, v: int, cap_fwd: float, cap_rev: float = 0.0) -> None:
+                        iu = len(adj[u])
+                        iv = len(adj[v])
+                        adj[u].append([v, iv, float(cap_fwd)])
+                        adj[v].append([u, iu, float(cap_rev)])
+
+                    src_edge_by_b: dict[int, int] = {}
+                    for b_i in comp_b:
+                        rem_b = float(bucket_rem[b_i])
+                        if rem_b > 1e-15:
+                            src_edge_by_b[b_i] = len(adj[src_node])
+                            _add_mf_edge(src_node, b_to_node[b_i], rem_b, 0.0)
+
+                    br_edges: list[tuple[int, int, int, int]] = []
+                    for b_i in comp_b:
+                        bn = b_to_node[b_i]
+                        b_alloc = alloc_by_bucket[b_i]
+                        for r_i in bucket_members[b_i]:
+                            rn = r_to_node[r_i]
+                            existing = float(b_alloc.get(r_i, 0.0))
+                            e_idx = len(adj[bn])
+                            _add_mf_edge(bn, rn, 1e18, existing)
+                            br_edges.append((b_i, r_i, bn, e_idx))
+
+                    rs_edges: dict[int, tuple[int, int]] = {}
+                    for r_i in comp_r:
+                        rn = r_to_node[r_i]
+                        rs_edges[r_i] = (rn, len(adj[rn]))
+                        _add_mf_edge(rn, sink_node, max(0.0, float(cap_rem[r_i])), 0.0)
+
+                    maxflow_invoked_count += 1
+                    pushed_any = False
+                    while True:
+                        parent_n = [-1] * n_nodes
+                        parent_e = [-1] * n_nodes
+                        parent_n[src_node] = src_node
+                        dq: deque[int] = deque([src_node])
+                        while dq and parent_n[sink_node] == -1:
+                            u = dq.popleft()
+                            for ei, edge in enumerate(adj[u]):
+                                v = edge[0]
+                                if parent_n[v] == -1 and edge[2] > 1e-15:
+                                    parent_n[v] = u
+                                    parent_e[v] = ei
+                                    if v == sink_node:
+                                        break
+                                    dq.append(v)
+                        if parent_n[sink_node] == -1:
+                            break
+                        flow = float("inf")
+                        v = sink_node
+                        while v != src_node:
+                            u = parent_n[v]
+                            ei = parent_e[v]
+                            if adj[u][ei][2] < flow:
+                                flow = adj[u][ei][2]
+                            v = u
+                        if flow <= 1e-15:
+                            break
+                        pushed_any = True
+                        maxflow_augmented_mm3 += float(flow)
+                        v = sink_node
+                        while v != src_node:
+                            u = parent_n[v]
+                            ei = parent_e[v]
+                            rev = adj[u][ei][1]
+                            adj[u][ei][2] -= flow
+                            adj[v][rev][2] += flow
+                            v = u
+
+                    if pushed_any:
+                        for b_i, e_idx in src_edge_by_b.items():
+                            bucket_rem[b_i] = max(0.0, float(adj[src_node][e_idx][2]))
+                        for b_i in comp_b:
+                            alloc_by_bucket[b_i].clear()
+                        for r_i in comp_r:
+                            alloc_shared[r_i] = 0.0
+                        for b_i, r_i, bn, e_idx in br_edges:
+                            rn = adj[bn][e_idx][0]
+                            rev_idx = adj[bn][e_idx][1]
+                            new_flow = float(adj[rn][rev_idx][2])
+                            if new_flow > 1e-15:
+                                alloc_by_bucket[b_i][r_i] = new_flow
+                                alloc_shared[r_i] += new_flow
+                        for r_i, (rn, e_idx) in rs_edges.items():
+                            cap_rem[r_i] = max(0.0, float(adj[rn][e_idx][2]))
+
+        # Record genuine Hall-cut unallocated shared shortfall WITHOUT double-counting
+        # it into alloc_shared; callers fail-closed via FiberCapacityShortfallError.
         for b_i, rem_v in enumerate(bucket_rem.tolist()):
             if rem_v <= 1e-9:
                 continue
             members = bucket_members[b_i]
-            avail_cap_sum = sum(float(cap_rem[r_i]) for r_i in members)
-            reason = (
-                "shared_overlap_capacity_shortfall"
-                if avail_cap_sum <= 1e-9
-                else "allocation_not_converged"
-            )
             unallocated_total += rem_v
             rep_xyz = shared_bucket_xyz[bucket_keys[b_i]]
+            member_details: list[dict[str, object]] = []
+            for r_i in members:
+                cid = int(r_cid[r_i])
+                lidx = int(r_lidx[r_i])
+                ctx = contexts[cid]
+                assert ctx is not None
+                member_details.append(
+                    {
+                        "path_index": cid,
+                        "micro_index": lidx,
+                        "role": str(ctx.role),
+                        "gross_volume_mm3": float(r_gross[r_i]),
+                    }
+                )
             capacity_shortfall_events.append(
                 {
                     "layer_index": int(layer_index),
-                    "reason": reason,
+                    "reason": "shared_overlap_capacity_shortfall",
                     "xyz_mm": rep_xyz.tolist(),
                     "shortfall_mm3": float(rem_v),
                     "member_count": len(members),
+                    "members": member_details,
                 }
             )
-            w_sum = sum(float(static_w[r_i]) for r_i in members)
-            if w_sum > 1e-18:
-                for r_i in members:
-                    alloc_shared[r_i] += rem_v * (float(static_w[r_i]) / w_sum)
 
-    # 5. Write final fiber deductions back to resin micro-segment contexts.
+    # 5. Write final feasible fiber deductions back to resin micro-segment contexts.
     total_deducted_r = excl_vol + alloc_shared
     for r_i in range(n_resin):
         dv_f = float(total_deducted_r[r_i])
@@ -2539,14 +2975,20 @@ def _allocate_fiber_volumes_by_elementary_intervals(
         ctx.fiber_frac_s[lidx] = (dv_f / denom) if denom > 1e-12 else 0.0
 
     excl_total = float(np.sum(excl_vol))
-    shared_alloc_total = float(np.sum(alloc_shared))
+    shared_feasible_total = float(np.sum(alloc_shared))
     return {
         "uncovered_mm3": float(uncovered_total),
         "exclusive_mm3": excl_total,
-        "shared_mm3": shared_alloc_total,
+        "shared_demand_mm3": shared_total_target,
+        "shared_mm3": shared_feasible_total,
         "unallocated_mm3": float(unallocated_total),
+        "exclusive_shortfall_mm3": float(exclusive_shortfall_total),
+        "shared_unallocated_mm3": float(unallocated_total),
+        "total_shortfall_mm3": float(exclusive_shortfall_total + unallocated_total),
+        "maxflow_invoked_count": int(maxflow_invoked_count),
+        "maxflow_augmented_mm3": float(maxflow_augmented_mm3),
         "refunded_mm3": 0.0,
-        "allocated_mm3": shared_total_target,
+        "allocated_mm3": shared_feasible_total,
         "capacity_shortfall_events": capacity_shortfall_events,
     }
 
@@ -2795,6 +3237,16 @@ def _finalize_path_from_micro_context(
     profile[1:] = ctx.start_e + np.cumsum(out_de)
 
     act = active_s
+    dv_applied_s = clamped_area_s * ctx.sample_ds_3d
+    dv_clamp_diff_s = dv_applied_s - dv_net_s
+    clamp_pos_vol = float(np.sum(np.maximum(0.0, dv_clamp_diff_s[act])))
+    clamp_neg_vol = float(np.sum(np.maximum(0.0, -dv_clamp_diff_s[act])))
+    clamp_net_vol = clamp_pos_vol - clamp_neg_vol
+    if np.any(act):
+        theo_rel_diff_arr = np.abs(clamped_area_s[act] - raw_area_s[act]) / np.maximum(raw_area_s[act], 1e-12)
+        max_theo_net_area_rel_diff = float(np.max(theo_rel_diff_arr))
+    else:
+        max_theo_net_area_rel_diff = 0.0
     dep_with_fiber = out_dep & out_wf
     dep_without_fiber = out_dep & (~out_wf)
     act_net_h = raw_area_s[act] / np.maximum(ctx.w_eff_s[act], 1e-6) if np.any(act) else np.zeros(0, dtype=np.float64)
@@ -2810,6 +3262,7 @@ def _finalize_path_from_micro_context(
         "max_sample_area_residual_mm2": float(max_area_residual),
         "max_sample_area_rel_residual": float(max_area_rel_residual),
         "max_sample_area_rel_residual_xyz": max_area_rel_xyz,
+        "max_theoretical_net_area_rel_diff": max_theo_net_area_rel_diff,
         "rel_residual_over_tol_micro_segments": int(rel_over_tol_count),
         "_weighted_rel_residuals": weighted_rel_errs,
         "min_sample_net_area_mm2": float(np.min(raw_area_s[act])) if np.any(act) else None,
@@ -2821,6 +3274,13 @@ def _finalize_path_from_micro_context(
         "gross_volume_mm3": float(np.sum(ctx.dv_gross_s[act])),
         "fiber_deducted_volume_mm3": float(np.sum(ctx.dv_fiber_s[act])),
         "net_volume_mm3": float(np.sum(dv_net_s[act])),
+        "applied_volume_mm3": float(np.sum(dv_applied_s[act])),
+        "clamp_positive_volume_mm3": clamp_pos_vol,
+        "clamp_negative_volume_mm3": clamp_neg_vol,
+        "clamp_net_volume_mm3": clamp_net_vol,
+        "clamp_positive_e_mm": clamp_pos_vol * kappa_r,
+        "clamp_negative_e_mm": clamp_neg_vol * kappa_r,
+        "clamp_net_e_mm": clamp_net_vol * kappa_r,
         "min_dz_mm": float(np.min(ctx.dz_s[act])) if np.any(act) else None,
         "max_dz_mm": float(np.max(ctx.dz_s[act])) if np.any(act) else None,
         "min_h_eff_mm": float(np.min(ctx.h_perp_s[act])) if np.any(act) else None,
@@ -2879,7 +3339,7 @@ def _compute_dynamic_resin_core(
         and role != "brim"
     ):
         resolved_fiber_table = _build_segment_table(
-            prev_fiber_paths_xy,
+            _canonicalize_fiber_coverage_paths(prev_fiber_paths_xy),
             default_width_mm=float(config.fiber_line_width_mm),
         )
 
@@ -2901,7 +3361,7 @@ def _compute_dynamic_resin_core(
     assert ctx is not None
     if resolved_fiber_table is not None and config.fiber_solid_area_mm2 > 0.0:
         alpha_prev = float(alpha_by_layer[layer_index - 1]) if layer_index > 0 else 0.0
-        _allocate_fiber_volumes_by_elementary_intervals(
+        fiber_alloc_audit = _allocate_fiber_volumes_by_elementary_intervals(
             [ctx],
             prev_fiber_table=resolved_fiber_table,
             config=config,
@@ -2909,6 +3369,28 @@ def _compute_dynamic_resin_core(
             alpha_prev=alpha_prev,
             layer_index=layer_index,
         )
+        shortfall_events = list(fiber_alloc_audit["capacity_shortfall_events"])  # type: ignore[arg-type]
+        if shortfall_events:
+            first_ev = shortfall_events[0]
+            ex_xyz = first_ev.get("xyz_mm", [0.0, 0.0, 0.0])
+            reason = str(first_ev.get("reason", "capacity_shortfall"))
+            sf_mm3 = float(first_ev.get("shortfall_mm3", 0.0))
+            mem_count = int(first_ev.get("member_count", 0))
+            excl_sf_tot = float(fiber_alloc_audit.get("exclusive_shortfall_mm3", 0.0))
+            shared_unalloc_tot = float(fiber_alloc_audit.get("shared_unallocated_mm3", fiber_alloc_audit["unallocated_mm3"]))
+            total_sf_tot = float(fiber_alloc_audit.get("total_shortfall_mm3", excl_sf_tot + shared_unalloc_tot))
+            raise FiberCapacityShortfallError(
+                f"第 {layer_index} 层（物理第 {layer_index + 1} 层）纤维扣减容量不足"
+                f"（局部净树脂截面积 <= 0，reason={reason}，位置=({float(ex_xyz[0]):.2f}, {float(ex_xyz[1]):.2f}) mm，"
+                f"首事件缺口={sf_mm3:.6f} mm^3，涉及微段数={mem_count}，"
+                f"独占缺口={excl_sf_tot:.6f} mm^3，共享未分配={shared_unalloc_tot:.6f} mm^3，总缺口={total_sf_tot:.6f} mm^3）。"
+                "请改用线性渐变(transition=linear)、增大起始过渡步数、减小曲面幅值或增大零件总高。",
+                layer_index=layer_index,
+                unallocated_mm3=shared_unalloc_tot,
+                exclusive_shortfall_mm3=excl_sf_tot,
+                shared_unallocated_mm3=shared_unalloc_tot,
+                events=shortfall_events,
+            )
     return _finalize_path_from_micro_context(
         ctx,
         layer_index=layer_index,
@@ -3042,7 +3524,7 @@ def _build_layer_tables(
         and prev_fiber_paths
     ):
         prev_fiber_table = _build_segment_table(
-            prev_fiber_paths,
+            _canonicalize_fiber_coverage_paths(prev_fiber_paths),
             default_width_mm=float(config.fiber_line_width_mm),
         )
     return same_layer_table, part_path_id_by_idx, prev_fiber_table
@@ -3113,8 +3595,14 @@ def compute_layer_dynamic_resin_paths_and_profiles(
     fiber_alloc_audit: dict[str, object] = {
         "uncovered_mm3": 0.0,
         "exclusive_mm3": 0.0,
+        "shared_demand_mm3": 0.0,
         "shared_mm3": 0.0,
         "unallocated_mm3": 0.0,
+        "exclusive_shortfall_mm3": 0.0,
+        "shared_unallocated_mm3": 0.0,
+        "total_shortfall_mm3": 0.0,
+        "maxflow_invoked_count": 0,
+        "maxflow_augmented_mm3": 0.0,
         "refunded_mm3": 0.0,
         "allocated_mm3": 0.0,
         "capacity_shortfall_events": [],
@@ -3129,6 +3617,32 @@ def compute_layer_dynamic_resin_paths_and_profiles(
             alpha_prev=alpha_prev,
             layer_index=layer_index,
         )
+        shortfall_events = list(fiber_alloc_audit["capacity_shortfall_events"])  # type: ignore[arg-type]
+        if shortfall_events:
+            first_ev = shortfall_events[0]
+            ex_xyz = first_ev.get("xyz_mm", [0.0, 0.0, 0.0])
+            reason = str(first_ev.get("reason", "capacity_shortfall"))
+            sf_mm3 = float(first_ev.get("shortfall_mm3", 0.0))
+            mem_count = int(first_ev.get("member_count", 0))
+            excl_sf_tot = float(fiber_alloc_audit.get("exclusive_shortfall_mm3", 0.0))
+            shared_unalloc_tot = float(
+                fiber_alloc_audit.get("shared_unallocated_mm3", fiber_alloc_audit["unallocated_mm3"])
+            )
+            total_sf_tot = float(
+                fiber_alloc_audit.get("total_shortfall_mm3", excl_sf_tot + shared_unalloc_tot)
+            )
+            raise FiberCapacityShortfallError(
+                f"第 {layer_index} 层（物理第 {layer_index + 1} 层）纤维扣减容量不足"
+                f"（局部净树脂截面积 <= 0，reason={reason}，位置=({float(ex_xyz[0]):.2f}, {float(ex_xyz[1]):.2f}) mm，"
+                f"首事件缺口={sf_mm3:.6f} mm^3，涉及微段数={mem_count}，"
+                f"独占缺口={excl_sf_tot:.6f} mm^3，共享未分配={shared_unalloc_tot:.6f} mm^3，总缺口={total_sf_tot:.6f} mm^3）。"
+                "请改用线性渐变(transition=linear)、增大起始过渡步数、减小曲面幅值或增大零件总高。",
+                layer_index=layer_index,
+                unallocated_mm3=shared_unalloc_tot,
+                exclusive_shortfall_mm3=excl_sf_tot,
+                shared_unallocated_mm3=shared_unalloc_tot,
+                events=shortfall_events,
+            )
 
     # Stage 2: micro-segment hard rejection, clamping, adaptive E subdivision, and stats.
     out_paths: list[np.ndarray] = []
@@ -3169,8 +3683,20 @@ def compute_layer_dynamic_resin_paths_and_profiles(
         stats_list[0]["layer_refunded_fiber_volume_mm3"] = float(fiber_alloc_audit["refunded_mm3"])
         stats_list[0]["layer_allocated_fiber_volume_mm3"] = float(fiber_alloc_audit["allocated_mm3"])
         stats_list[0]["layer_exclusive_fiber_volume_mm3"] = float(fiber_alloc_audit["exclusive_mm3"])
+        stats_list[0]["layer_shared_demand_fiber_volume_mm3"] = float(fiber_alloc_audit["shared_demand_mm3"])
         stats_list[0]["layer_shared_fiber_volume_mm3"] = float(fiber_alloc_audit["shared_mm3"])
         stats_list[0]["layer_unallocated_fiber_volume_mm3"] = float(fiber_alloc_audit["unallocated_mm3"])
+        stats_list[0]["layer_exclusive_shortfall_volume_mm3"] = float(
+            fiber_alloc_audit.get("exclusive_shortfall_mm3", 0.0)
+        )
+        stats_list[0]["layer_shared_unallocated_volume_mm3"] = float(
+            fiber_alloc_audit.get("shared_unallocated_mm3", fiber_alloc_audit["unallocated_mm3"])
+        )
+        stats_list[0]["layer_total_shortfall_volume_mm3"] = float(
+            fiber_alloc_audit.get("total_shortfall_mm3", fiber_alloc_audit["unallocated_mm3"])
+        )
+        stats_list[0]["layer_maxflow_invoked_count"] = int(fiber_alloc_audit.get("maxflow_invoked_count", 0))
+        stats_list[0]["layer_maxflow_augmented_mm3"] = float(fiber_alloc_audit.get("maxflow_augmented_mm3", 0.0))
         stats_list[0]["layer_capacity_shortfall_events"] = list(fiber_alloc_audit["capacity_shortfall_events"])  # type: ignore[arg-type]
     return out_paths, profiles, out_scales, stats_list
 
@@ -3261,13 +3787,25 @@ def apply_dynamic_resin_extrusion_to_job(
     agg_gross_vol = 0.0
     agg_fiber_vol = 0.0
     agg_net_vol = 0.0
+    agg_applied_vol = 0.0
+    agg_clamp_pos_vol = 0.0
+    agg_clamp_neg_vol = 0.0
+    agg_clamp_pos_e = 0.0
+    agg_clamp_neg_e = 0.0
+    max_theo_net_area_rel_diff = 0.0
     agg_theoretical_fiber_vol = 0.0
     agg_uncovered_fiber_vol = 0.0
     agg_refunded_fiber_vol = 0.0
     agg_allocated_fiber_vol = 0.0
     agg_exclusive_fiber_vol = 0.0
+    agg_shared_demand_fiber_vol = 0.0
     agg_shared_fiber_vol = 0.0
     agg_unallocated_fiber_vol = 0.0
+    agg_exclusive_shortfall_vol = 0.0
+    agg_shared_unallocated_vol = 0.0
+    agg_total_shortfall_vol = 0.0
+    agg_maxflow_invoked = 0
+    agg_maxflow_augmented = 0.0
     agg_shortfall_events: list[dict[str, object]] = []
     skeleton_masks_by_layer: dict[str, list[list[int]]] = {}
     max_area_residual = 0.0
@@ -3362,6 +3900,15 @@ def apply_dynamic_resin_extrusion_to_job(
             agg_fiber_vol += f_vol
             layer_deducted_fiber += f_vol
             agg_net_vol += float(stats["net_volume_mm3"])
+            agg_applied_vol += float(stats.get("applied_volume_mm3", stats["net_volume_mm3"]))
+            agg_clamp_pos_vol += float(stats.get("clamp_positive_volume_mm3", 0.0))
+            agg_clamp_neg_vol += float(stats.get("clamp_negative_volume_mm3", 0.0))
+            agg_clamp_pos_e += float(stats.get("clamp_positive_e_mm", 0.0))
+            agg_clamp_neg_e += float(stats.get("clamp_negative_e_mm", 0.0))
+            max_theo_net_area_rel_diff = max(
+                max_theo_net_area_rel_diff,
+                float(stats.get("max_theoretical_net_area_rel_diff", 0.0)),
+            )
             if int(stats["with_fiber_segments"]) > 0:
                 affected_fiber_layers.add(layer_idx)
             min_dz = _opt_min(min_dz, stats["min_dz_mm"])
@@ -3386,16 +3933,36 @@ def apply_dynamic_resin_extrusion_to_job(
             layer_ref = float(stats_list[0].get("layer_refunded_fiber_volume_mm3", 0.0)) if stats_list else 0.0
             layer_alloc = float(stats_list[0].get("layer_allocated_fiber_volume_mm3", 0.0)) if stats_list else 0.0
             layer_excl = float(stats_list[0].get("layer_exclusive_fiber_volume_mm3", 0.0)) if stats_list else 0.0
+            layer_shared_demand = float(stats_list[0].get("layer_shared_demand_fiber_volume_mm3", 0.0)) if stats_list else 0.0
             layer_shared = float(stats_list[0].get("layer_shared_fiber_volume_mm3", 0.0)) if stats_list else 0.0
             layer_unalloc = float(stats_list[0].get("layer_unallocated_fiber_volume_mm3", 0.0)) if stats_list else 0.0
+            layer_excl_sf = float(stats_list[0].get("layer_exclusive_shortfall_volume_mm3", 0.0)) if stats_list else 0.0
+            layer_shared_unalloc = (
+                float(stats_list[0].get("layer_shared_unallocated_volume_mm3", layer_unalloc))
+                if stats_list
+                else 0.0
+            )
+            layer_total_sf = (
+                float(stats_list[0].get("layer_total_shortfall_volume_mm3", layer_excl_sf + layer_shared_unalloc))
+                if stats_list
+                else 0.0
+            )
+            layer_mf_invoked = int(stats_list[0].get("layer_maxflow_invoked_count", 0)) if stats_list else 0
+            layer_mf_aug = float(stats_list[0].get("layer_maxflow_augmented_mm3", 0.0)) if stats_list else 0.0
             layer_shortfalls = list(stats_list[0].get("layer_capacity_shortfall_events", [])) if stats_list else []
             agg_theoretical_fiber_vol += prev_f_vol
             agg_uncovered_fiber_vol += layer_uncov
             agg_refunded_fiber_vol += layer_ref
             agg_allocated_fiber_vol += layer_alloc
             agg_exclusive_fiber_vol += layer_excl
+            agg_shared_demand_fiber_vol += layer_shared_demand
             agg_shared_fiber_vol += layer_shared
             agg_unallocated_fiber_vol += layer_unalloc
+            agg_exclusive_shortfall_vol += layer_excl_sf
+            agg_shared_unallocated_vol += layer_shared_unalloc
+            agg_total_shortfall_vol += layer_total_sf
+            agg_maxflow_invoked += layer_mf_invoked
+            agg_maxflow_augmented += layer_mf_aug
             agg_shortfall_events.extend(layer_shortfalls)
             fiber_audit_by_layer.append(
                 {
@@ -3405,8 +3972,14 @@ def apply_dynamic_resin_extrusion_to_job(
                     "theoretical_fiber_volume_mm3": prev_f_vol,
                     "deducted_fiber_volume_mm3": layer_deducted_fiber,
                     "exclusive_fiber_volume_mm3": layer_excl,
+                    "shared_demand_fiber_volume_mm3": layer_shared_demand,
                     "shared_overlap_fiber_volume_mm3": layer_shared,
                     "unallocated_fiber_volume_mm3": layer_unalloc,
+                    "exclusive_shortfall_fiber_volume_mm3": layer_excl_sf,
+                    "shared_unallocated_fiber_volume_mm3": layer_shared_unalloc,
+                    "total_shortfall_fiber_volume_mm3": layer_total_sf,
+                    "maxflow_invoked_count": layer_mf_invoked,
+                    "maxflow_augmented_mm3": layer_mf_aug,
                     "true_uncovered_fiber_volume_mm3": layer_uncov,
                     "stage1_overdeduction_refunded_mm3": layer_ref,
                     "stage1_5_oblique_allocated_mm3": layer_alloc,
@@ -3489,6 +4062,7 @@ def apply_dynamic_resin_extrusion_to_job(
         "max_sample_area_residual_mm2": max_area_residual,
         "max_sample_area_rel_residual": max_area_rel_residual,
         "max_sample_area_rel_residual_xyz": max_area_rel_xyz,
+        "max_theoretical_net_area_rel_diff": max_theo_net_area_rel_diff,
         "sample_area_rel_residual_p95": rel_p95,
         "sample_area_rel_residual_p99": rel_p99,
         "rel_residual_over_tol_micro_segment_count": agg_rel_over_tol,
@@ -3501,8 +4075,14 @@ def apply_dynamic_resin_extrusion_to_job(
         "total_theoretical_fiber_volume_mm3": agg_theoretical_fiber_vol,
         "total_uncovered_fiber_volume_mm3": agg_uncovered_fiber_vol,
         "exclusive_fiber_volume_mm3": agg_exclusive_fiber_vol,
+        "shared_demand_fiber_volume_mm3": agg_shared_demand_fiber_vol,
         "shared_overlap_fiber_volume_mm3": agg_shared_fiber_vol,
         "unallocated_fiber_volume_mm3": agg_unallocated_fiber_vol,
+        "exclusive_shortfall_fiber_volume_mm3": agg_exclusive_shortfall_vol,
+        "shared_unallocated_fiber_volume_mm3": agg_shared_unallocated_vol,
+        "total_shortfall_fiber_volume_mm3": agg_total_shortfall_vol,
+        "maxflow_invoked_count": agg_maxflow_invoked,
+        "maxflow_augmented_mm3": agg_maxflow_augmented,
         "capacity_shortfall_event_count": len(agg_shortfall_events),
         "capacity_shortfall_events": agg_shortfall_events[:32],
         "stage1_overdeduction_refunded_mm3": agg_refunded_fiber_vol,
@@ -3511,6 +4091,13 @@ def apply_dynamic_resin_extrusion_to_job(
         "fiber_volume_conservation_ratio": fiber_conservation_ratio,
         "fiber_volume_audit_by_layer": fiber_audit_by_layer,
         "total_net_resin_volume_mm3": agg_net_vol,
+        "total_applied_resin_volume_mm3": agg_applied_vol,
+        "clamp_positive_volume_mm3": agg_clamp_pos_vol,
+        "clamp_negative_volume_mm3": agg_clamp_neg_vol,
+        "clamp_net_volume_mm3": agg_clamp_pos_vol - agg_clamp_neg_vol,
+        "clamp_positive_e_mm": agg_clamp_pos_e,
+        "clamp_negative_e_mm": agg_clamp_neg_e,
+        "clamp_net_e_mm": agg_clamp_pos_e - agg_clamp_neg_e,
         "mean_resin_e_per_mm": (total_e / total_len) if total_len > 0.0 else 0.0,
         "with_fiber_length_mm": agg_len_wf,
         "with_fiber_e_mm": agg_e_wf,
@@ -3533,6 +4120,7 @@ def apply_dynamic_resin_extrusion_to_job(
         "min_applied_extrusion_ratio": min_applied_ratio,
         "max_applied_extrusion_ratio": max_applied_ratio,
     }
+    source_job.meta["dynamic_resin_geometry_skeleton_schema"] = "explicit_skeleton_v1"
     source_job.meta["dynamic_resin_geometry_skeleton_masks"] = skeleton_masks_by_layer
     source_job.meta["extrusion_compensation"] = {
         **report,
@@ -3559,6 +4147,7 @@ def _empty_path_stats() -> dict[str, object]:
         "max_sample_area_residual_mm2": 0.0,
         "max_sample_area_rel_residual": 0.0,
         "max_sample_area_rel_residual_xyz": None,
+        "max_theoretical_net_area_rel_diff": 0.0,
         "rel_residual_over_tol_micro_segments": 0,
         "min_sample_net_area_mm2": None,
         "max_normal_ray_residual_mm": 0.0,
@@ -3569,6 +4158,13 @@ def _empty_path_stats() -> dict[str, object]:
         "gross_volume_mm3": 0.0,
         "fiber_deducted_volume_mm3": 0.0,
         "net_volume_mm3": 0.0,
+        "applied_volume_mm3": 0.0,
+        "clamp_positive_volume_mm3": 0.0,
+        "clamp_negative_volume_mm3": 0.0,
+        "clamp_net_volume_mm3": 0.0,
+        "clamp_positive_e_mm": 0.0,
+        "clamp_negative_e_mm": 0.0,
+        "clamp_net_e_mm": 0.0,
         "min_dz_mm": None,
         "max_dz_mm": None,
         "min_h_eff_mm": None,

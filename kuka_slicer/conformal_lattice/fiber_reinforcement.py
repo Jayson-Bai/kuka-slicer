@@ -462,11 +462,19 @@ def apply_continuous_course_fiber_strategy(
             )
             core_processing = source_job.meta.get("core_processing")
             core_processing = dict(core_processing) if isinstance(core_processing, dict) else {}
+            has_explicit_skeleton = (
+                bool(dynamic_report.get("enabled", False))
+                and isinstance(source_job.meta.get("dynamic_resin_geometry_skeleton_masks"), dict)
+            )
+            req_caps_no_fiber: list[str] = []
+            if has_explicit_skeleton:
+                req_caps_no_fiber.append("explicit_skeleton_arc_e_v1")
+            req_caps_no_fiber.append("resin_coasting")
             core_processing.update(
                 {
                     "source_e_profile_mode": "piecewise_preserve_v1",
                     "zero_e_connector_semantics": "print_context_constant_e",
-                    "required_core_capabilities": ["resin_coasting"],
+                    "required_core_capabilities": req_caps_no_fiber,
                     "recommended_runtime_workflow": "offline_core_4ms_base_npz_then_upper_local_injector",
                 }
             )
@@ -718,17 +726,27 @@ def apply_continuous_course_fiber_strategy(
         core_processing = dict(core_processing)
     else:
         core_processing = {}
+    has_explicit_skeleton = (
+        bool(dynamic_resin_extrusion.get("enabled", False))
+        and isinstance(source_job.meta.get("dynamic_resin_geometry_skeleton_masks"), dict)
+    )
+    req_caps_fiber: list[str] = []
+    if has_explicit_skeleton:
+        req_caps_fiber.append("explicit_skeleton_arc_e_v1")
+    req_caps_fiber.extend(
+        [
+            "fiber_preserve_polyline",
+            "fiber_corner_slowdown",
+            "resin_coasting",
+            "fiber_lead_in_feed",
+        ]
+    )
     core_processing.update(
         {
             "source_e_profile_mode": "piecewise_preserve_v1",
             "zero_e_connector_semantics": "print_context_constant_e",
             "fiber_geometry_policy": "preserve_polyline",
-            "required_core_capabilities": [
-                "fiber_preserve_polyline",
-                "fiber_corner_slowdown",
-                "resin_coasting",
-                "fiber_lead_in_feed",
-            ],
+            "required_core_capabilities": req_caps_fiber,
             "recommended_runtime_workflow": "offline_core_4ms_base_npz_then_upper_local_injector",
         }
     )
